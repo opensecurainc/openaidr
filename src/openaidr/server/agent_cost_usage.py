@@ -122,7 +122,7 @@ def project_export(conn, export, *, attribution_only=False):
         context = key((session, turn)) if session and turn else None
         if session:
             sessions.add(session)
-            product = {"codex": "codex-cli", "claude_code": "claude-code", "cowork": "cowork", "copilot": "github-copilot", "cursor": "cursor", "hermes": "hermes-agent", "opencode": "opencode", "workbuddy": "workbuddy"}[
+            product = {"codex": "codex-cli", "claude_code": "claude-code", "cowork": "cowork", "copilot": "github-copilot", "cursor": "cursor", "hermes": "hermes-agent", "opencode": "opencode", "kilo": "kilo-code", "workbuddy": "workbuddy"}[
                 event["name"].split(".")[0]
             ]
             scopes.setdefault((export["sensor_id"], product, event["scope"][-1]), set()).add(session)

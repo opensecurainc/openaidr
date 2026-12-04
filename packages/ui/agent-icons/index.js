@@ -12,6 +12,8 @@ const icons = new Map([
   ["cursor", "cursor.png"],
   ["antigravity", "antigravity.svg"],
   ["opencode", "opencode.png"],
+  ["kilo-code", "kilo-code.png"],
+  ["kilo", "kilo-code.png"],
   ["hermes-agent", "hermes.png"],
   ["hermes", "hermes.png"],
   ["aider", "aider.png"],

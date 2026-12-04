@@ -229,3 +229,39 @@ def test_local_posture_bounds_output_and_exposes_stale_or_unusable_scans(tmp_pat
     invalid = local_posture.read(cfg)
     assert invalid["coverage"]["status"] == "unavailable"
     assert all(group["total"] == 0 for group in invalid["groups"].values())
+
+
+def test_local_posture_shows_agents_found_by_hook_detection(tmp_path, monkeypatch):
+    from openaidr.sensor import hooks
+
+    monkeypatch.setattr(inventory_service.sys, "platform", "darwin")
+    cfg = sensor_config(tmp_path)
+    cfg.update(connection_mode="free", tenant_id="local-account")
+    cfg.save()
+    detected = {agent: False for agent in hooks.APP_EVENTS}
+    calls = []
+    # A leftover configuration directory must not count: the posture asks for evidence only.
+    monkeypatch.setattr(hooks, "detect_apps", lambda config=None, installed_only=False: calls.append(installed_only) or dict(detected))
+
+    nothing = local_posture.read(cfg)
+    assert nothing["groups"]["apps"]["total"] == 0
+    assert "hook-detection" not in {row["source"] for row in nothing["coverage"]["sources"]}
+
+    # Only agents the scans cannot see are added; the others stay with their own inventory.
+    detected.update(kilo=True, codex=True)
+    result = local_posture.read(cfg)
+    [item] = result["groups"]["apps"]["items"]
+    assert (item["name"], item["product"], item["source"], item["scope"]) == ("Kilo Code", "kilo-code", "hook-detection", "user")
+    assert item["version"] == "" and item["path"] == "" and not item["findings"]
+    assert {row["source"]: row["status"] for row in result["coverage"]["sources"]}["hook-detection"] == "ok"
+
+    # The same product reported by a scan is not listed twice.
+    monkeypatch.setattr(inventory_service.component_inventory, "collect_inventory", lambda *args, **kwargs: dict(
+        schema_version=1, platform="darwin", collected_at=datetime.now(timezone.utc).isoformat(),
+        roots=[dict(source="openaidr-cli", root="/bin", scope="user", status="ok", components=[
+            dict(key="kilo", identifier="npm:@kilocode/cli", name="kilo", kind="application")])]))
+    inventory_service.InventoryService(cfg, Mock(), components=True).sync_once()
+    again = local_posture.read(cfg)
+    assert [row["product"] for row in again["groups"]["apps"]["items"]] == ["kilo-code"]
+    assert again["groups"]["apps"]["items"][0]["source"] == "openaidr-cli"
+    assert calls and all(calls)

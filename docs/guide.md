@@ -191,6 +191,7 @@ coding-agent integrations; agent versions and configuration affect availability.
 | Cursor | Hook-text estimates; optional Enterprise telemetry | Prompts and tool calls |
 | Antigravity | CLI session totals | Tool calls |
 | OpenCode 1.x | Plugin-reported tokens and costs | Tool calls |
+| Kilo Code (CLI and VS Code extension) | Plugin-reported tokens and costs | Tool calls and shell command output |
 | Hermes Agent | Optional telemetry; costs may be unknown | Tool calls after native approval |
 | WorkBuddy | Reported tokens; costs may be unknown | Tool calls |
 
@@ -212,6 +213,11 @@ following limits apply to the local coding-agent integrations:
   This does not establish usage coverage for every editor session.
 - **OpenCode 1.x:** the bundled plugin supplies tool-call hooks and usage.
   Missing or ambiguous zero costs remain unpriced.
+- **Kilo Code:** the same plugin serves the CLI and the VS Code extension.
+  Kilo cannot ask for approval from a plugin, so a rule that would ask blocks
+  the action and says why. The output of a shell command can be withheld the
+  same way, with Kilo 7.8.32 or later; failed commands, other tools' output,
+  prompts, failed tool calls and the end of a turn are recorded, never enforced.
 - **Hermes Agent:** tool-call hooks require native approval in a new chat.
   Optional telemetry needs separate plugin setup; missing costs remain unknown.
 - **WorkBuddy:** tool-call hooks and native usage collection are supported.

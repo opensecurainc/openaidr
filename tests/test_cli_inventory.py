@@ -261,3 +261,23 @@ def test_cli_upload_retry_and_lifecycle_coexist_with_native_inventory(tmp_path, 
         service = inventory_service.InventoryService(cfg, client, components=True, paused=lambda: disabled == "paused")
         service.sync_once(stop)
         client.post.assert_not_called()
+
+
+def test_windows_kilo_code_cli_installed_with_npm_is_known_ai_software(windows):
+    from openaidr.core import ai_software
+
+    npm = windows / "AppData/Roaming/npm"
+    write(npm / "node_modules/@kilocode/cli/bin/kilo", "process.exit(1)")
+    write(npm / "node_modules/@kilocode/cli/package.json", json.dumps({
+        "name": "@kilocode/cli", "version": "7.8", "bin": {"kilo": "bin/kilo", "kilocode": "bin/kilo"},
+    }))
+    write(npm / "kilo.cmd", '@ECHO off\nGOTO start\n:find_dp0\nSET dp0=%~dp0\nEXIT /b\n:start\nSETLOCAL\nCALL :find_dp0\n'
+          '"%dp0%\\node.exe" "%dp0%\\node_modules\\@kilocode\\cli\\bin\\kilo" %*\n')
+
+    found = rows(inventory.collect_inventory(options(include_default_roots=True)))
+    row = found["kilo.cmd"]
+    assert row["identifier"] == "npm:@kilocode/cli" and row["version"] == "7.8"
+    assert ai_software.known_application(row["identifier"], row["name"], "openaidr-cli")
+    assert ai_software.application_product(row["identifier"], row["name"], "openaidr-cli") == "kilo-code"
+    # An executable that merely carries the name is not identified as the package.
+    assert not ai_software.known_application("executable:" + "a" * 64, "kilo.exe", "openaidr-cli")

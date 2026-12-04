@@ -18,7 +18,7 @@ type Usage = {
   hook_estimates?:{items:HookEstimate[]};
 };
 type Status = {enrolled?:boolean; disabled?:boolean; sensor_id?:string; server_url?:string; desktop_removal?:unknown;
-  hooks?:{hermes?:{available?:boolean}};
+  hooks?:{hermes?:{available?:boolean}; kilo?:{available?:boolean}};
   telemetry?:{codex_available?:boolean; claude_available?:boolean; workbuddy_available?:boolean}; desktop_update?:{status_cached?:boolean}};
 const compact = new Intl.NumberFormat('en-US', {notation:'compact', maximumFractionDigits:2});
 const tokenCompact = new Intl.NumberFormat('en-US', {notation:'compact', maximumSignificantDigits:3});
@@ -26,7 +26,7 @@ const percent = new Intl.NumberFormat('en-US', {style:'percent', maximumFraction
 const dollars = new Intl.NumberFormat('en-US', {style:'currency', currency:'USD'});
 const costTransition = 250;
 const effortLabels:Record<string,string> = {none:'None',minimal:'Minimal',low:'Low',medium:'Medium',high:'High',xhigh:'Extra high',max:'Max',ultra:'Ultra',auto:'Auto',unknown:'Unknown'};
-const appLabels:Record<string,string> = {codex:'Codex',claude_code:'Claude Code',gemini:'Gemini CLI',cowork:'Claude Cowork',copilot:'GitHub Copilot',cursor:'Cursor',hermes:'Hermes Agent',opencode:'OpenCode',workbuddy:'WorkBuddy',unknown:'Unattributed'};
+const appLabels:Record<string,string> = {codex:'Codex',claude_code:'Claude Code',gemini:'Gemini CLI',cowork:'Claude Cowork',copilot:'GitHub Copilot',cursor:'Cursor',hermes:'Hermes Agent',opencode:'OpenCode',kilo:'Kilo Code',workbuddy:'WorkBuddy',unknown:'Unattributed'};
 const effortName = (name:string) => effortLabels[name] ?? 'Unknown';
 const modelName = (name:string) => name.replace(/jev/gi, 'Guardrail');
 const money = (value:number|null) => value === null ? 'N/A' : dollars.format(value);
@@ -64,6 +64,7 @@ export function initUsage(request:(action:string, params?:Record<string,unknown>
         <span class="detected-tool" data-agent="codex" tabindex="0" role="img" aria-label="Codex" aria-describedby="codex-detected" hidden><img class="codex-mark" src="${agentIcon('codex-cli')}" alt=""><span id="codex-detected" class="detected-tooltip" role="tooltip"><strong>Codex</strong><span>Detected on this device</span></span></span>
         <span class="detected-tool" data-agent="claude" tabindex="0" role="img" aria-label="Claude Code" aria-describedby="claude-detected" hidden><img src="${agentIcon('claude-code')}" alt=""><span id="claude-detected" class="detected-tooltip" role="tooltip"><strong>Claude Code</strong><span>Detected on this device</span></span></span>
         <span class="detected-tool" data-agent="hermes" tabindex="0" role="img" aria-label="Hermes Agent" aria-describedby="hermes-detected" hidden><img src="${agentIcon('hermes-agent')}" alt=""><span id="hermes-detected" class="detected-tooltip" role="tooltip"><strong>Hermes Agent</strong><span>Detected on this device</span></span></span>
+        <span class="detected-tool" data-agent="kilo" tabindex="0" role="img" aria-label="Kilo Code" aria-describedby="kilo-detected" hidden><img src="${agentIcon('kilo-code')}" alt=""><span id="kilo-detected" class="detected-tooltip" role="tooltip"><strong>Kilo Code</strong><span>Detected on this device</span></span></span>
         <span class="detected-tool" data-agent="workbuddy" tabindex="0" role="img" aria-label="WorkBuddy" aria-describedby="workbuddy-detected" hidden><img src="${agentIcon('workbuddy')}" alt=""><span id="workbuddy-detected" class="detected-tooltip" role="tooltip"><strong>WorkBuddy</strong><span>Detected on this device</span></span></span>
       </div></div>
       <div class="usage-period" role="group" aria-label="Usage period"><button type="button" tabindex="0" data-days="1" aria-pressed="false">24 hours</button><button type="button" tabindex="0" data-days="30" aria-pressed="true">30 days</button></div></div>
@@ -496,7 +497,8 @@ export function initUsage(request:(action:string, params?:Record<string,unknown>
     setStatus(status:Status) {
       for (const tool of tools) {
         const key = `${tool.dataset.agent}_available` as keyof NonNullable<Status['telemetry']>;
-        const available = tool.dataset.agent === 'hermes' ? status.hooks?.hermes?.available : status.telemetry?.[key];
+        const agent = tool.dataset.agent;
+        const available = agent === 'hermes' || agent === 'kilo' ? status.hooks?.[agent]?.available : status.telemetry?.[key];
         tool.hidden = !!status.desktop_update?.status_cached || available !== true;
       }
       node('tools').hidden = tools.every(tool => tool.hidden);

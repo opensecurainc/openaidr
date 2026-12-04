@@ -44,7 +44,7 @@ export async function exerciseAppControls({native, screenshot, sensorId, sensorS
     await screenshot('app-guardrails-activity');
     await native.click('#guardrails-view');
     await native.visible('#guardrails-activity', false);
-    for (const agent of ['codex', 'claude', 'hermes', 'copilot', 'cursor', 'antigravity', 'opencode', 'workbuddy']) {
+    for (const agent of ['codex', 'claude', 'hermes', 'copilot', 'cursor', 'antigravity', 'opencode', 'kilo', 'workbuddy']) {
       await native.click(`#guardrails-page [data-agent="${agent}"]`);
       await native.wait(`return document.querySelector('#guardrails-page [data-agent="' + arguments[0] + '"]').getAttribute('aria-pressed') === 'true'
         && Boolean(document.querySelector('#agent-path').textContent);`, [agent]);

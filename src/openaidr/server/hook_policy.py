@@ -596,9 +596,9 @@ def delivery_receipt_match(*, projected=False):
         f"AND (({status} IN ('timed_out','failed') AND {action}='allow') "
         f"OR ({status}='delivered' AND c.status='evaluated' "
         f"AND ({action}=c.returned_decision "
-        "OR ((c.product IN ('codex-cli','cursor','opencode') OR c.hook_event<>'PreToolUse') AND c.returned_decision='ask' "
+        "OR ((c.product IN ('codex-cli','cursor','opencode','kilo-code') OR c.hook_event<>'PreToolUse') AND c.returned_decision='ask' "
         f"AND {action}='deny') "
-        "OR (c.product IN ('github-copilot','cursor','antigravity','opencode','hermes-agent','workbuddy') AND c.returned_decision='warn' "
+        "OR (c.product IN ('github-copilot','cursor','antigravity','opencode','kilo-code','hermes-agent','workbuddy') AND c.returned_decision='warn' "
         f"AND {action}='allow')))) "
     )
 

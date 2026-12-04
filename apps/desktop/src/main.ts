@@ -40,7 +40,7 @@ type EnrollmentPreview = {server_url:string; tenant:{id:string; name:string}; au
 type WindowView = 'status' | 'link';
 
 const TELEMETRY_AGENTS: TelemetryAgent[] = ['codex', 'claude'];
-const AGENTS: Agent[] = [...TELEMETRY_AGENTS, 'copilot', 'cursor', 'antigravity', 'opencode', 'hermes', 'workbuddy'];
+const AGENTS: Agent[] = [...TELEMETRY_AGENTS, 'copilot', 'cursor', 'antigravity', 'opencode', 'kilo', 'hermes', 'workbuddy'];
 const BUILD_TIME: string = import.meta.env.VITE_BUILD_TIME;
 const BUILD_COMMIT: string = import.meta.env.VITE_BUILD_COMMIT;
 const BUILD_VERSION: string = import.meta.env.VITE_BUILD_VERSION;

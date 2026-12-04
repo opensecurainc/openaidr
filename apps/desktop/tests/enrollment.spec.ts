@@ -386,6 +386,7 @@ function guardrailStatus() {
     cursor:{...common,installed:false,current:false,disabled:true,control_events:['UserPromptSubmit','PreToolUse'],config_path:profile + 'cursor/hooks.json'},
     antigravity:{available:false,installed:false,config_exists:false,control_events:['PreToolUse'],config_path:profile + 'gemini/config/hooks.json'},
     opencode:{available:false,installed:false,config_exists:false,control_events:['PreToolUse'],config_path:profile + 'opencode/plugins/openaidr.js'},
+    kilo:{available:false,installed:false,config_exists:false,control_events:['PreToolUse'],config_path:profile + 'kilo/plugin/openaidr.js'},
     workbuddy:{...common,control_events:['PreToolUse'],config_path:profile + 'workbuddy-ai/settings.json'},
   }};
 }
@@ -1015,7 +1016,7 @@ for (const maxWindowHeight of [720,320]) {
     await expect(page.locator('#guardrails-completed')).toHaveText('1,240');
     await expect(page.locator('#guardrails-deny-label')).toHaveText('Would deny');
     await expect(page.locator('#guardrails-exceptions')).toHaveText('3 checks unavailable');
-    await expect(page.locator('.agent-row strong')).toHaveText(['Codex','Claude Code','Hermes Agent','GitHub Copilot','Cursor','OpenCode','WorkBuddy','Antigravity']);
+    await expect(page.locator('.agent-row strong')).toHaveText(['Codex','Claude Code','Hermes Agent','GitHub Copilot','Cursor','OpenCode','WorkBuddy','Antigravity','Kilo Code']);
     const lastAgent = page.locator('.agent-row').last();
     await lastAgent.scrollIntoViewIfNeeded();
     await expect(lastAgent).toBeInViewport({ratio:1});
@@ -1025,7 +1026,7 @@ for (const maxWindowHeight of [720,320]) {
     await expect(page.locator('#agent-path')).toHaveText(guardrailStatus().hooks.workbuddy.config_path);
     await expect(page.locator('#agent-checks')).toHaveText('Tool calls');
     await expect(page.locator('.agent-row[data-agent="workbuddy"] img')).toHaveAttribute('src','/agent-icons/workbuddy.svg');
-    await expect(page.locator('.agent-section-heading')).toContainText('8 supported agents');
+    await expect(page.locator('.agent-section-heading')).toContainText('9 supported agents');
     const app = page.locator('#app');
     expect(await app.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
     if (maxWindowHeight === 720) {
@@ -1067,7 +1068,7 @@ test('Guardrails put undetected agents last and preserve selection and keyboard 
   await boot(page, {status,guardrails:guardrailActivity()});
   await page.getByRole('tab', {name:'Guardrails',exact:true}).click();
   const names = page.locator('.agent-row strong');
-  await expect(names).toHaveText(['Claude Code','Hermes Agent','GitHub Copilot','Cursor','OpenCode','WorkBuddy','Codex','Antigravity']);
+  await expect(names).toHaveText(['Claude Code','Hermes Agent','GitHub Copilot','Cursor','OpenCode','WorkBuddy','Codex','Antigravity','Kilo Code']);
   const opencode = page.locator('.agent-row[data-agent="opencode"]');
   await opencode.click();
   await opencode.focus();
@@ -1082,15 +1083,15 @@ test('Guardrails put undetected agents last and preserve selection and keyboard 
     hooks.opencode = {...hooks.opencode,available:false,installed:false};
   });
   await returnToWindow(page);
-  await expect(names).toHaveText(['Codex','Claude Code','Hermes Agent','GitHub Copilot','Cursor','WorkBuddy','Antigravity','OpenCode']);
+  await expect(names).toHaveText(['Codex','Claude Code','Hermes Agent','GitHub Copilot','Cursor','WorkBuddy','Antigravity','OpenCode','Kilo Code']);
   await expect(opencode).toHaveAttribute('aria-pressed','true');
   await expect(opencode).toBeFocused();
   await expect(page.locator('#agent-name')).toHaveText('OpenCode');
   await expect(page.locator('#agent-badge')).toHaveText('Agent not detected');
   await page.evaluate(() => { (window as unknown as {mock:Mock}).mock.status.hooks = {}; });
   await returnToWindow(page);
-  await expect(names).toHaveText(['Codex','Claude Code','Hermes Agent','GitHub Copilot','Cursor','Antigravity','OpenCode','WorkBuddy']);
-  await expect(page.locator('.agent-row small')).toHaveText(Array(8).fill('Status unavailable'));
+  await expect(names).toHaveText(['Codex','Claude Code','Hermes Agent','GitHub Copilot','Cursor','Antigravity','OpenCode','Kilo Code','WorkBuddy']);
+  await expect(page.locator('.agent-row small')).toHaveText(Array(9).fill('Status unavailable'));
 });
 
 for (const maxWindowHeight of [720,320]) {
@@ -1104,7 +1105,7 @@ for (const maxWindowHeight of [720,320]) {
     await page.getByRole('tab', {name:'Guardrails',exact:true}).click();
     const codex = page.locator('.agent-row[data-agent="codex"]');
     await expect(codex).toHaveCount(3);
-    await expect(page.locator('.agent-row')).toHaveCount(10);
+    await expect(page.locator('.agent-row')).toHaveCount(11);
     await expect(codex.locator('strong')).toHaveText(['Codex','Codex','Codex']);
     for (const image of await codex.locator('img').all()) await expect(image).toHaveAttribute('src', '/agent-icons/codex.png');
     await expect(codex.locator('small')).toHaveText(profiles.map(row => `${row.name} · Installed · On`));
@@ -3062,6 +3063,8 @@ test('usage tool icons follow current detection rather than connection settings 
     {name:'Codex only',fields:{telemetry:{...telemetry,claude_available:false}},names:['Codex']},
     {name:'Claude Code only',fields:{telemetry:{...telemetry,codex_available:false}},names:['Claude Code']},
     {name:'Hermes only',fields:{telemetry:{...telemetry,codex_available:false,claude_available:false},hooks:{hermes:{available:true,installed:true,current:true}}},names:['Hermes Agent']},
+    {name:'Kilo Code only',fields:{telemetry:{...telemetry,codex_available:false,claude_available:false},hooks:{kilo:{available:true,installed:true,current:true}}},names:['Kilo Code']},
+    {name:'Kilo Code connection flags without detection',fields:{hooks:{kilo:{installed:true,current:true}}},names:['Codex','Claude Code']},
     {name:'Hermes without telemetry status',fields:{telemetry:undefined,hooks:{hermes:{available:true,installed:true,current:true}}},names:['Hermes Agent']},
     {name:'Hermes awaiting native approval',fields:{hooks:{hermes:{available:true,installed:true,current:false,approval_pending:true}}},names:['Codex','Claude Code','Hermes Agent']},
     {name:'Hermes connection flags without detection',fields:{hooks:{hermes:{installed:true,current:true}}},names:['Codex','Claude Code']},

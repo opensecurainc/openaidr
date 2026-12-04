@@ -25,6 +25,8 @@ test("every supported event product has bundled publisher artwork", () => {
   assert.equal(agentIcon("copilot"), agentIcon("github-copilot"));
   assert.equal(agentIcon("copilot-cli"), agentIcon("github-copilot"));
   assert.equal(agentIcon("workbuddy"), "/agent-icons/workbuddy.svg");
+  assert.equal(agentIcon("kilo-code"), "/agent-icons/kilo-code.png");
+  assert.equal(agentIcon("kilo"), agentIcon("kilo-code"));
   for (const product of ["", "unknown", "future-agent", "__proto__"]) {
     assert.equal(agentIcon(product), undefined);
   }

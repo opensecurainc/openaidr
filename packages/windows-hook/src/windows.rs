@@ -251,6 +251,7 @@ fn decide(config: &Value, start: u128, deadline: u128, execution: &str) -> Resul
         "cursor" => "cursor",
         "antigravity" => "antigravity",
         "opencode" => "opencode",
+        "kilo" => "kilo-code",
         "workbuddy" => "workbuddy",
         _ => return Err("invalid hook identity".into()),
     };
@@ -300,7 +301,7 @@ pub fn main(args: &[String]) -> Result<()> {
     let deadline = start + u128::from(seconds) * 1_000_000_000;
     let agent = field(&config, "agent")?;
     let event = field(&config, "event")?;
-    if !["claude", "codex", "copilot", "cursor", "antigravity", "opencode", "workbuddy"].contains(&agent)
+    if !["claude", "codex", "copilot", "cursor", "antigravity", "opencode", "kilo", "workbuddy"].contains(&agent)
         || event.is_empty()
         || !event.bytes().all(|b| b.is_ascii_alphabetic())
     {

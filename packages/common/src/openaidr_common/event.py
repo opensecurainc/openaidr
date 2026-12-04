@@ -11,6 +11,7 @@ PRODUCTS = (
     "cursor",
     "antigravity",
     "opencode",
+    "kilo-code",
     "hermes-agent",
     "aider",
     "unknown",

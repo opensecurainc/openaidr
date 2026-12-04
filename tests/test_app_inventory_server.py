@@ -1739,3 +1739,19 @@ def test_ai_application_approval_rolls_back_if_audit_fails(inventory):
         ).status_code
         == 401
     )
+
+
+def test_ai_application_overview_counts_kilo_code_activity(inventory, monkeypatch):
+    from openaidr.server import ai_inventory
+
+    st, cfg, client, identities = inventory
+    sensor = identities[0][0]
+    monkeypatch.setattr(ai_inventory, "now", lambda: datetime(2026, 10, 1, tzinfo=timezone.utc))
+    events = [usage_event("kilo-code"), usage_event("kilo-code"), usage_event("kilo-code", user="bob"),
+              usage_event("kilo-code", user="")]
+    assert st.ingest_batch(sensor, events)["accepted"] == len(events)
+    rows = {row["id"]: row for row in client.get(AI_APPS).json()["items"]}
+    assert rows["kilo-code"]["name"] == "Kilo Code"
+    assert rows["kilo-code"]["activity_events"] == 4
+    assert rows["kilo-code"]["observed_users"] == 2
+    assert rows["kilo-code"]["unattributed_events"] == 1

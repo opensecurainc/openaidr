@@ -34,10 +34,12 @@ PAYLOADS = {
     "opencode": {"session_id": "s", "cwd": "/project", "tool_name": "bash",
                  "tool_input": {"command": "echo café"}, "tool_use_id": "call-1"},
 }
+PAYLOADS["kilo"] = PAYLOADS["opencode"]
+PLUGIN_AGENTS = hooks.PLUGIN_AGENTS
 
 
 def installed_command(path, agent, event="PreToolUse"):
-    if agent == "opencode":
+    if agent in PLUGIN_AGENTS:
         return hook_opencode.read(path)["commands"][event]
     entries = hooks.groups(hooks.load_settings(path), event, agent)
     return next(handler["command"] for entry in entries for handler in entry["hooks"] if hooks.our_handler(handler))
@@ -45,12 +47,12 @@ def installed_command(path, agent, event="PreToolUse"):
 
 @pytest.mark.parametrize("agent", APP_EVENTS)
 def test_install_repair_remove_preserves_user_hooks(tmp_path, sensor_executable, agent):
-    path = tmp_path / ("openaidr.js" if agent == "opencode" else "hooks.json")
+    path = tmp_path / ("openaidr.js" if agent in PLUGIN_AGENTS else "hooks.json")
     other = {"type": "command", "command": "user-validator", "timeout": 20}
     original = ({"personal": {"PreToolUse": [{"hooks": [other]}]},
                  "openaidr": {"PreToolUse": [{"matcher": "Read", "hooks": [other]}]}}
                 if agent == "antigravity" else {"version": 1, "hooks": {"preToolUse": [other], "otherEvent": [other]}})
-    if agent != "opencode":
+    if agent not in PLUGIN_AGENTS:
         path.write_text(json.dumps(original))
     hooks.install(path, sensor_executable, agent)
     first = path.read_text()
@@ -61,7 +63,7 @@ def test_install_repair_remove_preserves_user_hooks(tmp_path, sensor_executable,
     assert path.read_text() == first
     hooks.uninstall(path, agent)
     assert not hooks.present(path, agent) and not hooks.installed(path, agent)
-    if agent == "opencode":
+    if agent in PLUGIN_AGENTS:
         assert not path.exists()
         path.write_text("// A personal plugin already uses this path\n")
         with pytest.raises(ValueError, match="unrelated plugin"):
@@ -82,7 +84,7 @@ def test_installed_launcher_uses_actual_listener(local_hook_sensor, tmp_path, ba
     monkeypatch.setattr(hooks, "native_socket", lambda _: str(server.socket_path) if transport == "socket" else None)
     executable = Path(sys.executable).with_name("openaidr.exe" if os.name == "nt" else "openaidr")
     assert executable.is_file()
-    path = tmp_path / ("openaidr.js" if agent == "opencode" else "hooks.json")
+    path = tmp_path / ("openaidr.js" if agent in PLUGIN_AGENTS else "hooks.json")
     hooks.install(path, str(executable), agent, config_path=config.path)
     backend = backend_hook(action="deny" if decision == "shadow" else decision,
                            mode="shadow" if decision == "shadow" else "enforce")
@@ -126,7 +128,7 @@ def test_observation_boundaries_cannot_restrict(tmp_path, backend_hook, agent):
     server = hooks.HookServer("127.0.0.1:0", tmp_path / "sock", lambda _: None, lambda: {}, {}, check=check)
     p = {**PAYLOADS[agent], "hook_event_name": "PostToolUse"}
     assert server.evaluate(p, PRODUCTS[agent], result_supported=True)["output"] == {}
-    if agent in ("copilot", "opencode", "hermes", "workbuddy"):
+    if agent in ("copilot", "opencode", "kilo", "hermes", "workbuddy"):
         p.update(hook_event_name="UserPromptSubmit", prompt="inspect files")
         assert server.evaluate(p, PRODUCTS[agent])["output"] == {}
 
@@ -156,6 +158,13 @@ def test_observation_boundaries_cannot_restrict(tmp_path, backend_hook, agent):
     ("opencode", "apply_patch", {"patchText": "*** Begin Patch\n*** Delete File: /old\n*** End Patch"}, "file.write", "/old"),
     ("antigravity", "read_url_content", {"Url": "https://example.test/a"}, "network", "https://example.test/a"),
     ("opencode", "webfetch", {"url": "https://example.test/a"}, "network", "https://example.test/a"),
+    ("kilo-code", "bash", {"command": "echo test", "workdir": "/project"}, "command", "echo test"),
+    ("kilo-code", "read", {"filePath": "/secret"}, "file.read", "/secret"),
+    ("kilo-code", "grep", {"pattern": "x", "path": "/secret"}, "file.read", "/secret"),
+    ("kilo-code", "write", {"filePath": "/new"}, "file.write", "/new"),
+    ("kilo-code", "edit", {"filePath": "/existing"}, "file.write", "/existing"),
+    ("kilo-code", "apply_patch", {"patchText": "*** Begin Patch\n*** Delete File: /old\n*** End Patch"}, "file.write", "/old"),
+    ("kilo-code", "webfetch", {"url": "https://example.test/a"}, "network", "https://example.test/a"),
 ])
 def test_native_tools_preserve_targets(product, name, args, kind, target):
     original = copy.deepcopy(args)
@@ -310,9 +319,35 @@ def test_app_activity_uses_native_fields_and_capture_controls(tmp_path, backend_
         sensor.spool.close()
 
 
+def test_kilo_failed_call_reaches_the_sensor_with_its_exit_code_and_is_never_enforced(tmp_path, backend_hook):
+    from openaidr.sensor.config import Config
+    from openaidr.sensor.runtime import Sensor
+
+    sensor = Sensor(Config(tmp_path / "sensor.yaml", data_dir=str(tmp_path / "data"),
+                           server_url="http://127.0.0.1:9", sensor_id=str(uuid.uuid4()), sensor_token="test"))
+    try:
+        sensor.hooks.check = check = backend_hook(action="deny")
+        sensor.capture.update({key: True for key in ("prompt_text", "response_text", "tool_input", "tool_output")})
+        failure = {**PAYLOADS["kilo"], "hook_event_name": "PostToolUseFailure", "tool_use_id": "call-2",
+                   "error": "Exit code: 2\nboom"}
+        # The agent has already run the call, so even a denying backend cannot change what it receives.
+        assert sensor.hooks.evaluate(failure, PRODUCTS["kilo"])["output"] == {}
+        sensor.hooks.evaluate({**PAYLOADS["kilo"], "hook_event_name": "Stop"}, PRODUCTS["kilo"])
+        request, = check.requests
+        assert (request["hook_event"], request["availability"]) == ("PostToolUseFailure", "unsupported_boundary")
+        result = next(event for event in sensor.spool.read()["events"] if event["kind"] == "tool.result")
+        assert result["tool"]["call_id"] == "call-2" and "boom" in result["tool"]["output"]
+        assert result["command"]["exit_code"] == 2 and result["agent"]["product"] == "kilo-code"
+    finally:
+        sensor.client.close()
+        sensor.hook_clients.close()
+        sensor.telemetry.close()
+        sensor.spool.close()
+
+
 def test_app_homes_detection_and_disabled_settings(tmp_path, monkeypatch, sensor_executable):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    for key in ("COPILOT_HOME", "OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME"):
+    for key in ("COPILOT_HOME", "OPENCODE_CONFIG_DIR", "KILO_CONFIG_DIR", "XDG_CONFIG_HOME"):
         monkeypatch.delenv(key, raising=False)
     assert native_settings_path("copilot") == tmp_path / ".copilot/hooks/openaidr.json"
     assert native_settings_path("antigravity") == tmp_path / ".gemini/config/hooks.json"
@@ -320,6 +355,10 @@ def test_app_homes_detection_and_disabled_settings(tmp_path, monkeypatch, sensor
     assert native_settings_path("opencode") == tmp_path / "xdg/opencode/plugins/openaidr.js"
     monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(tmp_path / "custom"))
     assert native_settings_path("opencode") == tmp_path / "custom/plugins/openaidr.js"
+    # Kilo Code loads the same plugin from its own directory, named "plugin".
+    assert native_settings_path("kilo") == tmp_path / "xdg/kilo/plugin/openaidr.js"
+    monkeypatch.setenv("KILO_CONFIG_DIR", str(tmp_path / "kilo-custom"))
+    assert native_settings_path("kilo") == tmp_path / "kilo-custom/plugin/openaidr.js"
     monkeypatch.setattr(shutil, "which", lambda _: None)
     monkeypatch.setattr(os, "access", lambda *_: False)
     monkeypatch.setattr(sys, "platform", "linux")
@@ -337,6 +376,19 @@ def test_app_homes_detection_and_disabled_settings(tmp_path, monkeypatch, sensor
     (tmp_path / ".gemini/antigravity-cli").mkdir()
     (tmp_path / ".vscode/extensions/github.copilot-chat-1").mkdir(parents=True)
     assert detect_apps()["antigravity"] and detect_apps()["copilot"]
+    # Kilo Code's VS Code extension ships its own CLI, so the extension alone proves the app.
+    assert not detect_apps()["kilo"]
+    # A leftover configuration directory is enough to set hooks up, but is no evidence of an installation.
+    (tmp_path / "kilo-custom").mkdir()
+    assert detect_apps()["kilo"] and not detect_apps(installed_only=True)["kilo"]
+    (tmp_path / ".vscode/extensions/kilocode.kilo-code-7.8.32-win32-x64").mkdir(parents=True)
+    assert detect_apps()["kilo"] and detect_apps(installed_only=True)["kilo"]
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/kilo" if name == "kilo" else None)
+    (tmp_path / ".vscode/extensions/kilocode.kilo-code-7.8.32-win32-x64").rmdir()
+    assert detect_apps(installed_only=True)["kilo"]
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    assert not detect_apps(installed_only=True)["kilo"]
+    (tmp_path / ".vscode/extensions/kilocode.kilo-code-7.8.32-win32-x64").mkdir()
     path = tmp_path / "antigravity.json"
     path.write_text(json.dumps({"openaidr": {"enabled": False}}))
     hooks.install(path, sensor_executable, "antigravity")
@@ -499,12 +551,13 @@ def test_copilot_timeout_override_and_disable_all_hooks(tmp_path, sensor_executa
     assert not hooks.installed(path, "copilot") and not hooks.current(None, "copilot", path)
 
 
-def test_opencode_plugin_executes_and_only_throws_for_valid_denial(tmp_path):
+@pytest.mark.parametrize("agent", PLUGIN_AGENTS)
+def test_opencode_plugin_executes_and_only_throws_for_valid_denial(tmp_path, agent):
     node = shutil.which("node")
     assert node, "Node.js is required to verify the OpenCode plugin"
     plugin = tmp_path / "openaidr.mjs"
     script = "process.stdin.resume(); process.stdin.on('end',()=>process.stdout.write(process.env.TEST_REPLY || ''));"
-    config = {"timeout": 3, "invocations": {event: [node, "-e", script] for event in APP_EVENTS["opencode"]}}
+    config = {"host": agent, "timeout": 3, "invocations": {event: [node, "-e", script] for event in APP_EVENTS[agent]}}
     plugin.write_text(hook_opencode.render(config))
     runner = tmp_path / "check.mjs"
     runner.write_text('''
@@ -533,3 +586,230 @@ await hooks.event({ event: { type: "session.created", properties: { info: { id: 
                              "await hooks['tool.execute.before']({sessionID:'s',tool:'bash'},{args:{}});"],
                             capture_output=True, timeout=3)
     assert result.returncode == 0 and result.stdout == b"" and result.stderr == b"", result
+
+
+def test_opencode_and_kilo_plugins_each_name_their_host(tmp_path, sensor_executable):
+    paths = {agent: tmp_path / agent / "openaidr.js" for agent in PLUGIN_AGENTS}
+    for agent, path in paths.items():
+        hooks.install(path, sensor_executable, agent)
+        config = hook_opencode.read(path)
+        assert config["host"] == agent == hook_opencode.host_of(path.read_text())
+        assert set(config["commands"]) == set(APP_EVENTS[agent])
+        parts, _ = hook_runtime.arguments(config["commands"]["PreToolUse"], windows=os.name == "nt")
+        assert parts[parts.index("--agent") + 1] == agent
+    assert paths["kilo"].read_text().startswith("// OpenAIDR Kilo hook plugin v1\n")
+    # A marker that disagrees with the configured host, or a configuration that is not an object, is not ours.
+    forged = tmp_path / "forged.js"
+    forged.write_text(paths["kilo"].read_text().replace("Kilo hook plugin", "OpenCode hook plugin", 1))
+    with pytest.raises(ValueError, match="plugin has changed"):
+        hook_opencode.read(forged)
+    forged.write_text(hook_opencode.MARKER + hook_opencode.PREFIX + "[];\n")
+    with pytest.raises(ValueError, match="plugin has changed"):
+        hook_opencode.read(forged)
+    # Removing one host's plugin leaves the other's in place.
+    hooks.uninstall(paths["kilo"], "kilo")
+    assert not paths["kilo"].exists() and hook_opencode.present(paths["opencode"])
+
+
+def test_kilo_ask_is_enforced_as_a_denial_that_explains_itself():
+    from openaidr.guardrail.hooks import KILO_ASK_NOTICE, native_response
+
+    assert native_response("kilo-code", "PreToolUse", "ask", "Rule X", {}) == (
+        "deny", {"decision": "deny", "reason": KILO_ASK_NOTICE + "Rule X"})
+    assert native_response("kilo-code", "PreToolUse", "deny", "Rule X", {}) == (
+        "deny", {"decision": "deny", "reason": "Rule X"})
+    # OpenCode keeps its existing response, and an uncontrolled boundary stays unsupported.
+    assert native_response("opencode", "PreToolUse", "ask", "Rule X", {}) == (
+        "deny", {"decision": "deny", "reason": "Rule X"})
+    assert native_response("kilo-code", "PreToolUse", "warn", "Rule X", {}) == ("allow", {})
+    with pytest.raises(ValueError, match="unsupported hook boundary"):
+        native_response("kilo-code", "UserPromptSubmit", "ask", "Rule X", {})
+
+
+@pytest.mark.parametrize("agent,expected", [
+    # Kilo Code registers failure and stop events; OpenCode registers neither and must not change.
+    ("kilo", [("PostToolUseFailure", "c1"), ("PostToolUseFailure", "c2"), ("PostToolUse", "c4"),
+              ("PreToolUse", "c3"), ("Stop", None)]),
+    ("opencode", [("PostToolUse", "c2"), ("PostToolUse", "c4"), ("PreToolUse", "c3")]),
+])
+def test_plugin_reports_tool_failures_and_stop_only_for_hosts_that_register_them(tmp_path, agent, expected):
+    node = shutil.which("node")
+    assert node, "Node.js is required to verify the plugin"
+    log = tmp_path / "events.log"
+    recorder = ("let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{const p=JSON.parse(d);"
+                "require('fs').appendFileSync(process.env.TEST_LOG,JSON.stringify({e:p.hook_event_name,"
+                "id:p.tool_use_id,err:p.error})+String.fromCharCode(10));process.stdout.write(process.env.TEST_REPLY||'')});")
+    config = {"host": agent, "timeout": 5, "invocations": {event: [node, "-e", recorder] for event in APP_EVENTS[agent]}}
+    (tmp_path / "openaidr.mjs").write_text(hook_opencode.render(config))
+    runner = tmp_path / "run.mjs"
+    runner.write_text('''
+import assert from "node:assert/strict";
+import { OpenAIDR } from "./openaidr.mjs";
+const hooks = await OpenAIDR({ directory: "/project" });
+const part = callID => ({ event: { type: "message.part.updated", properties: { part: {
+  type: "tool", sessionID: "s", callID, tool: "read", state: { status: "error", input: { filePath: "/x" }, error: "File not found" } } } } });
+const after = (callID, exit) => hooks["tool.execute.after"](
+  { sessionID: "s", callID, tool: "bash", args: { command: "x" } }, { output: "boom", metadata: { exit } });
+// A tool that threw is reported once, however often its part is updated.
+await hooks.event(part("c1"));
+await hooks.event(part("c1"));
+// A shell command that exits non-zero is a failure, and its error part is not reported again.
+await after("c2", 2);
+await hooks.event(part("c2"));
+await after("c4", 0);
+// A call our own denial blocked is not a failure.
+process.env.TEST_REPLY = '{"decision":"deny","reason":"Test denial"}';
+await assert.rejects(hooks["tool.execute.before"]({ sessionID: "s", callID: "c3", tool: "bash" }, { args: {} }), /Test denial/);
+process.env.TEST_REPLY = "";
+await hooks.event(part("c3"));
+await hooks.event({ event: { type: "session.idle", properties: { sessionID: "s" } } });
+''')
+    result = subprocess.run([node, str(runner)], text=True, capture_output=True, timeout=30,
+                            env={**os.environ, "TEST_LOG": str(log)})
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", ""), result
+    records = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [(r["e"], r.get("id")) for r in records] == expected
+    if agent == "kilo":
+        assert records[1]["err"].startswith("Exit code: 2")
+
+
+def test_kilo_command_results_are_enforced_only_for_bash_and_explain_themselves():
+    from openaidr.core.hook_protocol import controls
+    from openaidr.guardrail.hooks import KILO_RESULT_ASK_NOTICE, native_response
+
+    assert controls("kilo-code", "PostToolUse") and not controls("kilo-code", "UserPromptSubmit")
+    # OpenCode registers the same plugin event but nothing verifies it can replace an output.
+    assert not controls("opencode", "PostToolUse")
+    result = {"tool_name": "bash", "tool_response": "token=abc"}
+    assert native_response("kilo-code", "PostToolUse", "deny", "Secret in output", result) == (
+        "deny", {"decision": "deny", "reason": "Secret in output"})
+    action, output = native_response("kilo-code", "PostToolUse", "ask", "Secret in output", result)
+    assert action == "deny" and output["reason"] == KILO_RESULT_ASK_NOTICE + "Secret in output"
+    assert native_response("kilo-code", "PostToolUse", "warn", "Secret in output", result) == ("allow", {})
+    with pytest.raises(ValueError, match="unsupported tool result schema"):
+        native_response("kilo-code", "PostToolUse", "deny", "Secret", {"tool_name": "read"})
+    with pytest.raises(ValueError, match="unsupported hook boundary"):
+        native_response("opencode", "PostToolUse", "deny", "Secret", result)
+
+
+def test_kilo_result_capability_reads_the_running_kilo_version_and_executes_nothing(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    def kilo(name, environment, parent=None):
+        return SimpleNamespace(exe=lambda: str(tmp_path / name), environ=lambda: environment, parent=lambda: parent)
+
+    def under(parent, inherited=None):
+        monkeypatch.setattr(hooks.psutil, "Process", lambda *_: SimpleNamespace(
+            parent=lambda: parent, environ=lambda: inherited or {}))
+
+    def ran(*args, **kwargs):
+        raise AssertionError("Kilo must not be executed to learn its version")
+
+    monkeypatch.setattr(hooks.subprocess, "run", ran)
+    for version, expected in (("7.8.32", True), ("7.9.0", True), ("8.0.0", True), ("7.8.31", False), ("6.9.99", False),
+                              ("7.8", False), ("7.8.32-beta", False), ("", False)):
+        under(kilo("kilo.exe", {"KILOCODE_VERSION": version}))
+        assert hooks.kilo_result_capable(1234) is expected, version
+    under(kilo("kilo", {}))
+    assert hooks.kilo_result_capable() is False
+    # npm's launcher runs a cached binary named ".kilo". On Linux and macOS its own environment lacks the
+    # version, which only the processes it starts later inherit.
+    under(kilo(".kilo", {}), {"KILOCODE_VERSION": "7.8.40"})
+    assert hooks.kilo_result_capable(1) is True
+    under(kilo(".kilo", {}), {"KILOCODE_VERSION": "7.8.31"})
+    assert hooks.kilo_result_capable(1) is False
+    under(kilo(".kilo", {}), {"KILOCODE_VERSION": "later"})
+    assert hooks.kilo_result_capable(1) is False
+    under(kilo(".kilo", {}), {})
+    assert hooks.kilo_result_capable(1) is False
+    # The version a Kilo process reports about itself is read before what the hook inherited.
+    under(kilo("kilo", {"KILOCODE_VERSION": "7.8.31"}), {"KILOCODE_VERSION": "9.0.0"})
+    assert hooks.kilo_result_capable(1) is False
+    # Without a Kilo above the hook, an inherited version proves nothing.
+    under(SimpleNamespace(exe=lambda: str(tmp_path / "node.exe"), environ=lambda: {}, parent=lambda: None), {"KILOCODE_VERSION": "7.8.40"})
+    assert hooks.kilo_result_capable(1) is False
+    # A Kilo found further up the process tree counts; another program does not.
+    shell = SimpleNamespace(exe=lambda: str(tmp_path / "cmd.exe"), environ=lambda: {}, parent=lambda: kilo("kilo.exe", {"KILOCODE_VERSION": "7.8.32"}))
+    under(shell)
+    assert hooks.kilo_result_capable(1)
+    under(SimpleNamespace(exe=lambda: str(tmp_path / "node.exe"), environ=lambda: {"KILOCODE_VERSION": "7.8.32"}, parent=lambda: None))
+    assert hooks.kilo_result_capable(1) is False
+    # A process this account cannot inspect is never trusted.
+    def denied():
+        raise hooks.psutil.AccessDenied()
+
+    under(SimpleNamespace(exe=lambda: str(tmp_path / "kilo.exe"), environ=denied, parent=lambda: None))
+    assert hooks.kilo_result_capable(1) is False
+    under(kilo("kilo.exe", {"KILOCODE_VERSION": "7.8.32"}))
+    assert hooks.result_capable(None, "kilo", pid=1) is True
+
+
+def test_kilo_command_output_is_replaced_by_the_denial_when_a_capable_kilo_runs_the_hook(tmp_path, backend_hook):
+    from openaidr.sensor.config import Config
+    from openaidr.sensor.runtime import Sensor
+
+    sensor = Sensor(Config(tmp_path / "sensor.yaml", data_dir=str(tmp_path / "data"),
+                           server_url="http://127.0.0.1:9", sensor_id=str(uuid.uuid4()), sensor_token="test"))
+    try:
+        sensor.hooks.check = check = backend_hook(action="deny")
+        sensor.capture.update({key: True for key in ("prompt_text", "response_text", "tool_input", "tool_output")})
+        after = {**PAYLOADS["kilo"], "hook_event_name": "PostToolUse", "tool_response": "token=abc"}
+        capable = sensor.hooks.evaluate(after, PRODUCTS["kilo"], result_supported=True)
+        assert capable["output"] == {"decision": "deny", "reason": "Test policy reason"}
+        assert check.requests[-1]["availability"] == "available"
+        # Without evidence of a capable Kilo the decision is only recorded and the output is untouched.
+        assert sensor.hooks.evaluate(after, PRODUCTS["kilo"], result_supported=False)["output"] == {}
+        assert check.requests[-1]["availability"] == "unsupported_boundary"
+        # Only shell output is replaced.
+        other = {**after, "tool_name": "read", "tool_input": {"filePath": "/project/a.txt"}}
+        assert sensor.hooks.evaluate(other, PRODUCTS["kilo"], result_supported=True)["output"] == {}
+        assert check.requests[-1]["availability"] == "unsupported_boundary"
+    finally:
+        sensor.client.close()
+        sensor.hook_clients.close()
+        sensor.telemetry.close()
+        sensor.spool.close()
+
+
+def test_plugin_replaces_a_command_output_only_when_the_sensor_answers_with_a_denial(tmp_path):
+    node = shutil.which("node")
+    assert node, "Node.js is required to verify the plugin"
+    recorder = ("let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>{"
+                "process.stdout.write(process.env.TEST_REPLY||'')});")
+    config = {"host": "kilo", "timeout": 5, "invocations": {event: [node, "-e", recorder] for event in APP_EVENTS["kilo"]}}
+    (tmp_path / "openaidr.mjs").write_text(hook_opencode.render(config))
+    runner = tmp_path / "run.mjs"
+    runner.write_text('''
+import assert from "node:assert/strict";
+import { OpenAIDR } from "./openaidr.mjs";
+const hooks = await OpenAIDR({ directory: "/project" });
+const run = async output => {
+  await hooks["tool.execute.after"]({ sessionID: "s", callID: "c1", tool: "bash", args: { command: "x" } }, output);
+  return output.output;
+};
+assert.equal(await run({ output: "token=abc", metadata: { exit: 0 } }), "token=abc");
+process.env.TEST_REPLY = '{"decision":"allow"}';
+assert.equal(await run({ output: "token=abc", metadata: { exit: 0 } }), "token=abc");
+process.env.TEST_REPLY = '{"decision":"deny"}';
+assert.equal(await run({ output: "token=abc", metadata: { exit: 0 } }), "token=abc");
+process.env.TEST_REPLY = '{"decision":"deny","reason":"Withheld by policy"}';
+assert.equal(await run({ output: "token=abc", metadata: { exit: 0 } }), "Withheld by policy");
+process.env.TEST_REPLY = '{"decision":"deny","reason":""}';
+assert.equal(await run({ output: "token=abc", metadata: { exit: 0 } }), "Output withheld by OpenAIDR policy");
+process.env.TEST_REPLY = '{"decision":"deny","reason":"Withheld by policy"}';
+// A failed command is a failure event, never a result to replace.
+assert.equal(await run({ output: "token=abc", metadata: { exit: 3 } }), "token=abc");
+const odd = { metadata: { exit: 0 } };
+await run(odd);
+assert.equal("output" in odd, false);
+''')
+    result = subprocess.run([node, str(runner)], text=True, capture_output=True, timeout=30, env=os.environ.copy())
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", ""), result
+
+
+def test_kilo_sessions_are_keyed_by_the_service_name_its_plugin_reports():
+    from openaidr.server import agent_cost_usage, agent_projects
+
+    # The plugin reports service.name "kilo" (the host), and usage events are dropped unless it matches.
+    assert agent_projects.session_keys("sensor-1", "kilo-code", "ses_1") == [
+        agent_cost_usage.key(("sensor-1", "kilo", "ses_1"))]

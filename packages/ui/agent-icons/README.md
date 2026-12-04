@@ -51,3 +51,7 @@ Product trademarks remain the property of their respective owners.
 
 - `hermes.png`: [Hermes Agent publisher favicon](https://github.com/NousResearch/hermes-agent/blob/290080e19e8e143d35f67427e89aed662161faf8/website/static/img/favicon-32x32.png),
   under the [MIT license](hermes.LICENSE).
+
+- `kilo-code.png`: the marketplace icon of the [Kilo Code VS Code extension](https://github.com/Kilo-Org/kilocode)
+  (`assets/icons/logo-outline-black.png`, version 7.8.32), under the
+  [MIT license](kilo-code.LICENSE). The CLI and the extension share it.

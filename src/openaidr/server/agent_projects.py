@@ -19,6 +19,7 @@ SERVICES = {
     "cursor": ("cursor",),
     "hermes-agent": ("hermes-agent",),
     "opencode": ("opencode",),
+    "kilo-code": ("kilo",),
     "workbuddy": ("workbuddy",),
 }
 SCOPE = "tenant_id=%s AND sensor_id=%s AND product=%s AND session_id=%s"

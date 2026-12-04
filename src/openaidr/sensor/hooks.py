@@ -55,6 +55,8 @@ from .local_http import BoundedThreadingMixIn, HookAdmissionMixIn, LoopbackHTTPS
 from . import hook_runtime, workbuddy
 
 AGENTS = tuple(PRODUCTS)
+# Agents whose hooks are one generated plugin file (see hook_opencode), not a settings entry.
+PLUGIN_AGENTS = ("opencode", "kilo")
 # Callers without a timeout owner get a decision only if evaluation finishes
 # within this grace after the check deadline (response formatting time).
 LEGACY_RESULT_GRACE_SECONDS = 0.05
@@ -104,6 +106,7 @@ HOMES = {
     "cursor": (None, ".cursor", "hooks.json"),
     "antigravity": (None, ".gemini/config", "hooks.json"),
     "opencode": ("OPENCODE_CONFIG_DIR", ".config/opencode", "plugins/openaidr.js"),
+    "kilo": ("KILO_CONFIG_DIR", ".config/kilo", "plugin/openaidr.js"),
     "hermes": ("HERMES_HOME", ".hermes", "config.yaml"),
     "workbuddy": ("WORKBUDDY_CONFIG_DIR", ".workbuddy-ai", "settings.json"),
 }
@@ -116,8 +119,8 @@ def _environment_home(agent):
     value = os.environ.get(variable) if variable else None
     if agent == "workbuddy" and value:
         value = value.strip()
-    if agent == "opencode" and not value and os.environ.get("XDG_CONFIG_HOME"):
-        value = str(Path(os.environ["XDG_CONFIG_HOME"]) / "opencode")
+    if agent in PLUGIN_AGENTS and not value and os.environ.get("XDG_CONFIG_HOME"):
+        value = str(Path(os.environ["XDG_CONFIG_HOME"]) / agent)
     return Path(value).expanduser().resolve() if value else None
 
 
@@ -215,8 +218,12 @@ def settings_paths(config=None):
             "codex_config": codex_config_path(config)}
 
 
-def detect_apps(config=None):
-    """Find local apps without mistaking a Gemini config directory for Antigravity."""
+def detect_apps(config=None, *, installed_only=False):
+    """Find local apps without mistaking a Gemini config directory for Antigravity.
+
+    A leftover agent directory counts as presence for hook setup. ``installed_only`` ignores it and
+    requires a binary or an editor extension, for callers that report an installation.
+    """
     from .integrations import BINARY_DIRECTORIES
 
     result = {}
@@ -227,14 +234,17 @@ def detect_apps(config=None):
         if sys.platform == "win32" and agent in ("cursor", "antigravity"):
             local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData/Local")
             directories.append(local / ("cursor-agent" if agent == "cursor" else "agy/bin"))
-        names = {"cursor": ("cursor", "cursor-agent"), "antigravity": ("agy", "antigravity")}.get(agent, (agent,))
-        found = any(path.is_dir() for path in directories) or any(shutil.which(name) for name in names)
+        names = {"cursor": ("cursor", "cursor-agent"), "antigravity": ("agy", "antigravity"),
+                 "kilo": ("kilo", "kilocode")}.get(agent, (agent,))
+        found = (not installed_only and any(path.is_dir() for path in directories)) or any(shutil.which(name) for name in names)
         for directory in BINARY_DIRECTORIES + ("~/.opencode/bin",):
             for name in names:
                 path = Path(directory).expanduser() / (name + ".exe" if os.name == "nt" else name)
                 found = found or (path.is_file() and os.access(path, os.X_OK))
-        if agent == "copilot":
-            found = found or any(any((home / folder / "extensions").glob("github.copilot-chat-*"))
+        # Editor extensions that bundle the agent: Copilot Chat, and Kilo Code (its own CLI binary).
+        extension = {"copilot": "github.copilot-chat-*", "kilo": "kilocode.kilo-code-*"}.get(agent)
+        if extension:
+            found = found or any(any((home / folder / "extensions").glob(extension))
                                  for folder in (".vscode", ".vscode-insiders"))
         if sys.platform == "darwin" and agent in ("cursor", "antigravity"):
             found = found or any((base / (agent.capitalize() + ".app")).is_dir()
@@ -486,10 +496,10 @@ def install(path, executable="openaidr", agent="claude", config_path=None, *, ex
     turned off in Codex or Antigravity. Automatic setup passes the default."""
     if agent == "codex":
         return install_codex(path, executable, config_toml, config_path=config_path, explicit=explicit)
-    if agent == "opencode":
+    if agent in PLUGIN_AGENTS:
         from . import hook_opencode
 
-        return hook_opencode.install(path, executable, config_path)
+        return hook_opencode.install(path, executable, config_path, agent)
     if agent == "workbuddy" and workbuddy.hook_shell_unavailable():
         remove_unstartable_workbuddy(path, config_path)
         if explicit:
@@ -542,10 +552,10 @@ def uninstall(path, agent="claude", config_toml=None, *, config_path=None):
     """
     if agent == "codex":
         return uninstall_codex(path, config_toml, config_path=config_path)
-    if agent == "opencode":
+    if agent in PLUGIN_AGENTS:
         from . import hook_opencode
 
-        return hook_opencode.uninstall(path, config_path)
+        return hook_opencode.uninstall(path, config_path, agent)
     path = Path(path)
 
     def update(files):
@@ -571,7 +581,7 @@ def uninstall(path, agent="claude", config_toml=None, *, config_path=None):
 
 def present(path=None, agent="claude"):
     """True when the settings still hold any OpenAIDR handler, runnable or not."""
-    if agent == "opencode":
+    if agent in PLUGIN_AGENTS:
         from . import hook_opencode
 
         return hook_opencode.present(path or settings_path(agent))
@@ -597,7 +607,7 @@ def settings_disabled(settings, agent, path=None):
 
 def coverage(path=None, agent="claude"):
     """The managed events with an available OpenAIDR hook executable."""
-    if agent == "opencode":
+    if agent in PLUGIN_AGENTS:
         from . import hook_opencode
 
         return set(managed_events(agent)) if hook_opencode.available(path or settings_path(agent)) else set()
@@ -626,7 +636,7 @@ def installed(path=None, agent="claude"):
 def current(config_path, agent="claude", path=None):
     """Every managed event uses the desired agent, event and sensor config."""
     path = path or settings_path(agent)
-    if agent == "opencode":
+    if agent in PLUGIN_AGENTS:
         from . import hook_opencode
 
         return hook_opencode.current(path, config_path)
@@ -682,7 +692,7 @@ def validate_codex_matchers(settings):
 
 def executables(agent="claude", path=None):
     """The executables this agent's OpenAIDR hook commands run."""
-    if agent == "opencode":
+    if agent in PLUGIN_AGENTS:
         from . import hook_opencode
 
         return hook_opencode.executables(path or settings_path(agent))
@@ -1168,7 +1178,7 @@ def status(paths=None, config=None):
         if agent == "hermes":
             result[agent]["approval_pending"] = present(paths[agent], agent) and not hermes_approved(paths[agent])
         try:
-            if agent != "opencode" and settings_disabled(load_settings(paths[agent]), agent, paths[agent]):
+            if agent not in PLUGIN_AGENTS and settings_disabled(load_settings(paths[agent]), agent, paths[agent]):
                 result[agent]["disabled"] = True
         except (OSError, ValueError):
             pass
@@ -1357,8 +1367,44 @@ def record_result_capability(config_path, agent):
         return
 
 
+# Kilo Code announces its own version in its environment. 7.8.32 is the first one verified to hand a
+# plugin-replaced tool output to the model.
+KILO_MIN_RESULT_VERSION = (7, 8, 32)
+
+
+def kilo_result_capable(pid=None):
+    """True when the hook runs under a Kilo process and the version Kilo reports is a capable one.
+
+    Nothing is executed. Kilo sets KILOCODE_VERSION after it starts: Windows shows that in the Kilo
+    process, while on Linux and macOS only the processes it starts afterwards, such as the hook,
+    inherit it. Both are read, the Kilo process first, and only a process of the same user (or a
+    privileged one) can be inspected.
+    """
+    try:
+        hook = current = psutil.Process(pid) if pid is not None else psutil.Process()
+        for _ in range(12):
+            current = current.parent()
+            if current is None:
+                break
+            # npm's launcher starts a cached binary named ".kilo"; the extension and Windows use "kilo".
+            if Path(current.exe()).stem.lower().lstrip(".") == "kilo":
+                for process in (current, hook):
+                    try:
+                        match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", process.environ().get("KILOCODE_VERSION", ""))
+                    except (OSError, psutil.Error):
+                        continue
+                    if match:
+                        return tuple(map(int, match.groups())) >= KILO_MIN_RESULT_VERSION
+                return False
+    except (OSError, ValueError, psutil.Error):
+        pass
+    return False
+
+
 def result_capable(config, agent, *, pid=None):
     """Bind result replacement to the probed native executable, including upgrades."""
+    if agent == "kilo":
+        return kilo_result_capable(pid)
     try:
         path = Path(config["data_dir"]) / (agent + "-hook-capability.json")
         with path.open() as stream:

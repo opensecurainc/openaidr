@@ -139,8 +139,8 @@ def usage(attrs, kind, *, when=None, catalog=None):
     cost = None if native_unpriced else number(attrs.get("cost_usd_micros"))
     if not native_unpriced:
         cost = cost / 1_000_000 if cost is not None else number(attrs.get("cost_usd"))
-    if kind == "opencode.api_request" and cost == 0:
-        cost = None  # OpenCode also returns zero when its model prices are missing.
+    if kind in ("opencode.api_request", "kilo.api_request") and cost == 0:
+        cost = None  # OpenCode and its Kilo fork also return zero when model prices are missing.
     source = "reported" if cost is not None else "unpriced"
     model = text(attrs, "model", "gen_ai.response.model", "gen_ai.request.model")
     if (
@@ -201,7 +201,7 @@ def extract(export, *, catalog=None):
             elif service == "cursor" and name == "api_request":
                 name = "cursor.api_request"
         cursor = name == "cursor.api_request"
-        if name == "opencode.api_request" and (service != "opencode" or not text(attrs, "request_id")):
+        if name in ("opencode.api_request", "kilo.api_request") and (service != name.split(".")[0] or not text(attrs, "request_id")):
             continue
         if cursor:
             team = token(attrs, "cursor.team.id")
@@ -212,7 +212,7 @@ def extract(export, *, catalog=None):
             continue
         if name == "workbuddy.api_request" and (service != "workbuddy" or not text(attrs, "request_id")):
             continue
-        is_usage = name in {"claude_code.api_request", "cowork.api_request", "codex.api_request", "copilot.api_request", "cursor.api_request", "hermes.api_request", "opencode.api_request", "workbuddy.api_request"} or (
+        is_usage = name in {"claude_code.api_request", "cowork.api_request", "codex.api_request", "copilot.api_request", "cursor.api_request", "hermes.api_request", "opencode.api_request", "kilo.api_request", "workbuddy.api_request"} or (
             name == "codex.sse_event"
             and attrs.get("event.kind") == "response.completed"
         )
@@ -245,7 +245,7 @@ def extract(export, *, catalog=None):
             # request ID survives that change, batching, and delivery retries.
             identity = (str(export["sensor_id"]), service, request_id)
         elif request_id:
-            identity = (*scope, name, request_id) if name in ("copilot.api_request", "hermes.api_request", "opencode.api_request") else (name.split(".")[0], request_id)
+            identity = (*scope, name, request_id) if name in ("copilot.api_request", "hermes.api_request", "opencode.api_request", "kilo.api_request") else (name.split(".")[0], request_id)
             if service == "cowork" and text(attrs, "openaidr.cowork.account"):
                 identity = (*identity, text(attrs, "openaidr.cowork.account"))
         elif stamp:

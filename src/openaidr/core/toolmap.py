@@ -282,6 +282,15 @@ APP_TOOLS = {
         "edits": {"edit": ("filePath",), "multiedit": ("filePath",)},
         "fetches": {"webfetch": "url"},
     },
+    # Kilo Code is an OpenCode fork. Only tools present in its source are listed:
+    # it has no `list` or `multiedit` tool, and `bash` is the shell tool on every platform.
+    "kilo-code": {
+        "commands": {"bash": ("command", "workdir")},
+        "reads": {"read": ("filePath",), "glob": ("path",), "grep": ("path",)},
+        "writes": {"write": ("filePath",)},
+        "edits": {"edit": ("filePath",)},
+        "fetches": {"webfetch": "url"},
+    },
     "hermes-agent": {
         "commands": {"terminal": ("command", "cwd")},
         "reads": {"read_file": ("path",), "search_files": ("path",)},
@@ -310,6 +319,6 @@ def map_app_tool(product, name, args):
                 return [{"kind": "file.read" if op == "read" else "file.write", "file": {"path": path, "op": op}}]
     if name in tools["fetches"] and (url := first(args, tools["fetches"][name])):
         return [network(url)]
-    if product == "opencode" and name == "apply_patch":
+    if product in ("opencode", "kilo-code") and name == "apply_patch":
         return [{"kind": "file.write", "file": f} for f in parse_patch_files(first(args, "patchText"))] or [{"kind": "tool.call"}]
     return [{"kind": "tool.call"}]

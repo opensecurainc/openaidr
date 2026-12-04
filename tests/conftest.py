@@ -125,7 +125,7 @@ def isolated_hook_paths(tmp_path, monkeypatch):
 
     # Mocked setup tests must not discover the test runner's own OS service.
     monkeypatch.setattr(service, "needs_migration", lambda: False)
-    monkeypatch.setattr(hooks, "detect_apps", lambda config=None: {agent: False for agent in hooks.APP_EVENTS})
+    monkeypatch.setattr(hooks, "detect_apps", lambda config=None, **_: {agent: False for agent in hooks.APP_EVENTS})
     hook_dir = tmp_path / "hook-homes"
     hook_dir.mkdir(exist_ok=True)
     monkeypatch.setenv("GEMINI_CLI_HOME", str(hook_dir))

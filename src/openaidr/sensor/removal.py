@@ -127,7 +127,7 @@ def remove_hooks(config, agent, *, path=None, config_toml=None):
         return
     # Another manually configured sensor can share the user's agent settings.
     # Leave its handlers untouched rather than removing all OpenAIDR hooks.
-    if agent == "opencode":
+    if agent in hooks.PLUGIN_AGENTS:
         from . import hook_opencode
 
         commands = hook_opencode.read(path)["commands"].values() if hook_opencode.present(path) else []

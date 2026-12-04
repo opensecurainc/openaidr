@@ -272,6 +272,8 @@ export function productLabel(product: string | undefined) {
       return "Antigravity";
     case "opencode":
       return "OpenCode";
+    case "kilo-code":
+      return "Kilo Code";
     case "hermes-agent":
       return "Hermes Agent";
     case "workbuddy":

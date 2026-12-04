@@ -1,8 +1,10 @@
 import { execFile } from "node:child_process";
 import { userInfo } from "node:os";
 
-// OpenCode 1.x loads the same server plugin for its desktop app and CLI.
+// OpenCode 1.x loads the same server plugin for its desktop app and CLI. Kilo Code, an
+// OpenCode fork, loads it in its CLI and VS Code extension; `host` names which one installed it.
 export const OpenAIDR = async ({ directory }) => {
+  const host = openaidr.host ?? "opencode";
   // Only messages observed before inference are live requests. Fork/import
   // events also replay completed steps with new IDs and must not add usage.
   const messages = new Map();
@@ -11,6 +13,15 @@ export const OpenAIDR = async ({ directory }) => {
   const identifier = value => typeof value === "string" && value.length > 0 && value.length <= 256;
   const zero = tokens => tokens && [tokens.input, tokens.output, tokens.reasoning,
     tokens.cache?.read, tokens.cache?.write].every(value => value === 0);
+  // Failure and stop events exist only for hosts whose installation registered them.
+  const reports = event => Array.isArray(openaidr.invocations?.[event]);
+  // Calls our own denial blocked are not failures, and each failed call is reported once.
+  const denied = new Set(), failed = new Set();
+  const remember = (set, id) => {
+    if (!identifier(id)) return;
+    set.add(id);
+    if (set.size > 4096) set.delete(set.values().next().value);
+  };
   async function usage(event) {
     if (!openaidr.telemetry) return;
     if (event?.type === "message.updated") {
@@ -46,14 +57,14 @@ export const OpenAIDR = async ({ directory }) => {
     const attributes = data => Object.entries(data).filter(([,value]) =>
       typeof value === "number" || typeof value === "string" && value.length <= 4096)
       .map(([key,value]) => ({key,value:typeof value === "number" ? {doubleValue:value} : {stringValue:value}}));
-    const resource = {"service.name":"opencode", "process.cwd":directory};
+    const resource = {"service.name":host, "process.cwd":directory};
     try { resource["os.user"] = userInfo().username; } catch {}
     try {
       const response = await fetch(openaidr.telemetry.endpoint, {
         method:"POST", headers:{"Content-Type":"application/json"},
         signal:AbortSignal.timeout(1000), redirect:"error",
         body:JSON.stringify({resourceLogs:[{resource:{attributes:attributes(resource)},scopeLogs:[{
-          scope:{name:"openaidr.opencode"},logRecords:[{eventName:"opencode.api_request",
+          scope:{name:`openaidr.${host}`},logRecords:[{eventName:`${host}.api_request`,
             timeUnixNano:(BigInt(Date.now()) * 1000000n).toString(),attributes:attributes(values)}],
         }]}]}),
       });
@@ -90,6 +101,16 @@ export const OpenAIDR = async ({ directory }) => {
       return {};
     }
   }
+  // A tool that throws never reaches tool.execute.after; only its message part reports the error.
+  async function failure(part) {
+    if (part?.type !== "tool" || part.state?.status !== "error" || !identifier(part.callID)
+        || denied.has(part.callID) || failed.has(part.callID)) return;
+    remember(failed, part.callID);
+    await check("PostToolUseFailure", {
+      session_id: part.sessionID, tool_use_id: part.callID, tool_name: part.tool,
+      tool_input: part.state.input, error: String(part.state.error ?? ""),
+    });
+  }
   return {
     "tool.execute.before": async (input, output) => {
       const reply = await check("PreToolUse", {
@@ -97,14 +118,29 @@ export const OpenAIDR = async ({ directory }) => {
         tool_name: input?.tool, tool_input: output?.args,
       });
       if (reply.decision === "deny" && typeof reply.reason === "string") {
+        remember(denied, input?.callID);
         throw new Error(reply.reason || "Blocked by OpenAIDR policy");
       }
     },
     "tool.execute.after": async (input, output) => {
-      await check("PostToolUse", {
+      const exit = output?.metadata?.exit;
+      // A shell command that exits non-zero returns normally, so its status is the only failure signal.
+      if (reports("PostToolUseFailure") && Number.isSafeInteger(exit) && exit !== 0) {
+        remember(failed, input?.callID);
+        await check("PostToolUseFailure", {
+          session_id: input?.sessionID, tool_use_id: input?.callID, tool_name: input?.tool,
+          tool_input: input?.args, error: `Exit code: ${exit}\n${output?.output ?? ""}`,
+        });
+        return;
+      }
+      const reply = await check("PostToolUse", {
         session_id: input?.sessionID, tool_use_id: input?.callID,
         tool_name: input?.tool, tool_input: input?.args, tool_response: output?.output,
       });
+      // Only a host whose capability the sensor verified is ever answered with a denial here.
+      if (reply.decision === "deny" && typeof reply.reason === "string" && typeof output?.output === "string") {
+        output.output = reply.reason || "Output withheld by OpenAIDR policy";
+      }
     },
     "chat.message": async (input, output) => {
       if (!Array.isArray(output?.parts)) return;
@@ -116,6 +152,10 @@ export const OpenAIDR = async ({ directory }) => {
       await usage(event);
       if (event?.type === "session.created") {
         await check("SessionStart", { session_id: event.properties?.info?.id });
+      } else if (event?.type === "session.idle" && reports("Stop")) {
+        await check("Stop", { session_id: event.properties?.sessionID });
+      } else if (event?.type === "message.part.updated" && reports("PostToolUseFailure")) {
+        await failure(event.properties?.part);
       }
     },
   };

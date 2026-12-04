@@ -13,6 +13,10 @@ LIMIT = 200
 MAX_BYTES = 600 << 10
 STATUSES = ("ok", "partial", "error", "unavailable")
 METADATA = ("description", "license", "repository_url", "source_url", "revision", "content_sha256")
+# Agents whose installation the scans cannot see (an editor extension, a per-user binary) but that the
+# hook setup already detects. Only a binary or an extension counts, not a leftover configuration
+# directory. Their presence is reported as detected, without a version or a location.
+HOOK_DETECTED = {"kilo": "Kilo Code"}
 
 
 def record_id(source, root, row):
@@ -60,6 +64,16 @@ def _locations(snapshot, components):
     for row in snapshot["applications"]:
         locations[row["source"]]["components"].append(row)
     return list(locations.values())
+
+
+def _hook_detected(config):
+    from . import hooks
+
+    try:
+        found = hooks.detect_apps(config, installed_only=True)
+    except (OSError, ValueError):
+        return []
+    return [(agent, name) for agent, name in HOOK_DETECTED.items() if found.get(agent)]
 
 
 def read(config):
@@ -117,6 +131,16 @@ def read(config):
                 coverage(name, status, stamp, message)
         except (ValueError, TypeError, KeyError, AttributeError):
             coverage(source, "unavailable", None, "The saved scan could not be read completely.")
+    detected = _hook_detected(config)
+    if detected:
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        location = dict(source="hook-detection", status="ok", root="")
+        known = {item["product"] for item in groups["apps"]["items"]}
+        for agent, name in detected:
+            projected = _item(dict(name=name, kind="application", scope="user", identifier=f"hook-detection:{agent}"), location, stamp, native=True)
+            if projected and projected[1]["product"] not in known:
+                groups["apps"]["items"].append(projected[1])
+        coverage("hook-detection", "ok", stamp)
     values = sorted(sources.values(), key=lambda row: row["source"])
     status = ("complete" if values and all(row["status"] == "ok" for row in values) else
               "unavailable" if not values or all(row["status"] == "unavailable" for row in values) else "partial")

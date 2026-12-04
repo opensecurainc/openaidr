@@ -5,10 +5,17 @@ import json
 PRODUCTS = {
     "claude": "claude-code", "codex": "codex-cli", "copilot": "github-copilot",
     "cursor": "cursor", "antigravity": "antigravity", "opencode": "opencode", "hermes": "hermes-agent",
-    "workbuddy": "workbuddy",
+    "workbuddy": "workbuddy", "kilo": "kilo-code",
 }
 ROUTES = {product: "/v1/hooks/" + ("codex" if agent == "codex" else product)
           for agent, product in PRODUCTS.items()}
+
+# OpenCode and Kilo Code (an OpenCode fork, in its CLI and VS Code extension)
+# load the same plugin hooks.
+PLUGIN_EVENTS = {
+    "PreToolUse": "tool.execute.before", "PostToolUse": "tool.execute.after",
+    "UserPromptSubmit": "chat.message", "SessionStart": "session.created",
+}
 
 # Canonical event -> native configuration key. Do not register both generic
 # and tool-specific hooks: that would evaluate the same call twice.
@@ -27,10 +34,10 @@ APP_EVENTS = {
         "SessionStart": "sessionStart", "SessionEnd": "sessionEnd", "Stop": "afterAgentResponse",
     },
     "antigravity": {event: event for event in ("PreToolUse", "PostToolUse", "SessionStart", "Stop")},
-    "opencode": {
-        "PreToolUse": "tool.execute.before", "PostToolUse": "tool.execute.after",
-        "UserPromptSubmit": "chat.message", "SessionStart": "session.created",
-    },
+    "opencode": dict(PLUGIN_EVENTS),
+    # Kilo Code also reports failed tool calls (a thrown tool error, or a shell command that exits
+    # non-zero) and the end of a turn. Both are recorded only: the agent has already moved on.
+    "kilo": {**PLUGIN_EVENTS, "PostToolUseFailure": "message.part.updated", "Stop": "session.idle"},
     "hermes": {
         "PreToolUse": "pre_tool_call", "PostToolUse": "post_tool_call",
         "UserPromptSubmit": "pre_llm_call", "Stop": "post_llm_call",
@@ -44,7 +51,10 @@ def controls(product, event):
     """Result replacement for existing agents also needs executable evidence."""
     if product not in APP_PRODUCTS:
         return True
-    return event == "PreToolUse" or (product == "cursor" and event == "UserPromptSubmit")
+    # Kilo Code's plugin can also replace a shell command's output. That needs evidence of a capable
+    # Kilo, which the sensor checks per call (hooks.kilo_result_capable).
+    return (event == "PreToolUse" or (product == "cursor" and event == "UserPromptSubmit")
+            or (product == "kilo-code" and event == "PostToolUse"))
 
 
 def normalize(product, payload):
