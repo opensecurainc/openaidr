@@ -8,7 +8,7 @@ import stat
 import time
 from xml.parsers.expat import ExpatError
 
-from .privacy import PrivacyGuard
+from .privacy import INSPECT_FLAGS, PrivacyGuard
 
 COLUMNS = ("path", "name", "identifier", "version")
 
@@ -43,7 +43,7 @@ def app_rows(context):
         metadata = Path(path) / "Contents/Info.plist"
         try:
             guard.check(metadata)
-            fd = os.open(metadata, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            fd = os.open(metadata, INSPECT_FLAGS)
             with os.fdopen(fd, "rb") as stream:
                 before = os.fstat(stream.fileno())
                 if not stat.S_ISREG(before.st_mode) or before.st_size > 1 << 20:

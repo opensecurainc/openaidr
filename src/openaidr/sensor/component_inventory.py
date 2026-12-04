@@ -656,7 +656,8 @@ def _component(root, row):
     else:
         if ecosystem == "npm":
             path = str(Path(path).parent)
-        key = str(Path(path).relative_to(root["root"]))
+        # Identity is the same on every OS, so a component keeps its key across operating systems.
+        key = Path(path).relative_to(root["root"]).as_posix()
     if not all((_text(name, 1024), _text(identifier, 2048), _text(path, 8192))):
         raise ValueError("Invalid component identity")
     if len(key) > 2048:

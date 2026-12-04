@@ -1,3 +1,4 @@
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -181,3 +182,20 @@ def test_extensions_keep_safe_metadata_and_skip_protected_targets(
     coverage = [r for r in rows if r["record"] == "coverage"]
     assert coverage[0]["status"] == ("ok" if kind == "mcp" else "partial")
     assert all(r["status"] == "unavailable" for r in coverage[1:])
+
+
+def test_inventories_open_files_on_a_platform_without_the_posix_open_flags(tmp_path, monkeypatch):
+    # Windows has neither O_NONBLOCK nor O_CLOEXEC. Load a private copy of the module as it would import there.
+    for flag in ("O_NONBLOCK", "O_CLOEXEC"):
+        monkeypatch.delattr(os, flag, raising=False)
+    spec = importlib.util.spec_from_file_location("privacy_without_posix_flags", privacy.__file__)
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    path = tmp_path / "manifest.json"
+    path.write_bytes(b"{}\r\n")
+    with os.fdopen(os.open(path, probe.INSPECT_FLAGS), "rb") as stream:
+        assert stream.read() == b"{}\r\n"
+    monkeypatch.undo()
+    # Where the flags exist, the real module asks for them, so a FIFO still cannot block an inventory.
+    for flag in ("O_NONBLOCK", "O_CLOEXEC"):
+        assert privacy.INSPECT_FLAGS & getattr(os, flag, 0) == getattr(os, flag, 0)

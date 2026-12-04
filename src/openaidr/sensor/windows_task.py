@@ -208,12 +208,16 @@ def register(console_executable, config_path, *, timeout=None):
 # compared before the task is trusted, as ADR validates its task definition.
 _DRIFT = (
     "$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value\n"
-    "function Sid($name) { try { ([System.Security.Principal.NTAccount]$name).Translate("
+    "function Sid($name) { if ($name -match '^S-1-') { return $name }; try { ([System.Security.Principal.NTAccount]$name).Translate("
     "[System.Security.Principal.SecurityIdentifier]).Value } catch { '' } }\n"
     "$drift = @()\n"
     "if (@($task.Actions).Count -ne 1) { $drift += 'actions' }\n"
     "$p = $task.Principal\n"
-    "if ((Sid $p.UserId) -ne $sid -or [string]$p.LogonType -ne 'Interactive' -or "
+    # The scheduler reports a domain account without its domain, and a local account of the same name then
+    # resolves to another SID. The task definition keeps the exact SID, so read it from there.
+    "$owner = ''\n"
+    "try { $owner = [string]([xml](Export-ScheduledTask -TaskName $taskName)).Task.Principals.Principal.UserId } catch {}\n"
+    "if ((Sid $(if ($owner) { $owner } else { $p.UserId })) -ne $sid -or [string]$p.LogonType -ne 'Interactive' -or "
     "[string]$p.RunLevel -ne 'Limited') { $drift += 'principal' }\n"
     "$triggers = @($task.Triggers)\n"
     # Each trigger must keep working: no end date, and the relaunch repeats

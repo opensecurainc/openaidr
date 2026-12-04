@@ -10,6 +10,13 @@ import sys
 
 SKIPPED = "Location skipped to avoid macOS privacy prompts."
 
+# Flags to open a file that an inventory has not yet confirmed is a regular file. O_NONBLOCK keeps a named pipe
+# from blocking the open and O_CLOEXEC keeps the descriptor out of child processes; both exist only on POSIX.
+# Windows does not open named pipes by path, and wants O_BINARY.
+INSPECT_FLAGS = os.O_RDONLY
+for _flag in ("O_NONBLOCK", "O_CLOEXEC", "O_BINARY"):
+    INSPECT_FLAGS |= getattr(os, _flag, 0)
+
 
 class PrivacySkip(PermissionError):
     pass

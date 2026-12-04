@@ -1,1 +1,4 @@
 /dependencies/api-runtime/* -text
+# Run by Linux, in an image or a shell: a CRLF checkout breaks the shebang line.
+scripts/local_bootstrap.py text eol=lf
+*.sh text eol=lf

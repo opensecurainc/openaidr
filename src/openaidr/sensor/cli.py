@@ -695,12 +695,13 @@ def main(argv=None):
             with stop_on_signals(stop):
                 Sensor(config, app_version()).run(stop)
         elif args.command == "status":
+            listener_error = None
             try:
                 live = hooks.local_request(config, "GET", "/v1/status")
             except Exception as exc:
                 if args.json:
                     raise ValueError("sensor not running: " + str(exc)) from exc
-                live = None
+                live, listener_error = None, exc
             if args.json:
                 print(json.dumps(live))
                 return 0
@@ -744,6 +745,9 @@ def main(argv=None):
                         print("Component inventory error: " + components["last_error"])
                 if live["ship"].get("last_error"):
                     print("Ship error: " + live["ship"]["last_error"])
+            elif (answered := getattr(getattr(listener_error, "response", None), "status_code", None)):
+                # Something answered, so a listener is up and refuses this configuration's token.
+                print(f"Listener:  {config['listen']} answered HTTP {answered}; this configuration may not match the running sensor")
             else:
                 print("Listener:  not reachable at " + config["listen"])
         else:

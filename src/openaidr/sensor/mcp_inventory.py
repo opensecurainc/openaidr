@@ -7,7 +7,7 @@ import stat
 import time
 import tomllib
 
-from .privacy import PrivacyGuard, PrivacySkip, SKIPPED
+from .privacy import INSPECT_FLAGS, PrivacyGuard, PrivacySkip, SKIPPED
 
 MAX_FILE = 1 << 20
 MAX_NODES = 20000
@@ -100,7 +100,7 @@ class _Scan:
             self.check()
             self.privacy.check(path)
             # Opening a FIFO must not block before we can reject its file type.
-            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            fd = os.open(path, INSPECT_FLAGS)
         except PrivacySkip:
             coverage.update(status="unavailable", message=SKIPPED)
             return [coverage]

@@ -3989,3 +3989,50 @@ def test_windows_explicit_start_migrates_legacy_registration(tmp_path, monkeypat
     monkeypatch.setattr(windows_task, "start", lambda **_: calls.append(("start",)))
     service.windows_manage(action, cfg)
     assert calls == [("register", str(tmp_path / "openaidr.exe"), cfg.path), ("start",)]
+
+
+@pytest.mark.parametrize("failure,expected", [
+    (httpx.HTTPStatusError("denied", request=httpx.Request("GET", "http://x"), response=httpx.Response(401)),
+     "answered HTTP 401"),
+    (httpx.ConnectError("refused"), "not reachable at"),
+])
+def test_status_tells_a_listener_that_refuses_this_configuration_from_one_that_is_down(
+        tmp_path, monkeypatch, capsys, failure, expected):
+    cfg = config(tmp_path)
+    cfg.save()
+
+    def unanswered(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(hooks, "local_request", unanswered)
+    monkeypatch.setattr(service, "manage", lambda *_: "running")
+    assert cli.main(["status", "--config", str(cfg.path)]) == 0
+    assert expected in capsys.readouterr().out
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Runs the Windows PowerShell drift check")
+def test_task_principal_is_matched_by_the_sid_in_its_definition_not_by_a_name_the_scheduler_shortens():
+    from openaidr.sensor import windows_task
+
+    def principal_drift(owner_xml, reported_user):
+        script = (
+            "$taskName = 'OpenAIDR test'\n"
+            "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent()\n"
+            "function Export-ScheduledTask { param($TaskName) "
+            + (owner_xml + " }\n" if owner_xml else "throw 'task definition unavailable' }\n")
+            + "$task = [pscustomobject]@{ Actions = @(1); Triggers = @(); Settings = [pscustomobject]@{}; "
+            "Principal = [pscustomobject]@{ UserId = " + reported_user + "; LogonType = 'Interactive'; RunLevel = 'Limited' } }\n"
+            + windows_task._DRIFT
+            + "$drift -join ','\n"
+        )
+        return "principal" in windows_task._powershell(script, timeout=60).stdout.split(",")
+
+    definition = ("'<Task xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Principals>"
+                  "<Principal id=\"Author\"><UserId>' + {sid} + '</UserId></Principal></Principals></Task>'")
+    mine, other = "$me.User.Value", "'S-1-5-21-1-2-3-4'"
+    # The scheduler reports a name that resolves to no account (or to another one): the definition decides.
+    assert not principal_drift(definition.format(sid=mine), "'no-such-account-name'")
+    assert principal_drift(definition.format(sid=other), "$me.Name")
+    # Without a readable definition, the reported name is resolved as before.
+    assert not principal_drift(None, "$me.Name")
+    assert principal_drift(None, "'no-such-account-name'")

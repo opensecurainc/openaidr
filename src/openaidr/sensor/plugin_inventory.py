@@ -7,7 +7,7 @@ import stat
 import time
 from urllib.parse import urlsplit
 
-from .privacy import PrivacyGuard, PrivacySkip, SKIPPED
+from .privacy import INSPECT_FLAGS, PrivacyGuard, PrivacySkip, SKIPPED
 
 MAX_FILE = 1 << 20
 MAX_NODES = 20000
@@ -147,7 +147,7 @@ class _Scan:
         def manifest(path, portable):
             self.check()
             self.privacy.check(path)
-            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            fd = os.open(path, INSPECT_FLAGS)
             try:
                 with os.fdopen(fd, "rb", closefd=False) as stream:
                     before = os.fstat(fd)

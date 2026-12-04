@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import plistlib
 import runpy
+import shutil
 import socket
 import subprocess
 import sys
@@ -260,6 +261,38 @@ class Configuration(unittest.TestCase):
             result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(path.read_text(), before)
+
+    def test_configure_writes_the_file_where_the_platform_has_no_fchmod(self):
+        # Windows has no os.fchmod; configure must still write a complete file there.
+        saved = getattr(os, "fchmod", None)
+        if saved:
+            delattr(os, "fchmod")
+            self.addCleanup(setattr, os, "fchmod", saved)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative in ("scripts/local_stack.py", "src/openaidr/build_info.py"):
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((ROOT / relative).read_bytes())
+            stack = runpy.run_path(str(root / "scripts/local_stack.py"))
+            stack["ROOT"] = root
+            environment = {"OPENAIDR_BUILD_COMMIT": INFO["source_commit"],
+                           "OPENAIDR_COMMIT_TIMESTAMP": str(INFO["source_timestamp"]),
+                           "LOCALAPPDATA": directory, "XDG_CONFIG_HOME": directory}
+            with patch.dict(os.environ, environment), patch("pathlib.Path.home", return_value=root),                  patch.object(sys, "argv", ["local_stack.py", "configure"]):
+                stack["main"]()
+            configured = (root / ".env").read_text()
+            self.assertIn("POSTGRES_PASSWORD=", configured)
+            self.assertIn("OPENAIDR_BUILD_COMMIT=" + INFO["source_commit"], configured)
+
+    def test_scripts_that_linux_runs_stay_lf_on_every_checkout(self):
+        # A CRLF checkout (core.autocrlf on Windows) breaks the shebang line: env asks for python3 plus a CR.
+        if not (ROOT / ".git").exists() or not shutil.which("git"):
+            self.skipTest("needs a Git checkout")
+        for script in ("scripts/local_bootstrap.py", "setup.sh", "scripts/test_linux_install.sh"):
+            result = subprocess.run(["git", "check-attr", "eol", "--", script], cwd=ROOT,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.stdout.strip(), script + ": eol: lf", result.stderr)
 
     def test_port_selection_skips_an_existing_listener(self):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:

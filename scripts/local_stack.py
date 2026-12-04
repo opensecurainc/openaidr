@@ -59,7 +59,8 @@ def main():
                       "OPENAIDR_FREE_SECRET=" + secrets.token_urlsafe(32)])
     lines.extend(["OPENAIDR_BUILD_COMMIT=" + info["source_commit"], "OPENAIDR_COMMIT_TIMESTAMP=" + str(info["source_timestamp"])])
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.fchmod(fd, 0o600)
+    if hasattr(os, "fchmod"):  # absent on Windows, where the mode bits are ignored anyway
+        os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w") as stream:
         stream.write("\n".join(lines) + "\n")
     print("Configured " + str(target) + ". The admin password is in this file.")

@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from .privacy import PrivacyGuard, PrivacySkip, SKIPPED
+from .privacy import INSPECT_FLAGS, PrivacyGuard, PrivacySkip, SKIPPED
 
 MAX_FILE = 1 << 20
 MAX_HEADER = 64 << 10
@@ -207,7 +207,7 @@ class _Scan:
                 if not within_root(manifest):
                     return
                 # O_NONBLOCK prevents a named pipe from hanging before fstat.
-                fd = os.open(manifest, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+                fd = os.open(manifest, INSPECT_FLAGS)
                 with os.fdopen(fd, "rb") as stream:
                     before = os.fstat(stream.fileno())
                     if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_FILE:
