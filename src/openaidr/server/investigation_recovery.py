@@ -12,7 +12,9 @@ from . import session_aggregation as aggregation, session_investigator as inv
 
 
 def _row(st, tenant, ident, *, conn=None):
-    return st.one("""SELECT b.*,a.job_id,a.claim_token,r.state AS billing_state FROM session_investigation_submissions b
+    return st.one("""SELECT b.attempt_id,b.tenant_id,b.api_tenant_id,b.origin,b.request_sha256,b.remote_id,
+        b.remote_status,b.create_started_at,b.cancel_requested,b.publication,b.closed_at,b.last_error,a.job_id,a.claim_token,r.state AS billing_state
+        FROM session_investigation_submissions b
         JOIN session_investigation_attempts a ON a.id=b.attempt_id AND a.tenant_id=b.tenant_id
         JOIN session_investigation_jobs j ON j.id=a.job_id AND j.tenant_id=a.tenant_id
         LEFT JOIN service_credit_receipts r ON r.tenant_id=b.tenant_id AND r.request_id=b.attempt_id
@@ -73,9 +75,11 @@ def _publish(st, row, connection, request, remote):
     inv._need(wire.stamp(remote["expires_at"]) - 3600 <= wire.stamp(request["deadline_at"]), "invalid_result")
     with inv._fence(st, _claim(row), sources=_sources(request), allow_expired=True) as c:
         inv._need(all(c["sources"].values()), "scope_unavailable")
-        current = st.one("SELECT * FROM session_investigation_submissions WHERE attempt_id=$1 FOR UPDATE",
-                         row["attempt_id"], conn=c["conn"])
-        submissions.bound_request(current, connection)
+        current = st.one("""SELECT request_sha256,origin,api_tenant_id,publication,cancel_requested,closed_at,remote_status
+            FROM session_investigation_submissions WHERE attempt_id=$1 AND tenant_id=$2 FOR UPDATE""",
+            row["attempt_id"], row["tenant_id"], conn=c["conn"])
+        inv._need(current["request_sha256"] == row["request_sha256"] and current["origin"] == connection.origin
+                  and current["api_tenant_id"] == connection.tenant_id, "invalid_result")
         if current["publication"] is not None:
             return
         inv._need(not current["cancel_requested"] and current["closed_at"] is None
@@ -122,11 +126,11 @@ def reconcile(st, config, tenant, attempt_id, *, transport=None):
     if connection is None:
         _touch(st, row, "credentials_unavailable")
         return True
-    request = submissions.bound_request(row, connection)
+    binding = submissions.poll_binding(st, row, connection)
     cancelled = row["cancel_requested"] or row["closed_at"] is not None and row["publication"] is None
     if row["publication"] is None and not cancelled:
         try:
-            with inv._fence(st, _claim(row), sources=_sources(request), allow_expired=True) as c:
+            with inv._fence(st, _claim(row), sources=binding.sources, allow_expired=True) as c:
                 inv._need(all(c["sources"].values()), "scope_unavailable")
         except (inv.InvestigationStopped, ValueError) as error:
             if getattr(error, "code", None) == "internal_error":
@@ -150,9 +154,10 @@ def reconcile(st, config, tenant, attempt_id, *, transport=None):
                         _stop(st, current, "result_unavailable")
                     return True
                 _touch(st, row, "status_unavailable")
-                remaining = wire.stamp(request["deadline_at"]) - st.scalar("SELECT clock_timestamp()").timestamp()
+                remaining = binding.deadline - st.scalar("SELECT clock_timestamp()").timestamp()
                 if not cancelled and remaining > 0 and row["remote_id"] is None:
-                    with inv._fence(st, _claim(row), sources=_sources(request)) as c:
+                    request = submissions.load_request(st, row)
+                    with inv._fence(st, _claim(row), sources=binding.sources) as c:
                         current = _row(st, tenant, attempt_id, conn=c["conn"])
                         inv._need(all(c["sources"].values()) and not current["cancel_requested"]
                                   and current["closed_at"] is None, "scope_unavailable")
@@ -164,24 +169,24 @@ def reconcile(st, config, tenant, attempt_id, *, transport=None):
                             SET create_started_at=COALESCE(create_started_at,clock_timestamp())
                             WHERE tenant_id=$1 AND attempt_id=$2 AND closed_at IS NULL AND NOT cancel_requested""",
                             tenant, attempt_id, conn=c["conn"]) == 1, "scope_unavailable")
-                    remaining = wire.stamp(request["deadline_at"]) - st.scalar("SELECT clock_timestamp()").timestamp()
+                    remaining = binding.deadline - st.scalar("SELECT clock_timestamp()").timestamp()
                     inv._need(remaining > 0, "claim_expired")
                     raw = client.request("/v1/investigations", request, wire.MAX_BODY, min(10, remaining),
                                          accepted_status=(200, 202), request_id=attempt_id)
             if raw is not None:
                 try:
-                    parsed = submissions.record(st, tenant, attempt_id, connection, raw)
+                    parsed = submissions.record(st, tenant, attempt_id, connection, raw, binding=binding)
                 except ValueError:
                     cancelled = True
                     _touch(st, row, "service_contract_violation", cancel=True)
             if (parsed is not None and parsed["status"] not in wire.TERMINAL
-                    and st.scalar("SELECT clock_timestamp()").timestamp() >= wire.stamp(request["deadline_at"])):
+                    and st.scalar("SELECT clock_timestamp()").timestamp() >= binding.deadline):
                 cancelled = True
                 _touch(st, row, "claim_expired", cancel=True)
             if cancelled and (parsed is None or parsed["status"] not in wire.TERMINAL):
                 raw = client.request("/v1/investigations/" + attempt_id + "/cancel", {}, wire.MAX_BODY, 10,
                                      accepted_status=(200, 202))
-                parsed = submissions.record(st, tenant, attempt_id, connection, raw)
+                parsed = submissions.record(st, tenant, attempt_id, connection, raw, binding=binding)
         current = _row(st, tenant, attempt_id)
         if current["publication"] is not None or current["closed_at"] is not None:
             return True
@@ -191,7 +196,7 @@ def reconcile(st, config, tenant, attempt_id, *, transport=None):
             return True
         if parsed["status"] in wire.TERMINAL:
             if parsed["status"] == "completed" and parsed["result"] is not None and not cancelled:
-                _publish(st, current, connection, request, parsed)
+                _publish(st, current, connection, submissions.load_request(st, current), parsed)
             else:
                 _stop(st, current, "cancelled" if cancelled else (parsed["error"] or {}).get("code", "service_unavailable"))
     except (Unavailable, httpx.HTTPError, TimeoutError, OSError):

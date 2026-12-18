@@ -1,8 +1,9 @@
 """Dormant, bounded evidence grants for complete investigation jobs."""
 
+from contextlib import contextmanager
 from datetime import timezone
 
-from psycopg.errors import SerializationFailure
+from psycopg.errors import QueryCanceled, SerializationFailure
 
 from . import detection_history, investigation_submissions as submissions
 from . import session_aggregation as aggregation, session_investigator as inv
@@ -102,19 +103,51 @@ def _history(st, c, wire, request):
             coverage=snapshots[0]["coverage"] if snapshots else dict(status="unknown", gaps=[]), items=[])
         history["sessions"].append(session)
         _bounded(wire, request)
-        if snapshots:
+        if session["snapshot_id"] == request["target"]["snapshot_id"]:
+            # A sealed snapshot appears identically in the target and history.
+            session["items"] = request["target"]["items"]
+            _bounded(wire, request)
+        elif snapshots:
             _snapshot(st, c, wire, snapshots[0], request, session["items"])
         else:
             _live(st, c, wire, source, request, session)
         _bounded(wire, request)
 
 
+@contextmanager
+def _admission(st, claim, connection, job, sources, conn):
+    # Managed finalization locks its aggregate before the job. Ordinary
+    # finalization updates the job first; keep that ordering below.
+    if job["registration_id"]:
+        aggregation._job_authority(st, job, conn)
+        st.many("SELECT registration_id FROM session_finalizations WHERE tenant_id=$1 AND registration_id=$2 FOR SHARE",
+                job["tenant_id"], job["registration_id"], conn=conn)
+    with inv._fence(st, claim, sources=sources, conn=conn) as c:
+        job, attempt = c["job"], c["attempt"]
+        inv._need(job["tenant_id"] == attempt["tenant_id"] == connection.tenant_id == claim["tenant_id"],
+                  "scope_unavailable")
+        inv._need(c["registration"]["sensor_id"] == job["sensor_id"], "scope_unavailable")
+        existing = st.many("SELECT * FROM session_investigation_submissions WHERE attempt_id=$1 FOR UPDATE",
+                           attempt["id"], conn=conn)
+        if existing:
+            yield c, existing[0]
+            return
+        inv._need(attempt["state"] == "reserved" and attempt["dispatched_at"] is None, "invalid_request")
+        # A generation update after our snapshot must retry, not admit a
+        # replaced target through an older repeatable-read view.
+        if job["session_id"]:
+            st.many("SELECT session_id FROM ordinary_session_detection WHERE tenant_id=$1 AND session_id=$2 FOR SHARE",
+                    job["tenant_id"], job["session_id"], conn=conn)
+        inv._need(aggregation._job_current(st, job, c["settings"], conn)
+                  and aggregation._threshold_matches(st, job, c["settings"], conn), "settings_changed")
+        yield c, None
+
+
 def _prepare(st, claim, connection, wire):
     from openaidr_api_client.contracts.credits import amount
 
     with st.transaction() as conn:
-        # Enumeration and every evidence page share one database snapshot. The
-        # normal authority row locks make concurrent revocation abort capture.
+        # Enumerate and page one database snapshot, even if new events arrive.
         st.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", conn=conn)
         st.execute("SET LOCAL statement_timeout='5s'", conn=conn)
         st.execute("SET LOCAL lock_timeout='3s'", conn=conn)
@@ -133,53 +166,71 @@ def _prepare(st, claim, connection, wire):
             ORDER BY s.id LIMIT $5""", job["tenant_id"], job["owner_user_id"], start, end,
             MAX_SESSIONS + 1, conn=conn) if job["owner_user_id"] else []
         inv._need(len(candidates) <= MAX_SESSIONS, "invalid_request")
-        # Managed finalization locks its aggregate before the job. Ordinary
-        # finalization updates the job first; keep that ordering below.
-        if job["registration_id"]:
-            aggregation._job_authority(st, job, conn)
-            st.many("SELECT registration_id FROM session_finalizations WHERE tenant_id=$1 AND registration_id=$2 FOR SHARE",
-                    job["tenant_id"], job["registration_id"], conn=conn)
-        with inv._fence(st, claim, sources=[row["id"] for row in candidates], conn=conn) as c:
-            job, attempt = c["job"], c["attempt"]
-            inv._need(job["tenant_id"] == attempt["tenant_id"] == connection.tenant_id == claim["tenant_id"],
-                      "scope_unavailable")
-            inv._need(c["registration"]["sensor_id"] == job["sensor_id"], "scope_unavailable")
-            existing = st.many("SELECT * FROM session_investigation_submissions WHERE attempt_id=$1 FOR UPDATE",
-                               attempt["id"], conn=conn)
+        sources = [row["id"] for row in candidates]
+        # Roll back this savepoint to release authorization locks before paging.
+        # The outer transaction retains its repeatable-read snapshot.
+        with conn.transaction(force_rollback=True):
+            with _admission(st, claim, connection, job, sources, conn) as checked:
+                c, existing = checked
+        if existing:
+            submissions.bound_request(existing, connection)
+            return existing
+        attempt = c["attempt"]
+        snapshot = st.one("""SELECT * FROM session_snapshots WHERE id=$1 AND tenant_id=$2 AND sensor_id=$3
+            AND owner_user_id IS NOT DISTINCT FROM $4::uuid AND sealed_at IS NOT NULL
+            AND session_id IS NOT DISTINCT FROM $5::uuid AND registration_id IS NOT DISTINCT FROM $6::uuid""",
+            job["snapshot_id"], job["tenant_id"], job["sensor_id"], job["owner_user_id"],
+            job["session_id"], job["registration_id"], conn=conn)
+        reserved = attempt["reserved_credits_microcredits"]
+        request = dict(request_id=attempt["id"], detector_config_version=job["detector_config_version"],
+            trigger=job["routing_reason"], deadline_at=_utc(min(job["lease_deadline"], attempt["deadline_at"])),
+            max_credits=amount(reserved) if reserved is not None else None,
+            expected_rate_version=attempt["credit_rate_version"], company_policies=[], history=None,
+            target=dict(snapshot_id=snapshot["id"], revision=snapshot["revision"],
+                        item_count=snapshot["item_count"], coverage=snapshot["coverage"], items=[]))
+        _snapshot(st, c, wire, snapshot, request, request["target"]["items"])
+        request["company_policies"] = [{key: value for key, value in policy.items() if key != "source"}
+            for policy in inv._company_policies(st, job, conn)]
+        inv._need(len(request["company_policies"]) <= MAX_POLICIES, "invalid_request")
+        _bounded(wire, request)
+        _history(st, c, wire, request)
+        inv._checkpoint(c)
+        raw = wire.canonical(request)
+        submissions.validate_input(wire, attempt["id"], request, raw)
+        target_bytes = sum(len(wire.canonical(item)) for item in request["target"]["items"])
+
+    # Use a fresh snapshot to see revocations and replacements that committed
+    # during capture. Keep the checked authority locked through durable admission.
+    with st.transaction() as conn:
+        st.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", conn=conn)
+        st.execute("SET LOCAL statement_timeout='5s'", conn=conn)
+        st.execute("SET LOCAL lock_timeout='3s'", conn=conn)
+        candidate = st.one("SELECT * FROM session_investigation_jobs WHERE id=$1 AND tenant_id=$2",
+                           claim["job_id"], claim["tenant_id"], conn=conn)
+        with _admission(st, claim, connection, candidate, sources, conn) as (current, existing):
             if existing:
-                submissions.bound_request(existing[0], connection)
-                return existing[0]
-            # A generation update after our snapshot must retry, not admit a
-            # replaced target through an older repeatable-read view.
-            if job["session_id"]:
-                st.many("SELECT session_id FROM ordinary_session_detection WHERE tenant_id=$1 AND session_id=$2 FOR SHARE",
-                        job["tenant_id"], job["session_id"], conn=conn)
-            inv._need(aggregation._job_current(st, job, c["settings"], conn)
-                      and aggregation._threshold_matches(st, job, c["settings"], conn), "settings_changed")
-            snapshot = st.one("""SELECT * FROM session_snapshots WHERE id=$1 AND tenant_id=$2 AND sensor_id=$3
-                AND owner_user_id IS NOT DISTINCT FROM $4::uuid AND sealed_at IS NOT NULL
-                AND session_id IS NOT DISTINCT FROM $5::uuid AND registration_id IS NOT DISTINCT FROM $6::uuid""",
-                job["snapshot_id"], job["tenant_id"], job["sensor_id"], job["owner_user_id"],
-                job["session_id"], job["registration_id"], conn=conn)
-            reserved = attempt["reserved_credits_microcredits"]
-            request = dict(request_id=attempt["id"], detector_config_version=job["detector_config_version"],
-                trigger=job["routing_reason"], deadline_at=_utc(min(job["lease_deadline"], attempt["deadline_at"])),
-                max_credits=amount(reserved) if reserved is not None else None,
-                expected_rate_version=attempt["credit_rate_version"], company_policies=[], history=None,
-                target=dict(snapshot_id=snapshot["id"], revision=snapshot["revision"],
-                            item_count=snapshot["item_count"], coverage=snapshot["coverage"], items=[]))
-            _snapshot(st, c, wire, snapshot, request, request["target"]["items"])
-            request["company_policies"] = [{key: value for key, value in policy.items() if key != "source"}
-                for policy in inv._company_policies(st, job, conn)]
-            inv._need(len(request["company_policies"]) <= MAX_POLICIES, "invalid_request")
-            _bounded(wire, request)
-            _history(st, c, wire, request)
-            inv._checkpoint(c)
-            row = submissions.save(st, claim["tenant_id"], attempt["id"], connection, request, conn=conn)
+                submissions.bound_request(existing, connection)
+                return existing
+            # Another controller can advance the polling schedule during capture.
+            # Only changes to the evidence scope or admission terms invalidate it.
+            job_fields = ("snapshot_id", "tenant_id", "sensor_id", "owner_user_id", "session_id", "registration_id",
+                          "protocol_version", "detector_config_version", "settings_version", "configuration",
+                          "created_at", "lease_deadline", "routing_reason")
+            admission_fields = ("deadline_at", "admission_origin", "reserved_credits_microcredits", "credit_rate_version")
+            if (any(current["job"][key] != job[key] for key in job_fields)
+                    or any(current["attempt"][key] != attempt[key] for key in admission_fields)):
+                raise SerializationFailure("investigation claim changed during capture")
+            for ident, prior in c["sources"].items():
+                if prior:
+                    active = current["sources"].get(ident)
+                    if not active or any(active[key] != prior[key] for key in
+                                         ("id", "tenant_id", "sensor_id", "owner_user_id", "registration_id")):
+                        raise SerializationFailure("history authorization changed during capture")
+            row = submissions._save_validated(st, claim["tenant_id"], attempt["id"], connection,
+                                              request, raw, conn=conn)
             st.execute("""UPDATE session_investigation_attempts SET target_item_count=$2,target_byte_count=$3
-                WHERE id=$1""", attempt["id"], len(request["target"]["items"]),
-                sum(len(wire.canonical(item)) for item in request["target"]["items"]), conn=conn)
-            inv._need(aggregation._dispatch_attempt(st, attempt, conn, c["now"]), "claim_expired")
+                WHERE id=$1""", attempt["id"], len(request["target"]["items"]), target_bytes, conn=conn)
+            inv._need(aggregation._dispatch_attempt(st, attempt, conn, current["now"]), "claim_expired")
         return row
 
 
@@ -195,6 +246,10 @@ def prepare(st, claim, connection):
     for retry in range(3):
         try:
             return _prepare(st, claim, connection, wire)
+        except inv._FenceDeadline:
+            raise inv.InvestigationStopped("claim_expired") from None
+        except QueryCanceled:
+            raise inv.InvestigationStopped("internal_error") from None
         except SerializationFailure:
             if retry == 2:
                 raise inv.InvestigationStopped("capture_conflict") from None
