@@ -82,6 +82,28 @@ def settings(config, persist_token=False):
     return options
 
 
+# The newest retained failure, unless a delivery succeeded after it: batches
+# that failed during an outage wait out their retry delay after uploads recover,
+# and their old error must not read as a current failure.
+CURRENT_ERROR = """
+    SELECT last_error FROM exports
+    WHERE last_error<>'' AND failed_at > COALESCE((SELECT confirmed_at FROM delivery WHERE id=1), -1)
+    ORDER BY seq DESC LIMIT 1
+"""
+
+
+def current_error(db):
+    """The upload error to report for a queue database, or an empty string."""
+    try:
+        row = db.execute(CURRENT_ERROR).fetchone()
+    except sqlite3.OperationalError:
+        # A queue that an older sensor created has no failure or delivery times yet.
+        row = db.execute(
+            "SELECT last_error FROM exports WHERE last_error<>'' ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+    return row[0] if row else ""
+
+
 class QueueFull(Exception):
     pass
 
@@ -124,6 +146,11 @@ class ExportQueue:
         for name in ("managed_launch", "managed_session"):
             if name not in columns:
                 self.db.execute(f"ALTER TABLE exports ADD COLUMN {name} TEXT")
+        if "failed_at" not in columns:
+            self.db.execute("ALTER TABLE exports ADD COLUMN failed_at REAL NOT NULL DEFAULT 0")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS delivery (id INTEGER PRIMARY KEY CHECK (id=1), confirmed_at REAL NOT NULL)"
+        )
         # Older sensors queued traces, including delayed and managed exports.
         # Discard them before delivery or usage recovery can read the backlog.
         self.db.execute("DELETE FROM exports WHERE signal='traces'")
@@ -205,6 +232,11 @@ class ExportQueue:
     def confirm(self, batch_id):
         with self.lock, self.db:
             self.db.execute("DELETE FROM exports WHERE batch_id=?", (batch_id,))
+            self.db.execute(
+                "INSERT INTO delivery (id, confirmed_at) VALUES (1, ?) "
+                "ON CONFLICT(id) DO UPDATE SET confirmed_at=excluded.confirmed_at",
+                (time.time(),),
+            )
 
     def retry(self, batch_id, error, delay=None):
         with self.lock, self.db:
@@ -218,8 +250,8 @@ class ExportQueue:
                 base = min(300, 2 ** min(attempts - 1, 9))
                 delay = base + random.random() * base / 5
             self.db.execute(
-                "UPDATE exports SET attempts=?, next_attempt=?, last_error=? WHERE batch_id=?",
-                (attempts, time.time() + delay, str(error)[:1000], batch_id),
+                "UPDATE exports SET attempts=?, next_attempt=?, last_error=?, failed_at=? WHERE batch_id=?",
+                (attempts, time.time() + delay, str(error)[:1000], time.time(), batch_id),
             )
 
     def status(self):
@@ -233,15 +265,12 @@ class ExportQueue:
                 row = db.execute(
                     "SELECT COUNT(*),COALESCE(SUM(length(body)),0),COALESCE(SUM(records),0) FROM exports"
                 ).fetchone()
-                error = db.execute(
-                    "SELECT last_error FROM exports WHERE last_error<>'' ORDER BY seq DESC LIMIT 1"
-                ).fetchone()
                 return {
                     "queue_depth": row[0],
                     "queue_bytes": row[1],
                     "queued_records": row[2],
                     "max_queue_bytes": self.max_bytes,
-                    "last_error": error[0] if error else "",
+                    "last_error": current_error(db),
                 }
         except sqlite3.OperationalError as exc:
             if (exc.sqlite_errorcode & 0xff) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):

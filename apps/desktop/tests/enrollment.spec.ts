@@ -468,18 +468,21 @@ function denialFixtures(versioned = false) {
     denialDetails:Object.fromEntries(checks.map(check => [check.id,check]))};
 }
 
-for (const [connectionMode,mode,maxWindowHeight] of [
-  ['free','shadow',720], ['api_key','shadow',320], ['organization','shadow',720], ['organization','enforce',320],
-] as const) test(`Ask checks can be inspected on ${connectionMode} in ${mode} at ${maxWindowHeight}px`, async ({page}, testInfo) => {
+for (const [decision,connectionMode,mode,maxWindowHeight] of [
+  ['ask','free','shadow',720], ['ask','api_key','shadow',320],
+  ['ask','organization','shadow',720], ['ask','organization','enforce',320],
+  ['deny','free','shadow',720], ['deny','api_key','shadow',320],
+] as const) test(`Read-only ${decision} checks can be inspected on ${connectionMode} in ${mode} at ${maxWindowHeight}px`, async ({page}, testInfo) => {
   const fixture = denialFixtures(true);
+  const checkName = decision === 'ask' ? 'Ask checks' : 'Denied checks';
   const command = 'Read deployed configuration <script>literal</script> ' + 'long/path/'.repeat(50);
-  for (const detail of Object.values(fixture.denialDetails)) Object.assign(detail, {mode,returned_decision:mode === 'shadow' ? 'allow' : 'ask',
-    reason:'Risk score reached the ask threshold.',actions:[{kind:'command',command:{text:command,cwd:'/project'}}],
+  for (const detail of Object.values(fixture.denialDetails)) Object.assign(detail, {mode,returned_decision:mode === 'shadow' ? 'allow' : decision,
+    reason:`Risk score reached the ${decision} threshold.`,actions:[{kind:'command',command:{text:command,cwd:'/project'}}],
     evidence:{assessment_input:null,decision_basis:{risk_settings:{enabled:true,ask_threshold:60,block_threshold:80}},
-      assessment:{status:'scored',score:65,reason:'This action needs approval.'},
-      decision:{evaluated_decision:'ask',returned_decision:mode === 'shadow' ? 'allow' : 'ask'},gaps:['bounded_context']}});
-  fixture.guardrails.summary.ask = fixture.guardrails.by_mode.shadow.ask = 21;
-  fixture.guardrails.summary.allow = fixture.guardrails.by_mode.shadow.allow = 1198;
+      assessment:{status:'scored',score:decision === 'ask' ? 65 : 90,reason:'This action needs approval.'},
+      decision:{evaluated_decision:decision,returned_decision:mode === 'shadow' ? 'allow' : decision},gaps:['bounded_context']}});
+  fixture.guardrails.summary[decision] = fixture.guardrails.by_mode.shadow[decision] = 21;
+  fixture.guardrails.summary.allow = fixture.guardrails.by_mode.shadow.allow = decision === 'ask' ? 1198 : 1216;
   if (mode === 'enforce') {
     fixture.guardrails.mode = mode;
     [fixture.guardrails.by_mode.shadow,fixture.guardrails.by_mode.enforce] = [fixture.guardrails.by_mode.enforce,fixture.guardrails.by_mode.shadow];
@@ -487,37 +490,40 @@ for (const [connectionMode,mode,maxWindowHeight] of [
   await page.emulateMedia({colorScheme:maxWindowHeight === 720 ? 'light' : 'dark'});
   await boot(page, {status:{...guardrailStatus(),connection_mode:connectionMode},...fixture,askPages:fixture.denialPages,maxWindowHeight});
   await page.getByRole('tab', {name:'Guardrails',exact:true}).click();
-  const metric = page.getByRole('button', {name:mode === 'shadow' ? 'Would ask 21' : 'Ask 21',exact:true});
+  const metric = page.getByRole('button', {name:mode === 'shadow' ? `Would ${decision} 21` : 'Ask 21',exact:true});
   await expect(metric).toBeEnabled();
-  await page.screenshot({path:testInfo.outputPath('ask-check-summary.png'),animations:'disabled'});
+  await page.screenshot({path:testInfo.outputPath(`${decision}-check-summary.png`),animations:'disabled'});
   await metric.focus(); await page.keyboard.press('Enter');
   await expect(metric).toHaveAttribute('aria-expanded','true');
-  await expect(page.getByRole('region', {name:'Ask checks',exact:true})).toBeVisible();
+  await expect(page.getByRole('region', {name:checkName,exact:true})).toBeVisible();
   await expect(page.locator('.guardrail-denial-row')).toHaveCount(20);
-  expect((await requests(page)).filter(row => row.action === 'guardrails.denials').every(row => row.decision === 'ask' && row.until === fixture.guardrails.until)).toBe(true);
+  expect((await requests(page)).filter(row => row.action === 'guardrails.denials').every(row => row.decision === (decision === 'ask' ? 'ask' : undefined) && row.until === fixture.guardrails.until)).toBe(true);
+  if (decision === 'deny') await expect(page.locator('.guardrail-denial-row').first()).not.toContainText('Not reviewed');
   await page.getByRole('button', {name:'Older checks',exact:true}).scrollIntoViewIfNeeded();
   expect(await page.locator('#app').evaluate(node => node.scrollTop)).toBeGreaterThan(0);
   await page.getByRole('button', {name:'Older checks',exact:true}).click();
   await expect(page.locator('.guardrail-denial-row')).toHaveCount(1);
   await page.locator('.guardrail-denial-row').click();
-  await expect(page.locator('#denials-title')).toHaveText(`Claude Code · ${mode === 'shadow' ? 'Would ask' : 'Ask decision'}`);
+  await expect(page.locator('#denials-title')).toHaveText(`Claude Code · ${mode === 'shadow' ? `Would ${decision}` : 'Ask decision'}`);
   await expect(page.locator('#denials-title')).toBeFocused();
-  await expect(page.locator('#denials-explanation-heading')).toHaveText('Why Guardrail recommends asking');
-  await expect(page.locator('#denials-threshold-label')).toHaveText('Configured ask threshold');
-  await expect(page.locator('#denials-threshold')).toHaveText('60');
-  await expect(page.locator('#denials-score')).toHaveText('65 / 100');
+  await expect(page.locator('#denials-explanation-heading')).toHaveText(`Why Guardrail recommends ${decision === 'ask' ? 'asking' : 'denial'}`);
+  await expect(page.locator('#denials-threshold-label')).toHaveText(`Configured ${decision} threshold`);
+  await expect(page.locator('#denials-threshold')).toHaveText(decision === 'ask' ? '60' : '80');
+  await expect(page.locator('#denials-score')).toHaveText(`${decision === 'ask' ? 65 : 90} / 100`);
   await expect(page.locator('#denials-assessment-reason')).toHaveText('This action needs approval.');
   await expect(page.locator('#denials-report')).toBeHidden();
   await expect(page.locator('#denials-sharing')).toBeHidden();
+  await expect(page.locator('#denials-note-details')).toBeHidden();
+  await page.locator('#denials-detail').evaluate(form => (form as HTMLFormElement).requestSubmit(document.querySelector<HTMLButtonElement>('#denials-report')));
   await expect(page.locator('#denials-preview')).toHaveText(command);
   expect(await page.locator('#app').evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
   expect(await page.locator('#denials-detail').evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
   if (maxWindowHeight === 720) await expect(page.locator('.denial-explanation')).toBeInViewport({ratio:1});
   await page.locator('#denials-technical > summary').scrollIntoViewIfNeeded();
   await expect(page.locator('#denials-technical > summary')).toBeInViewport({ratio:1});
-  await page.screenshot({path:testInfo.outputPath('ask-check-detail.png'),animations:'disabled'});
+  await page.screenshot({path:testInfo.outputPath(`${decision}-check-detail.png`),animations:'disabled'});
   await page.locator('#denials-technical > summary').click();
-  await expect(page.locator('#denials-meta')).toContainText(`Returned: ${mode === 'shadow' ? 'allow' : 'ask'} · Enforcement unconfirmed`);
+  await expect(page.locator('#denials-meta')).toContainText(`Returned: ${mode === 'shadow' ? 'allow' : decision} · Enforcement unconfirmed`);
   await page.locator('#denials-request > summary').click();
   await expect(page.locator('#denials-evidence')).toContainText(command);
   await expect(page.locator('#denials-evidence script')).toHaveCount(0);
@@ -7194,6 +7200,8 @@ for (const maxWindowHeight of [720, 240]) {
     await expect(notice).toContainText('Local rules and collection remain available.');
     await expect(notice).toContainText('Free protection resets');
     await expect(notice).not.toContainText('$');
+    await expect(page.locator('#sensor-status')).toHaveAccessibleName('Sensor status: Cloud checks off');
+    await expect(page.locator('#sensor-status')).toHaveClass(/warning/);
     await expect.poll(() => page.evaluate(() => (window as unknown as {notifications:unknown[]}).notifications.length)).toBe(1);
     await returnToWindow(page);
     expect(await page.evaluate(() => (window as unknown as {notifications:unknown[]}).notifications.length)).toBe(1);
@@ -7517,7 +7525,7 @@ test('persisted free setup resumes without enrollment and offers organization sw
   await expect(page.locator('#guardrails-mode')).toHaveText('Monitoring (Shadow)');
   await expect(page.locator('#guardrails-policy')).toHaveText('Actions continue');
   await expect(page.locator('#guardrails-completed')).toHaveText('1,240');
-  await expect(page.locator('#guardrails-deny')).toBeDisabled();
+  await expect(page.locator('#guardrails-deny')).toBeEnabled();
   await page.locator('#guardrails-view').click();
   await expect(page.locator('#guardrails-recent')).toContainText('Response: allow');
   expect((await requests(page)).filter(row => row.action === 'free.connect')).toEqual([]);
@@ -7530,18 +7538,70 @@ test('persisted free setup resumes without enrollment and offers organization sw
   expect((await requests(page)).filter(row => row.action === 'enrollment.connect')).toHaveLength(1);
 });
 
-for (const state of ['unavailable','exhausted']) {
-  test(`free ${state} protection is explicit and does not claim a local policy fallback`, async ({page}) => {
-    const status = freeStatus();
-    status.cloud_protection = {...status.cloud_protection,state,guardrail_available:false,credit_status:state};
-    await boot(page, {status,usage:populatedUsage()});
+for (const maxWindowHeight of [720,320]) for (const state of ['unavailable','exhausted']) {
+  test(`standalone ${state} protection stays explicit and reachable at ${maxWindowHeight}px`, async ({page}, testInfo) => {
+    await page.clock.setFixedTime(new Date('2026-11-12T21:00:00Z'));
+    await page.emulateMedia({colorScheme:maxWindowHeight === 720 ? 'light' : 'dark'});
+    const ready = freeStatus();
+    ready.heartbeat.last_success_at = '2026-11-12T21:00:00Z';
+    ready.cloud_protection.checked_at = Date.parse(ready.heartbeat.last_success_at)/1000;
+    const status = {...ready,connection_mode:maxWindowHeight === 720 ? 'free' : 'api_key',
+      cloud_protection:{...ready.cloud_protection,state,guardrail_available:false,credit_status:state}};
+    await boot(page, {status,usage:populatedUsage(),maxWindowHeight,menuBar:{supported:true,enabled:true},
+      creditPolicy:status.connection_mode === 'free' ? 'anonymous_trial' : undefined,
+      freeUsage:{status:'exhausted',allowance:'200',used:'200',reserved:'0',available:'0',
+        starts_at:'2026-11-01T00:00:00Z',resets_at:null,checked_at:'2026-11-12T21:00:00Z'}});
     await expect(page.locator('#cloud-credit')).toContainText('Cloud guardrails inactive');
-    await expect(page.locator('#cloud-credit')).toContainText('Actions continue.');
-    await expect(page.locator('#cloud-credit')).not.toContainText('Local rules');
+    await expect(page.locator('#cloud-credit')).toContainText('Usage stays on this device. Local rules still apply.');
+    const exhausted = state === 'exhausted';
+    const trigger = page.locator('#sensor-status');
+    await expect(trigger).toHaveAccessibleName(`Sensor status: ${exhausted ? 'Cloud checks off' : 'Connected'}`);
+    await expect.poll(() => page.evaluate(() => (window as unknown as {menuHealth:unknown}).menuHealth))
+      .toEqual({label:exhausted ? 'Cloud checks off' : 'Connected',attention:exhausted});
+    if (exhausted) {
+      await expect(trigger).toHaveClass(/warning/);
+      await expect(trigger.locator('.status-alert')).toHaveCSS('display', 'block');
+      await expect(trigger.locator('.status-check')).toBeHidden();
+    }
+    if (maxWindowHeight === 720) await expectFitsWindow(page);
+    expect(await page.locator('#app').evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    await trigger.click();
+    const panel = page.locator('#health-card');
+    await expect(page.locator('#free-plan-data')).toBeVisible();
+    if (exhausted) await expect(page.locator('#health-title')).toBeVisible();
+    await expect(page.locator('#health-title')).toHaveText('Sensor connected');
+    expect(await panel.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    if (maxWindowHeight === 720) expect(await panel.evaluate(node => node.scrollHeight <= node.clientHeight)).toBe(true);
+    await page.screenshot({path:testInfo.outputPath(`guardrails-${state}-${maxWindowHeight}.png`),animations:'disabled'});
+    await testInfo.attach('Cloud guardrail status', {path:testInfo.outputPath(`guardrails-${state}-${maxWindowHeight}.png`),contentType:'image/png'});
+    await panel.locator('#sensor-details > summary').click();
+    await expect(page.locator('#sensor-state')).toHaveText('Running');
+    await expect(page.locator('#server-state')).toHaveText('Connected');
+    await panel.locator('#sensor-details > summary').focus();
+    await expect(panel.locator('#sensor-details > summary')).toBeInViewport({ratio:1});
+    if (maxWindowHeight === 320) {
+      await page.locator('#counter-note').scrollIntoViewIfNeeded();
+      await expect(page.locator('#counter-note')).toBeInViewport({ratio:1});
+      expect(await panel.evaluate(node => node.scrollTop > 0)).toBe(true);
+    }
+    await page.locator('#close-status').focus();
+    await expect(page.locator('#close-status')).toBeInViewport({ratio:1});
+    await page.keyboard.press('Escape');
+    await expect(trigger).toBeFocused();
     await expect.poll(() => page.evaluate(() => (window as unknown as {notifications:unknown[]}).notifications.length)).toBe(1);
-    await page.evaluate(status => { (window as unknown as {mock:Mock}).mock.status = status; }, freeStatus());
+    if (exhausted) {
+      await page.evaluate(() => { (window as unknown as {mock:Mock}).mock.status.telemetry = {enabled:false}; });
+      await returnToWindow(page);
+      await expect(page.locator('#status-label')).toHaveText('Attention');
+      await expect(page.locator('#health-title')).toHaveText('Telemetry is disabled');
+    }
+    await page.evaluate(status => { (window as unknown as {mock:Mock}).mock.status = status; }, ready);
     await returnToWindow(page);
     await expect(page.locator('#cloud-credit')).toBeHidden();
+    await expect(trigger).toHaveAccessibleName('Sensor status: Connected');
+    await expect(trigger).toHaveClass(/online/);
+    await expect.poll(() => page.evaluate(() => (window as unknown as {menuHealth:unknown}).menuHealth))
+      .toEqual({label:'Connected',attention:false});
     expect((await requests(page)).filter(row => row.action === 'free.connect')).toEqual([]);
   });
 }
@@ -7860,6 +7920,7 @@ for (const maxWindowHeight of [720, 320]) {
 
 for (const maxWindowHeight of [720,320]) {
   test(`local runtime setup fits a ${maxWindowHeight}px work area and connects without a link`, async ({page}, testInfo) => {
+    await page.clock.install();
     await boot(page, {status:unenrolled,maxWindowHeight,pendingAction:'local-runtime.prepare',afterEnroll:{...converged,server_url:'http://localhost:8080'}});
     const cards = await page.locator('.connection-option').evaluateAll(nodes => nodes.map(node => {
       const {x,y,width,height} = node.getBoundingClientRect(); return {x,y,width,height};
@@ -7922,7 +7983,13 @@ for (const maxWindowHeight of [720,320]) {
       expect(cookies.find(cookie => cookie.name === 'openaidr_session')).toMatchObject({httpOnly:true,sameSite:'Lax',path:'/'});
       await dashboard.close();
     } finally { native.kill(); backend.close(); }
-    expect((await requests(page)).at(-1)?.action).toBe('desktop.dashboard');
+    // Exercise background polling after the dashboard handoff.
+    const updatePolls = (await requests(page)).filter(item => item.action === 'desktop.update.status').length;
+    await page.clock.fastForward(15001);
+    await expect.poll(async () => (await requests(page)).filter(item => item.action === 'desktop.update.status').length).toBeGreaterThan(updatePolls);
+    expect((await requests(page)).filter(item => item.action === 'desktop.dashboard')).toEqual([
+      {action:'desktop.dashboard',server_url:'http://localhost:8080'},
+    ]);
     await page.getByRole('button',{name:'Show dashboard sign-in'}).click();
     await expect(page.locator('#local-sign-in')).toContainText('sample-password-only');
     await page.getByRole('button',{name:'Hide dashboard sign-in'}).click();

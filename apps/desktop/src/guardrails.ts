@@ -124,8 +124,8 @@ export function initGuardrails(request:Request, configure:Request, visible:() =>
     rows.forEach(row => { row.disabled = working; });
     button('guardrails-view').disabled = !data;
     button('guardrails-ask').disabled = !available || !data;
-    button('guardrails-deny').disabled = !available || !data || (status.connection_mode === 'free' || status.connection_mode === 'api_key');
-    button('guardrails-deny').title = (status.connection_mode === 'free' || status.connection_mode === 'api_key') ? 'Cloud checks are shown in View activity.' : 'Review denied checks';
+    button('guardrails-deny').disabled = !available || !data;
+    button('guardrails-deny').title = 'Inspect denied checks';
   }
   function renderAgent() {
     entries = agentEntries(status.hooks);
@@ -264,7 +264,9 @@ export function initGuardrails(request:Request, configure:Request, visible:() =>
     button('guardrails-view').setAttribute('aria-expanded', String(open));
     button('guardrails-view').textContent = open ? 'Hide activity' : 'View activity';
   });
-  button('guardrails-deny').addEventListener('click', () => { if (data) review.open(data, 'deny'); });
+  button('guardrails-deny').addEventListener('click', () => {
+    if (data) review.open(data, 'deny', status.connection_mode !== 'free' && status.connection_mode !== 'api_key');
+  });
   button('guardrails-ask').addEventListener('click', () => { if (data) review.open(data, 'ask'); });
   ranges.forEach(range => range.addEventListener('click', () => {
     const next = Number(range.dataset.days) as 1|30;

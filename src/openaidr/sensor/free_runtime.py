@@ -249,8 +249,8 @@ class FreeClient:
             return dict(accepted=len(body["events"]), duplicates=0, rejected=[])
         if path == "guardrails/summary":
             return self.summary(body["days"])
-        if path in ("guardrails/denials", "guardrails/check") and body.get("decision") == "ask":
-            return self.ask_checks(path, body)
+        if path in ("guardrails/denials", "guardrails/check") and body.get("decision", "deny") in ("ask", "deny"):
+            return self.inspect_checks(path, body)
         # Organization-only capabilities must not reach an unrelated API route.
         request = httpx.Request("POST", "https://local.invalid/" + path)
         raise httpx.HTTPStatusError("Not available on the free plan", request=request,
@@ -346,7 +346,7 @@ class FreeClient:
                      json.dumps(billing) if billing is not None else None, ident))
                 db.execute("INSERT OR REPLACE INTO check_policy VALUES(?,?,?,?,?,?)",
                     (ident, mode, returned, rule.get("id", "") if rule else "", rule.get("name", "") if rule else "", reason))
-                if decision == "ask":
+                if decision in ("ask", "deny"):
                     # Retain only already captured evidence. Inspection must not change the hook result.
                     try:
                         basis = {"mode": mode, "risk_settings": {"enabled": True, "ask_threshold": 60, "block_threshold": 80}}
@@ -370,8 +370,10 @@ class FreeClient:
                     except sqlite3.Error:
                         pass  # Diagnostics must not change the hook result or add retries.
 
-    def ask_checks(self, path, body):
+    def inspect_checks(self, path, body):
         from openaidr.server.store import Cursor, decode_cursor
+
+        decision = body.get("decision", "deny")
 
         def item(row):
             mode = row["mode"] if row["mode"] in ("shadow", "enforce") else "shadow"
@@ -393,17 +395,17 @@ class FreeClient:
                 since = max(until - timedelta(days=body["days"]), datetime.now(timezone.utc) - timedelta(days=30))
                 cursor = decode_cursor(body["cursor"])
                 stamp = cursor.time.astimezone(timezone.utc).isoformat() if cursor.time else None
-                rows = db.execute(f"""SELECT {columns} WHERE status='evaluated' AND decision='ask'
+                rows = db.execute(f"""SELECT {columns} WHERE status='evaluated' AND decision=?
                     AND checks.created_at>=? AND checks.created_at<? AND (? IS NULL OR (checks.created_at,checks.id)<(?,?))
                     ORDER BY checks.created_at DESC,checks.id DESC LIMIT 21""",
-                    (since.isoformat(), until.isoformat(), stamp, stamp, cursor.id)).fetchall()
+                    (decision, since.isoformat(), until.isoformat(), stamp, stamp, cursor.id)).fetchall()
                 last = rows[19] if len(rows) > 20 else None
                 return dict(items=[item(row) for row in rows[:20]], review_version=1,
                             next_cursor=Cursor(datetime.fromisoformat(last["created_at"]), last["id"]).encode() if last else "")
-            row = db.execute(f"""SELECT {columns} WHERE checks.id=? AND status='evaluated' AND decision='ask'
-                AND checks.created_at>=?""", (body["id"], (datetime.now(timezone.utc) - timedelta(days=30)).isoformat())).fetchone()
+            row = db.execute(f"""SELECT {columns} WHERE checks.id=? AND status='evaluated' AND decision=?
+                AND checks.created_at>=?""", (body["id"], decision, (datetime.now(timezone.utc) - timedelta(days=30)).isoformat())).fetchone()
             if row is None:
-                raise ValueError("Ask check not found.")
+                raise ValueError(f"{decision.title()} check not found.")
             saved = db.execute("SELECT evidence FROM check_details WHERE id=? AND scope=?", (row["id"], self.scope)).fetchone()
         snapshot = json.loads(saved["evidence"]) if saved else {}
         summary = item(row)
@@ -413,7 +415,7 @@ class FreeClient:
             gaps += ["assessment_input_not_retained", "assessment_not_retained"]
         evidence = dict(assessment_input=snapshot.get("assessment_input"), assessment=snapshot.get("assessment"),
             decision_basis=snapshot.get("decision_basis", {}),
-            decision={"evaluated_decision": "ask", "returned_decision": summary["returned_decision"], "reason": reason},
+            decision={"evaluated_decision": decision, "returned_decision": summary["returned_decision"], "reason": reason},
             gaps=gaps)
         return {**summary, "reason": reason, "actions": snapshot.get("actions", []), "evidence": evidence,
                 "review_version": 1, "evidence_sha256": hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()}

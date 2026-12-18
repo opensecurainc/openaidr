@@ -63,7 +63,7 @@ export function initCloudCredit() {
         message = 'Cloud protection is unavailable. OpenAIDR will reconnect automatically. Local rules and collection remain available.';
       }
       if ((status.connection_mode === 'free' || status.connection_mode === 'api_key')) {
-        message = message.replace('Local rules and collection remain available.', 'Usage stays on this device. Actions continue.');
+        message = message.replace('Local rules and collection remain available.', 'Usage stays on this device. Local rules still apply.');
       }
       detail.textContent = message;
       notice.classList.toggle('warning', state === 'exhausted' || state === 'unavailable');

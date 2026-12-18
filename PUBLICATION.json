@@ -914,6 +914,28 @@
         "tests/test_telemetry_e2e.py",
         "tests/test_telemetry_sensor.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "bf4bbb593cc736992050da55be62122c294efb23",
+      "source_base_commit": "f3e84782c192441d6b351e9c3a71c80bc3c2e119",
+      "target_base_commit": "c780e0ef1f625106a2356f849a7bf7a1bb4dcc2d",
+      "paths": [
+        "apps/desktop/README.md",
+        "apps/desktop/src-tauri/src/local_dashboard.rs",
+        "apps/desktop/src-tauri/src/platform/macos/updater.rs",
+        "apps/desktop/src/guardrail-review.ts",
+        "apps/desktop/src/guardrails.ts",
+        "apps/desktop/src/main.ts",
+        "apps/desktop/tests/enrollment.spec.ts",
+        "src/openaidr/sensor/bridge.py",
+        "src/openaidr/sensor/free_runtime.py",
+        "src/openaidr/sensor/telemetry.py",
+        "src/openaidr/sensor/usage_recovery.py",
+        "tests/test_sensor_free_runtime.py",
+        "tests/test_telemetry_sensor.py",
+        "tests/test_usage_recovery.py"
+      ]
     }
   ]
 }

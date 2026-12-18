@@ -95,6 +95,7 @@ def allowed(db, application):
             SELECT event_key FROM usage_compacted
             WHERE event_key NOT LIKE 'history:%' AND happened_at>=?
             EXCEPT SELECT event_key FROM usage_sources
+            ORDER BY event_key
         ) LIMIT 1""", (cutoff,)).fetchone())
     )
 
