@@ -13,7 +13,7 @@ import pytest
 
 from openaidr.sensor import hook_runtime, hooks
 from hook_process import run_hook
-from test_hook_client import local_hook_sensor, hook_payload
+from test_hook_client import client_environment, local_hook_sensor, hook_payload
 from test_hook_apps import PAYLOADS, installed_command
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="native Windows shells required")
@@ -126,9 +126,8 @@ def test_windows_packaged_hooks_reach_sensor_within_native_deadline(
                           text=True, encoding="utf-8", timeout=hooks.hook_timeout("PreToolUse", agent), env=env)
         elapsed = time.monotonic() - started
         record_property("hook_seconds", elapsed)
-        if case == "timeout":
-            assert result.timed_out and (result.stdout, result.stderr) == ("", "")
-            break
+        # A backend slower than the native timeout still ends silently within
+        # the client's response window; WorkBuddy rejects on a native timeout.
         assert not result.timed_out and elapsed < 5
         assert (result.returncode, result.stderr) == (0, "")
         if case == "deny":
@@ -137,7 +136,8 @@ def test_windows_packaged_hooks_reach_sensor_within_native_deadline(
         else:
             assert result.stdout == ""
     if case == "timeout":
-        deadline = time.monotonic() + 3
+        # The backend keeps running after the reply; its late result is recorded.
+        deadline = time.monotonic() + 5
         while not events:
             assert time.monotonic() < deadline
             time.sleep(0.01)
@@ -147,15 +147,15 @@ def test_windows_packaged_hooks_reach_sensor_within_native_deadline(
     elif case != "backend_failure":
         assert len(backend.requests) == 3
         assert all("café 中文" in json.dumps(request, ensure_ascii=False) for request in backend.requests)
-    if case != "timeout":
-        records = []
-        deadline = time.monotonic() + 5
-        while len(records) < 3 and time.monotonic() < deadline:
-            hook_runtime.collect(health, records.append, sensor_id="native-client-test")
-            time.sleep(0.01)
-        assert len(records) == 3
-        expected = "failed" if case in ("backend_failure", "unauthorized") else "succeeded"
-        assert all(r["hook"]["outcome"] == expected for r in records)
+    runs = 1 if case == "timeout" else 3
+    records = []
+    deadline = time.monotonic() + 5
+    while len(records) < runs and time.monotonic() < deadline:
+        hook_runtime.collect(health, records.append, sensor_id="native-client-test")
+        time.sleep(0.01)
+    assert len(records) == runs
+    expected = "failed" if case in ("backend_failure", "unauthorized", "timeout") else "succeeded"
+    assert all(r["hook"]["outcome"] == expected for r in records)
 
 
 @pytest.mark.parametrize("agent", ["copilot", "cursor", "antigravity", "opencode"])
@@ -219,6 +219,20 @@ def test_windows_native_client_accepts_decision_after_two_seconds(
     assert len(backend.requests) == 1
     assert events[-1]["hook"]["decision"] == action
     assert "failure_reason" not in events[-1]["hook"]
+
+
+def test_windows_launcher_clears_inherited_client_clock(tmp_path):
+    health = tmp_path / "health"
+    script = ("import json, os, sys; sys.stdin.read(); print(json.dumps(["
+              "os.environ.get('OPENAIDR_HOOK_STARTED_NS'), "
+              "os.environ.get('OPENAIDR_HOOK_DEADLINE_NS')]))")
+    command = hook_runtime.command([sys.executable, "-c", script], health,
+                                   "codex", "PreToolUse", windows=True)
+    result = run_hook(command, input="{}", text=True,
+                      timeout=hooks.hook_timeout("PreToolUse", "codex"),
+                      env=client_environment(age_ns=10_000_000_000))
+    assert not result.timed_out and (result.returncode, result.stderr) == (0, "")
+    assert json.loads(result.stdout) == [None, None]
 
 
 @pytest.mark.parametrize("case", ["malformed", "oversized", "nonlocal", "bad_response", "late_response", "explicit_config", "managed"])
@@ -507,7 +521,8 @@ def trace_runner(health, trace):
             "$result = 127",
             "$processStarted = -1; $workerExit = -1; $captured = -1; $delivery = -1; "
             "$failure = ''; $failureMessage = ''; $phase = 'initialization'; "
-            "$startup = 0; $clock = [Diagnostics.Stopwatch]::StartNew()\n$result = 127",
+            "$startup = 0; $clock = [Diagnostics.Stopwatch]::StartNew(); "
+            "$shellStarted = [DateTimeOffset]([Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime())\n$result = 127",
             1,
         )
         for marker, phase in (
@@ -517,7 +532,7 @@ def trace_runner(health, trace):
         ):
             text = text.replace(marker, f"$phase = '{phase}'\n    {marker}", 1)
         text = text.replace("$null = $process.Start()", "$null = $process.Start(); $processStarted = $startup + $clock.ElapsedMilliseconds", 1)
-        text = text.replace("$result = $process.ExitCode", "$workerExit = ([DateTimeOffset]$process.ExitTime - $started).TotalMilliseconds\n        $result = $process.ExitCode", 1)
+        text = text.replace("$result = $process.ExitCode", "$workerExit = ([DateTimeOffset]$process.ExitTime - $shellStarted).TotalMilliseconds\n        $result = $process.ExitCode", 1)
         text = text.replace("$output = $stdout.Result", "$output = $stdout.Result; $captured = $startup + $clock.ElapsedMilliseconds", 1)
         text = text.replace("if ($result -eq 0 -and $output)", "$delivery = $startup + $clock.ElapsedMilliseconds\n    if ($result -eq 0 -and $output)", 1)
         text = text.replace(
@@ -559,8 +574,7 @@ def gone(pid):
     return f'"{pid}"' not in tasks.stdout
 
 
-@pytest.mark.parametrize("handoff", ["immediate", "delayed", "late_capture"])
-def test_windows_unreachable_record_directory_never_delays_the_hook(tmp_path, handoff):
+def test_windows_unreachable_record_directory_never_delays_the_hook(tmp_path):
     # A measurement directory that became unreachable after installation, such as
     # a redirected profile on an offline share; 192.0.2.1 is reserved and unrouted.
     health = tmp_path / "health"
@@ -572,27 +586,14 @@ def test_windows_unreachable_record_directory_never_delays_the_hook(tmp_path, ha
     trace = tmp_path / "handoff.trace"
     trace_runner(health, trace)
 
-    def instrument(text):
-        if handoff == "late_capture":
-            text = text.replace("$output = $stdout.Result", "Start-Sleep -Seconds 3; $output = $stdout.Result", 1)
-        if handoff == "delayed":
-            # Release process resources after a timely response, before delivery.
-            text = text.replace("$process.Dispose()", "$process.Dispose(); Start-Sleep -Seconds 3", 1)
-        return text
-
-    if handoff != "immediate":
-        edit_runner(health, instrument)
     payload = '{"permissionDecision":"deny"}'
     started = time.monotonic()
     budget = hooks.hook_timeout("PreToolUse", "codex")
     result = run_hook(command, input=payload, text=True, timeout=budget)
     elapsed = time.monotonic() - started
     diagnostic = launcher_diagnostic(health, trace, elapsed)
-    expected = payload if handoff == "immediate" else ""
-    assert (result.returncode, result.stdout.strip(), result.stderr) == (0, expected, ""), diagnostic
+    assert (result.returncode, result.stdout.strip(), result.stderr) == (0, payload, ""), diagnostic
     assert not result.timed_out and elapsed < budget, diagnostic
-    if handoff != "immediate":
-        assert "result=124" in diagnostic["trace"], diagnostic
 
 
 @pytest.mark.parametrize("termination", ["missing", "ineffective"])

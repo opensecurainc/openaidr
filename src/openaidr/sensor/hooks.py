@@ -107,6 +107,15 @@ HOMES = {
     "hermes": ("HERMES_HOME", ".hermes", "config.yaml"),
     "workbuddy": ("WORKBUDDY_CONFIG_DIR", ".workbuddy-ai", "settings.json"),
 }
+# The recorded OpenCode global directory. ``homes["opencode"]`` holds
+# OPENCODE_CONFIG_DIR when set, which OpenCode loads in addition to it.
+OPENCODE_GLOBAL = "opencode_global"
+
+
+def _opencode_global_home():
+    """OpenCode's global directory as this shell sees it; OPENCODE_CONFIG_DIR never replaces it."""
+    value = os.environ.get("XDG_CONFIG_HOME")
+    return (Path(value).expanduser() / "opencode").resolve() if value else None
 
 
 def _environment_home(agent):
@@ -116,8 +125,8 @@ def _environment_home(agent):
     value = os.environ.get(variable) if variable else None
     if agent == "workbuddy" and value:
         value = value.strip()
-    if agent == "opencode" and not value and os.environ.get("XDG_CONFIG_HOME"):
-        value = str(Path(os.environ["XDG_CONFIG_HOME"]) / "opencode")
+    if agent == "opencode" and not value:
+        return _opencode_global_home()
     return Path(value).expanduser().resolve() if value else None
 
 
@@ -154,6 +163,78 @@ def claude_home(config=None):
 
 def settings_path(agent="claude", config=None):
     return agent_home(agent, config) / HOMES[agent][2]
+
+
+# Hermes treats a directory under ~/.hermes/profiles as a profile only when
+# it holds one of these; a bare directory left by logging or cron is not.
+HERMES_PROFILE_FILES = ("config.yaml", ".env", "SOUL.md", "profile.yaml", "auth.json", "state.db")
+
+
+def profile_homes(agent, config=None):
+    """Other configuration directories this agent's sessions use on this device.
+
+    Claude Code profiles are ``~/.claude*`` directories selected per shell
+    with ``CLAUDE_CONFIG_DIR``. Claude Code keeps ``.claude.json`` inside
+    such a directory (beside the default ``~/.claude``), so only directories
+    it has started with count; other tools that merely share the prefix do
+    not. Hermes profiles are ``~/.hermes/profiles/<name>`` homes beside the
+    default ``~/.hermes``, each with its own ``config.yaml`` and hook
+    approvals; like ``hermes profile list``, a directory counts only with
+    one of Hermes' profile identity files. OpenCode loads its global
+    directory in every session and adds OPENCODE_CONFIG_DIR only in sessions
+    that set it; its plugin registers once per OpenCode instance when both
+    directories have it. Copilot, Cursor and Antigravity each load one
+    user-level directory, and WorkBuddy editions are found by ``agent_paths``.
+    """
+    home = Path.home()
+    if agent == "hermes":
+        root = home / ".hermes"
+        candidates = [root, *sorted((root / "profiles").glob("*"))]
+        return [path for path in candidates
+                if path.is_dir() and any((path / name).is_file() for name in HERMES_PROFILE_FILES)]
+    if agent == "opencode":
+        return [_opencode_global_home() or recorded_home(config, OPENCODE_GLOBAL) or home / HOMES[agent][1]]
+    if agent != "claude":
+        return []
+    default = home / ".claude"
+    found = [default] if default.is_dir() and (home / ".claude.json").is_file() else []
+    return found + [path for path in sorted(home.glob(".claude*"))
+                    if path.is_dir() and (path / ".claude.json").is_file()]
+
+
+def agent_paths(agent, config=None):
+    """Every settings file this agent's sessions load; the first is ``settings_path``.
+
+    The international (~/.workbuddy-ai) and China (~/.workbuddy) WorkBuddy
+    editions can be installed together, and each loads only its own settings.
+    Without a directory set in the shell or recorded by the CLI, guardrails
+    cover both. Every Claude Code and Hermes profile, and the OpenCode global
+    directory, from ``profile_homes`` is covered too, whichever one the shell
+    selected. Codex profiles are handled separately by ``codex_paths``.
+    """
+    primary = settings_path(agent, config)
+    if agent == "workbuddy" and not (_environment_home(agent) or recorded_home(config, agent)):
+        others = [Path.home() / name / HOMES[agent][2] for name in (".workbuddy-ai", ".workbuddy")]
+        return [primary, *(path for path in others if path != primary and path.parent.is_dir())]
+    # The settings file can sit below its home, as OpenCode's plugins/ does.
+    paths, seen = [primary], {primary.parents[len(Path(HOMES[agent][2]).parts) - 1].resolve()}
+    for home in profile_homes(agent, config):
+        if (home := home.resolve()) not in seen:
+            seen.add(home)
+            paths.append(home / HOMES[agent][2])
+    return paths
+
+
+def managed_paths(agent, config=None):
+    """``agent_paths`` without installations whose own settings turn hooks off.
+
+    The selected installation is no exception: hooks disabled in the
+    international WorkBuddy edition leave the China edition to cover. Only
+    when every installation turns hooks off is the selected one kept, so
+    status reports the agent disabled and explicit commands act on it.
+    """
+    paths = agent_paths(agent, config)
+    return [path for path in paths if not file_disabled(path, agent)] or paths[:1]
 
 
 def codex_config_path(config=None):
@@ -193,6 +274,11 @@ def remember_homes(config):
             homes.pop(agent, None)
         else:
             homes[agent] = str(home)
+    opencode = _opencode_global_home()
+    if opencode == Path.home() / HOMES["opencode"][1]:
+        homes.pop(OPENCODE_GLOBAL, None)
+    elif opencode is not None:
+        homes[OPENCODE_GLOBAL] = str(opencode)
     if homes:
         section["homes"] = homes
     else:
@@ -593,6 +679,25 @@ def settings_disabled(settings, agent, path=None):
             return True
     return (agent in ("claude", "copilot", "workbuddy") and settings.get("disableAllHooks") is True
             or agent == "workbuddy" and settings.get("allowManagedHooksOnly") is True)
+
+
+def file_disabled(path, agent):
+    """Whether this settings file turns off hooks; unreadable files are not."""
+    if agent == "opencode":
+        return False
+    try:
+        return settings_disabled(load_settings(path), agent, path)
+    except (OSError, ValueError):
+        return False
+
+
+def path_state(path, agent):
+    """Installation state of one settings file, as ``status`` reports it per agent."""
+    try:
+        covered = coverage(path, agent)
+    except Exception:
+        covered = set()
+    return {"installed": covered == set(managed_events(agent)), "disabled": file_disabled(path, agent)}
 
 
 def coverage(path=None, agent="claude"):
@@ -1146,17 +1251,24 @@ def status(paths=None, config=None):
     ``partial`` means only some do. Malformed files read as not installed.
     Without explicit paths, the agent directories this process sees are used.
     """
-    paths = {**settings_paths(config), **(paths or {})}
+    explicit = paths or {}
+    paths = {**settings_paths(config), **explicit}
     detected = detect_apps(config)
     result = {}
     for agent in AGENTS:
-        try:
-            covered = coverage(paths.get(agent), agent)
-        except Exception:
-            covered = set()
+        # Every installation must be covered before the agent counts as set up.
+        files = [paths.get(agent)] if agent in explicit else managed_paths(agent, config)
+        coverages = []
+        for path in files:
+            try:
+                coverages.append(coverage(path, agent))
+            except Exception:
+                coverages.append(set())
+        full = set(managed_events(agent))
+        installed = all(covered == full for covered in coverages)
         result[agent] = {
-            "installed": covered == set(managed_events(agent)),
-            "partial": bool(covered) and covered != set(managed_events(agent)),
+            "installed": installed,
+            "partial": any(coverages) and not installed,
         }
         if agent in APP_EVENTS:
             result[agent]["available"] = detected[agent]
@@ -1166,12 +1278,12 @@ def status(paths=None, config=None):
                 result[agent].update(available=False, shell_unavailable=True)
             result[agent]["control_events"] = [event for event in managed_events(agent) if controls(PRODUCTS[agent], event)]
         if agent == "hermes":
-            result[agent]["approval_pending"] = present(paths[agent], agent) and not hermes_approved(paths[agent])
-        try:
-            if agent != "opencode" and settings_disabled(load_settings(paths[agent]), agent, paths[agent]):
-                result[agent]["disabled"] = True
-        except (OSError, ValueError):
-            pass
+            # Each profile keeps its own approvals, given in that profile's chat.
+            result[agent]["approval_pending"] = any(present(path, agent) and not hermes_approved(path)
+                                                    for path in files)
+        # Disabled only when no covered installation leaves hooks on.
+        if all(file_disabled(path, agent) for path in files):
+            result[agent]["disabled"] = True
     result["codex"]["trusted"] = result["codex"]["installed"] and codex_trusted(
         paths.get("codex"), paths.get("codex_config")
     )
@@ -1439,10 +1551,17 @@ class HookServer:
             # the CLI client's own 50ms transport reserve when it is used.
             remaining = min(remaining, (deadline_ns - time.time_ns()) / 1e9 - 0.1)
         deadline = time.monotonic() + remaining
-        if timeout_owner == "sensor" and isinstance(deadline_ns, int):
-            # The backend may finish later. Reserve time to deliver an empty
-            # response before the launcher's own fallback ends the wait.
-            delivery_deadline_ns = deadline_ns - hook_runtime.RESPONSE_RESERVE_NS
+        if timeout_owner in ("agent", "sensor") and isinstance(deadline_ns, int):
+            # The backend may finish later. A sensor-owned launcher needs time
+            # to deliver an empty response before its own fallback ends the
+            # wait. An agent-owned client discards replies after its response
+            # window, and its native timeout can be longer (five seconds on
+            # Windows). Holding the connection past the window cannot deliver
+            # a decision; it only lets that native timeout fire, which
+            # WorkBuddy treats as a rejection.
+            delivery_deadline_ns = deadline_ns - (
+                hook_runtime.RESPONSE_RESERVE_NS if timeout_owner == "sensor" else 0
+            )
             response_deadline = time.monotonic() + (delivery_deadline_ns - time.time_ns()) / 1e9
             result = self._within(response_deadline, lambda: self._evaluate(
                 p, product, begun, started_ns, execution_id, deadline,

@@ -21,6 +21,7 @@ from test_hook_client import local_hook_sensor  # noqa: F401
 
 detect_apps = hooks.detect_apps
 native_settings_path = hooks.settings_path
+native_profile_homes = hooks.profile_homes
 PAYLOADS = {
     "workbuddy": {"session_id": "s", "cwd": "/project", "tool_name": "Bash",
                   "tool_input": {"command": "echo café"}, "tool_use_id": "call-1"},
@@ -430,6 +431,167 @@ def test_workbuddy_profiles_settings_and_native_disablement(tmp_path, monkeypatc
         assert not hook_runtime.directory(path).exists()
 
 
+def test_setup_covers_both_installed_workbuddy_editions(tmp_path, monkeypatch, sensor_executable):
+    # The China (~/.workbuddy) and international (~/.workbuddy-ai) editions
+    # can be installed together; each loads only its own settings. Hooks in
+    # one edition left the other, the one in use, without guardrails.
+    from openaidr.sensor import bridge, removal, service
+    from test_hooks_setup import sensor_config
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("WORKBUDDY_CONFIG_DIR")
+    monkeypatch.setattr(hooks, "settings_path", native_settings_path)
+    domestic, international = tmp_path / ".workbuddy/settings.json", tmp_path / ".workbuddy-ai/settings.json"
+    domestic.parent.mkdir()
+    config = sensor_config(tmp_path)
+    assert hooks.agent_paths("workbuddy", config) == [domestic]
+    international.parent.mkdir()
+    assert hooks.agent_paths("workbuddy", config) == [international, domestic]
+    monkeypatch.setattr(service, "staged_executable", lambda: sensor_executable)
+    monkeypatch.setattr(service, "manage", lambda *_, **__: "running")
+    monkeypatch.setattr(hooks, "local_request", lambda *_: {"version": bridge.app_version()})
+    monkeypatch.setattr(hooks, "detect_apps", lambda config=None: {name: name == "workbuddy" for name in APP_EVENTS})
+    monkeypatch.setattr(bridge.integrations, "detect", lambda **_: {"claude_available": False, "codex_available": False})
+    setup = lambda: bridge.handle({"action": "setup", "config_path": str(config.path)})
+
+    result = setup()
+    assert [step["agents"] for step in result["steps"] if step["step"] == "hooks.install"] == [["workbuddy"]] * 2
+    assert hooks.installed(domestic, "workbuddy") and hooks.installed(international, "workbuddy")
+    assert result["hooks"]["workbuddy"]["installed"] and result["hooks"]["workbuddy"]["current"]
+    assert setup()["steps"] == []
+
+    # A missing edition is reported and repaired without touching the other.
+    hooks.uninstall(domestic, "workbuddy", config_path=config.path)
+    state = hooks.status(config=config)["workbuddy"]
+    assert not state["installed"] and state["partial"]
+    assert len([step for step in setup()["steps"] if step["step"] == "hooks.install"]) == 1
+    assert hooks.installed(domestic, "workbuddy")
+
+    # An edition whose own settings turn hooks off is left alone.
+    hooks.uninstall(domestic, "workbuddy", config_path=config.path)
+    domestic.write_text(json.dumps({"disableAllHooks": True}))
+    assert hooks.status(config=config)["workbuddy"]["installed"]
+    assert setup()["steps"] == [] and not hooks.present(domestic, "workbuddy")
+
+    # So is the selected international edition: the covered China edition
+    # alone decides whether WorkBuddy is set up.
+    domestic.write_text("{}")
+    assert [step["step"] for step in setup()["steps"]] == ["hooks.install"]
+    hooks.uninstall(international, "workbuddy", config_path=config.path)
+    international.write_text(json.dumps({"disableAllHooks": True}))
+    assert hooks.agent_paths("workbuddy", config)[0] == international
+    assert setup()["steps"] == [] and international.read_text() == json.dumps({"disableAllHooks": True})
+    state = bridge.status(config)["hooks"]["workbuddy"]
+    assert state["installed"] and state["current"] and not state["partial"] and not state.get("disabled")
+
+    # With every edition turning hooks off, WorkBuddy is reported disabled.
+    hooks.uninstall(domestic, "workbuddy", config_path=config.path)
+    domestic.write_text(json.dumps({"disableAllHooks": True}))
+    state = hooks.status(config=config)["workbuddy"]
+    assert state["disabled"] and not state["installed"]
+    assert setup()["steps"] == []
+
+    domestic.write_text("{}")
+    hooks.install(domestic, sensor_executable, "workbuddy", config_path=config.path)
+    removal.remove_hooks(config, "workbuddy")
+    assert not hooks.present(domestic, "workbuddy") and not hooks.present(international, "workbuddy")
+
+
+def test_opencode_guardrails_cover_global_and_custom_config_directories(tmp_path, monkeypatch, sensor_executable):
+    # OpenCode loads its global directory in every session and adds
+    # OPENCODE_CONFIG_DIR only in sessions that set it. A plugin installed only
+    # in a recorded custom directory left sessions without the variable unchecked.
+    from openaidr.sensor import removal
+    from test_hooks_setup import sensor_config
+
+    tmp_path = tmp_path.resolve()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(hooks, "settings_path", native_settings_path)
+    monkeypatch.setattr(hooks, "profile_homes", native_profile_homes)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    config = sensor_config(tmp_path)
+    default, custom = tmp_path / ".config/opencode/plugins/openaidr.js", tmp_path / "custom/plugins/openaidr.js"
+    assert hooks.agent_paths("opencode", config) == [default]
+
+    # The desktop app and service never see the variable a CLI command recorded.
+    monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(tmp_path / "custom"))
+    hooks.remember_homes(config)
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR")
+    assert hooks.agent_paths("opencode", config) == [custom, default]
+    for path in hooks.managed_paths("opencode", config):
+        hooks.install(path, sensor_executable, "opencode", config_path=config.path)
+    assert hooks.status(config=config)["opencode"]["installed"]
+    hooks.uninstall(default, "opencode", config_path=config.path)
+    state = hooks.status(config=config)["opencode"]
+    assert not state["installed"] and state["partial"]
+    hooks.install(default, sensor_executable, "opencode", config_path=config.path)
+    removal.remove_hooks(config, "opencode")
+    assert not hooks.present(custom, "opencode") and not hooks.present(default, "opencode")
+
+    # XDG_CONFIG_HOME moves the global directory; it is recorded beside the custom one.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(tmp_path / "custom"))
+    hooks.remember_homes(config)
+    monkeypatch.delenv("XDG_CONFIG_HOME")
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR")
+    assert hooks.agent_paths("opencode", config) == [custom, tmp_path / "xdg/opencode/plugins/openaidr.js"]
+
+
+def test_setup_covers_every_hermes_profile(tmp_path, monkeypatch, sensor_executable):
+    # Hermes profiles are separate homes under ~/.hermes/profiles, selected
+    # with HERMES_HOME, `hermes -p` or a sticky default. Each loads only its
+    # own config.yaml and keeps its own hook approvals.
+    from openaidr.sensor import bridge, removal, service
+    from test_hooks_setup import sensor_config
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.setattr(hooks, "settings_path", native_settings_path)
+    monkeypatch.setattr(hooks, "profile_homes", native_profile_homes)
+    default, profiles = tmp_path / ".hermes", tmp_path / ".hermes/profiles"
+    for directory, identity in ((default, "config.yaml"), (profiles / "coder", "config.yaml"),
+                                (profiles / "fresh", ".env")):
+        directory.mkdir(parents=True)
+        (directory / identity).write_text("")
+    # Hermes ignores a bare directory left behind by logging or cron.
+    (profiles / "leftover/logs").mkdir(parents=True)
+    paths = [default / "config.yaml", profiles / "coder/config.yaml", profiles / "fresh/config.yaml"]
+    config = sensor_config(tmp_path)
+    assert hooks.agent_paths("hermes", config) == paths
+    monkeypatch.setenv("HERMES_HOME", str(profiles / "coder"))
+    assert hooks.agent_paths("hermes", config) == [paths[1], paths[0], paths[2]]
+    monkeypatch.delenv("HERMES_HOME")
+
+    monkeypatch.setattr(service, "staged_executable", lambda: sensor_executable)
+    monkeypatch.setattr(service, "manage", lambda *_, **__: "running")
+    monkeypatch.setattr(hooks, "local_request", lambda *_: {"version": bridge.app_version()})
+    monkeypatch.setattr(hooks, "detect_apps", lambda config=None: {name: name == "hermes" for name in APP_EVENTS})
+    monkeypatch.setattr(bridge.integrations, "detect", lambda **_: {"claude_available": False, "codex_available": False})
+    setup = lambda: bridge.handle({"action": "setup", "config_path": str(config.path)})
+    result = setup()
+    assert [step["agents"] for step in result["steps"] if step["step"] == "hooks.install"] == [["hermes"]] * 3
+    assert all(hooks.installed(path, "hermes") for path in paths)
+    assert not (profiles / "leftover/config.yaml").exists()
+    assert setup()["steps"] == []
+
+    # Guardrails are current only once Hermes approved them in every profile.
+    def approve(path):
+        (path.parent / "shell-hooks-allowlist.json").write_text(json.dumps({"approvals": [
+            {"event": native, "command": installed_command(path, "hermes", event)}
+            for event, native in APP_EVENTS["hermes"].items()]}))
+
+    for path in paths[:2]:
+        approve(path)
+    state = bridge.status(config)["hooks"]["hermes"]
+    assert state["installed"] and state["approval_pending"] and not state["current"]
+    approve(paths[2])
+    state = bridge.status(config)["hooks"]["hermes"]
+    assert not state["approval_pending"] and state["current"]
+
+    removal.remove_hooks(config, "hermes")
+    assert not any(hooks.present(path, "hermes") for path in paths)
+
+
 def test_workbuddy_hooks_fail_open_without_a_startable_windows_shell(tmp_path, monkeypatch, sensor_executable):
     # WorkBuddy rejects every action whose hook shell cannot start, so setup
     # must only leave OpenAIDR hooks where WorkBuddy's own shell choice starts.
@@ -510,11 +672,17 @@ def test_opencode_plugin_executes_and_only_throws_for_valid_denial(tmp_path):
     script = "process.stdin.resume(); process.stdin.on('end',()=>process.stdout.write(process.env.TEST_REPLY || ''));"
     config = {"timeout": 3, "invocations": {event: [node, "-e", script] for event in APP_EVENTS["opencode"]}}
     plugin.write_text(hook_opencode.render(config))
+    # The copy OpenCode also loads from OPENCODE_CONFIG_DIR.
+    (tmp_path / "copy.mjs").write_text(hook_opencode.render(config))
     runner = tmp_path / "check.mjs"
     runner.write_text('''
 import assert from "node:assert/strict";
 import { OpenAIDR } from "./openaidr.mjs";
-const hooks = await OpenAIDR({ directory: "/project" });
+import { OpenAIDR as Copy } from "./copy.mjs";
+const instance = { directory: "/project" };
+const hooks = await OpenAIDR(instance);
+assert.deepEqual(await Copy(instance), {});
+assert.ok((await Copy({ directory: "/other" }))["tool.execute.before"]);
 const input = { sessionID: "s", callID: "c", tool: "bash" };
 for (const response of ["", "invalid", "null", "[]", '{"decision":"allow"}', '{"decision":"deny"}']) {
   process.env.TEST_REPLY = response;

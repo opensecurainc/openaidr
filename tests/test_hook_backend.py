@@ -673,7 +673,10 @@ def test_delivery_deadline_does_not_cancel_backend_transport(pooled_hook_backend
         )
         assert state.entered["agent"].wait(1)
         time.sleep(duration)
-        assert result.done() == (timeout_owner == "sensor" and duration > 2)
+        # Both owners reply by the client's response window. An agent-owned
+        # client discards later replies; holding it open lets a longer native
+        # timeout fire, which WorkBuddy treats as a rejection.
+        assert result.done() == (duration > 2)
         assert not completed.is_set(), "Backend request must remain active after the delivery deadline"
         state.hold["agent"].set()
         response = result.result(timeout=2)

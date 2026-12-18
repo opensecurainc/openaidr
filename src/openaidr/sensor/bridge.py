@@ -383,7 +383,7 @@ def status(config, *, deadline=None, private=False):
             hook_state[agent]["installed"]
             and not hook_state[agent].get("approval_pending")
             and (agent != "codex" or hook_state[agent]["trusted"])
-            and hooks.current(config.path, agent, hooks.settings_path(agent, config))
+            and all(hooks.current(config.path, agent, path) for path in hooks.managed_paths(agent, config))
         )
     hook_state["codex"]["profiles"] = hooks.codex_profiles(config)
     from .workspace_usage import connection_scope
@@ -661,8 +661,12 @@ def setup(config, *, require_control=False, match_version=False):
     )
     # Native telemetry is still specific to Claude and Codex. The other apps
     # use hooks for both capture and decisions.
-    targets = [(agent, hooks.settings_path(agent, config), hooks.codex_config_path(config), hook_state[agent])
-               for agent in (*integrations.AGENTS, *hooks.APP_EVENTS) if agent != "codex"]
+    # Each installation of an agent (such as both WorkBuddy editions) is set
+    # up and checked on its own; the agent-wide state covers all of them.
+    targets = [(agent, path, hooks.codex_config_path(config),
+                {**hook_state[agent], **hooks.path_state(path, agent)})
+               for agent in (*integrations.AGENTS, *hooks.APP_EVENTS) if agent != "codex"
+               for path in hooks.agent_paths(agent, config)]
     codex_paths = hooks.codex_paths(config)
     profiles = hooks.codex_profiles(config, codex_paths)
     profiles[0]["available"] |= detected["codex_available"]

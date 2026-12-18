@@ -58,14 +58,14 @@ def detect(home=None, directories=BINARY_DIRECTORIES, config=None):
     never see the variable, so the recorded directory is what lets them find
     an agent whose executable is only on a shell-specific PATH.
     """
-    homes = ({agent: Path(home) / ("." + agent) for agent in AGENTS} if home
-             else {agent: hooks.agent_home(agent, config) for agent in AGENTS})
+    homes = ({agent: [Path(home) / ("." + agent)] for agent in AGENTS} if home
+             else {agent: [hooks.agent_home(agent, config), *hooks.profile_homes(agent, config)] for agent in AGENTS})
     home = Path(home) if home else Path.home()
     result = {}
     # WorkBuddy is detectable but deliberately absent from AGENTS: its settings
     # env interceptor runs after the native trace exporter initializes.
     for agent in (*AGENTS, "workbuddy"):
-        roots = config_roots(home) if agent == "workbuddy" else (homes[agent],)
+        roots = config_roots(home) if agent == "workbuddy" else homes[agent]
         found = bool(shutil.which(agent)) or any(root.is_dir() for root in roots)
         for directory in directories:
             if found:
@@ -448,6 +448,9 @@ def configured_paths(config, agent):
     paths = paths or [default_path(agent, config)]
     if agent == "codex":
         paths.extend(list(hooks.codex_paths(config).values())[1:])
+    else:
+        # Every Claude Code profile (CLAUDE_CONFIG_DIR) loads its own settings.
+        paths.extend(hooks.agent_paths(agent, config)[1:])
     return list(dict.fromkeys(path.expanduser().resolve() for path in paths))
 
 

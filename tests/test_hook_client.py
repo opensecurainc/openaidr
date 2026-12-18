@@ -85,6 +85,41 @@ def hook_payload():
             'tool_input': {'command': 'echo café 中文'}}
 
 
+@pytest.mark.parametrize('action', ['allow', 'deny'])
+def test_windows_compatibility_client_starts_its_own_response_window(local_hook_sensor, backend_hook, monkeypatch, action):
+    config, server, events = local_hook_sensor
+    backend = backend_hook(action=action)
+    server.check = backend
+    windows = []
+    original = server.evaluate
+
+    def evaluate(payload, product, started_ns, execution_id, deadline_ns, *args):
+        windows.append(deadline_ns - started_ns)
+        return original(payload, product, started_ns, execution_id, deadline_ns, *args)
+
+    monkeypatch.setattr(server, 'evaluate', evaluate)
+    # The registered Windows launcher clears these inherited clock fields.
+    env = client_environment(age_ns=10_000_000_000)
+    env.pop('OPENAIDR_HOOK_STARTED_NS')
+    env.pop('OPENAIDR_HOOK_DEADLINE_NS')
+    result = subprocess.run(
+        [sys.executable, '-c', CLIENT_ENTRY, 'hook', '--config', str(config.path),
+         '--agent', 'codex', 'PreToolUse'],
+        input=json.dumps(hook_payload()), capture_output=True, text=True, timeout=5,
+        env=env,
+    )
+    assert (result.returncode, result.stderr) == (0, '')
+    if action == 'deny':
+        assert json.loads(result.stdout)['hookSpecificOutput']['permissionDecision'] == 'deny'
+    else:
+        assert result.stdout == ''
+    assert len(backend.requests) == len(events) == 1
+    assert windows == [3_000_000_000]
+    assert events[0]['hook']['decision'] == action
+    assert events[0]['hook']['e2e_ms'] < 3000
+    assert 'failure_reason' not in events[0]['hook']
+
+
 @pytest.mark.parametrize('seconds', [-1, 0, 2, 3, 4])
 @pytest.mark.parametrize('action', ['allow', 'deny'])
 def test_windows_sensor_preserves_original_agent_deadline(
@@ -157,6 +192,10 @@ def test_windows_client_preserves_policy_and_fails_open(local_hook_sensor, backe
     if case == 'unauthorized':
         assert server.stats['received'] == 0 and events == []
     elif expired:
+        # The sensor answers at the client's deadline; the backend finishes later.
+        limit = time.monotonic() + 3
+        while not events and time.monotonic() < limit:
+            time.sleep(0.01)
         assert events[-1]['hook']['failure_reason'] == 'deadline_expired'
     elif not failed:
         assert len(backend.requests) == 1
