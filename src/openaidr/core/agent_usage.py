@@ -8,10 +8,11 @@ import json
 
 from .telemetry import attributes, records
 from .reasoning import reasoning_effort
+from .model_pricing import Snapshot
 
 
 UNKNOWN = "Unattributed"
-PRICE_DATE = "2026-10-23"
+PRICE_DATE = "2026-11-19"
 # Free for ChatGPT sign-ins from the announcement; not an API token rate.
 # https://x.com/thsottiaux/status/2107368734981517634
 AUTO_REVIEW_FREE_SINCE = datetime(2026, 10, 6, 7, 13, 54, tzinfo=timezone.utc)
@@ -28,6 +29,15 @@ OPENAI_RATES = {
 }
 
 
+# GPT-6.2 has its own Ultrafast schedule and supports 12-hour cache writes.
+# https://developers.openai.com/api/docs/pricing (2026-11-19).
+GPT_62_RATES = {
+    "gpt-6.2-astra": ("8", "0.4", "10", "40"),
+    "gpt-6.2-sol": ("2", "0.1", "2.5", "10"),
+}
+GPT_62_ULTRAFAST_LIST_RATE = datetime(2027, 3, 1, 8, tzinfo=timezone.utc)
+
+
 def text(attrs, *keys):
     return next(
         (
@@ -37,6 +47,11 @@ def text(attrs, *keys):
         ),
         "",
     )
+
+
+def service_tier(attrs):
+    value = attrs.get("service_tier")
+    return text(attrs, "service_tier") if value is None or isinstance(value, str) else "unsupported"
 
 
 def number(value):
@@ -84,26 +99,41 @@ def event_time(item, attrs, received):
     return received, ""
 
 
-def codex_cost(model, attrs, counts, when, catalog):
-    tier = text(attrs, "service_tier")
-    if catalog is not None:
+def codex_cost(model, attrs, counts, when, catalog, *, provenance=None):
+    tier = service_tier(attrs)
+    gpt_62 = model in GPT_62_RATES
+    if gpt_62 and tier == "flex":
+        return None
+    # The online table can describe the current Ultrafast rate only.
+    dated_ultrafast = gpt_62 and tier == "ultrafast"
+    if catalog is not None and not dated_ultrafast:
         quote = catalog.quote(model, tier, counts, attrs, when)
         if quote is not NotImplemented:
+            if provenance is not None and quote is not None and isinstance(catalog, Snapshot):
+                start, _, revision = catalog.rates_at(model, when)
+                provenance["catalog_version"] = revision
+                provenance["price_date"] = datetime.fromtimestamp(start, timezone.utc).date()
             return quote
-    if model not in OPENAI_RATES:
+    bundled = GPT_62_RATES.get(model) or OPENAI_RATES.get(model)
+    if bundled is None:
         return None
-    if catalog is not None and counts[2] and attrs.get("prompt_cache_retention") not in (None, "", "30m"):
-        # The bundled table only contains the default cache-write rate.
-        return None
+    rates = [Decimal(rate) for rate in bundled]
+    retention = attrs.get("prompt_cache_retention")
+    if counts[2] and retention not in (None, "", "30m"):
+        if gpt_62 and retention == "12h":
+            rates[2] *= 2
+        elif gpt_62 or catalog is not None:
+            return None
     multiplier = {
         "": 1, "default": 1, "auto": 1, "standard": 1,
         "priority": 2, "fast": 2,
         "ultrafast": 6 if model in {"gpt-6-astra", "gpt-6.1-sol"} else None,
-        "flex": Decimal("0.5"), "batch": Decimal("0.5"),
+        "flex": None if gpt_62 else Decimal("0.5"), "batch": Decimal("0.5"),
     }.get(tier)
+    if dated_ultrafast and when is not None:
+        multiplier = 3 if when < GPT_62_ULTRAFAST_LIST_RATE else 6
     if multiplier is None:
         return None
-    rates = [Decimal(rate) for rate in OPENAI_RATES[model]]
     if sum(counts[:3]) > 272_000:
         rates = [rate * (Decimal("1.5") if i == 3 else 2) for i, rate in enumerate(rates)]
     return sum(n * rate for n, rate in zip(counts, rates)) * multiplier / 1_000_000
@@ -150,14 +180,16 @@ def usage(attrs, kind, *, when=None, catalog=None):
     ):
         cost = Decimal(0)
         source = "calculated"
+    provenance = {}
     if cost is None and valid and codex:
         counts = (input_count - cached - written, cached, written, output)
-        cost = codex_cost(model, attrs, counts, when, catalog)
+        cost = codex_cost(model, attrs, counts, when, catalog, provenance=provenance)
         if cost is not None:
             source = "calculated"
     if not valid and cost is None:
         return None
     return {
+        **provenance,
         "cost": cost,
         "source": source,
         "tokens": (input_count + output + (0 if inclusive_input else cached + written))
@@ -263,6 +295,7 @@ def extract(export, *, catalog=None):
         yield {
             "key": hashlib.sha256(json.dumps(identity).encode()).hexdigest(),
             "export_record": index,
+            "has_event_time": bool(stamp),
             "time": when,
             "name": name,
             "scope": scope,

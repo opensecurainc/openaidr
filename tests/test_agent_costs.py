@@ -32,6 +32,10 @@ def test_project_uses_working_folder_names(attrs, expected):
     [
         ({}, "0.01485"),
         ({"model": "gpt-6.1-sol"}, "0.00291"),
+        ({"model": "gpt-6.2-astra"}, "0.01164"),
+        ({"model": "gpt-6.2-sol", "service_tier": "batch"}, "0.001455"),
+        ({"model": "gpt-6.2-sol", "service_tier": "fast", "prompt_cache_retention": "12h",
+          "input_token_count": 272001}, "2.178648"),
         ({"model": "gpt-6-sol"}, "0.00297"),
         ({"model": "gpt-6-luna"}, "0.0001485"),
         ({"model": "gpt-5.6-sol"}, "0.00594"),
@@ -93,6 +97,34 @@ def test_price_cache_tiers_long_context_and_reported_precedence(extra, expected)
             "cache_write_tokens",
         )
     )
+
+
+@pytest.mark.parametrize(("when", "expected"), [
+    ("2027-03-01T07:59:59+00:00", "0.024"),
+    ("2027-03-01T08:00:00+00:00", "0.048"),
+    (None, None),
+])
+def test_gpt_62_ultrafast_uses_request_time(when, expected):
+    result = usage(
+        dict(model="gpt-6.2-astra", service_tier="ultrafast", input_token_count=1000, output_token_count=0),
+        "codex.sse_event",
+        when=datetime.fromisoformat(when) if when else None,
+    )
+    assert result["cost"] == (Decimal(expected) if expected else None)
+
+
+@pytest.mark.parametrize("attrs", [
+    {"service_tier": "flex"},
+    {"prompt_cache_retention": "unknown"},
+])
+def test_gpt_62_does_not_guess_unsupported_rates(attrs):
+    result = usage(
+        dict(model="gpt-6.2-sol", input_token_count=1000, output_token_count=200,
+             cache_write_token_count=100, **attrs),
+        "codex.sse_event",
+    )
+    assert result["cost"] is None
+    assert result["tokens"] == 1200
 
 
 @pytest.mark.parametrize("model", [

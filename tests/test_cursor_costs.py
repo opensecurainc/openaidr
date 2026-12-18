@@ -13,7 +13,7 @@ from openaidr.server.agent_cost_usage import process_pending
 from openaidr.server.app import create_app
 from openaidr.server.auth import CONSOLE_COOKIE
 from openaidr.server.store import new_id
-from test_telemetry_server import backend  # noqa: F401
+from test_telemetry_server import backend, export  # noqa: F401
 
 
 def payload():
@@ -27,6 +27,45 @@ def payload():
         scopeMetrics=[dict(scope=dict(name="cursor.telemetry"), metrics=[dict(
             name="cursor.cost.usage", unit="USD", sum=dict(isMonotonic=True, aggregationTemporality=1,
                 dataPoints=[point, deepcopy(point)]))])])])
+
+
+def test_cost_claim_order_scope_and_contention(backend):
+    st, _, sensor, _, other, *_ = backend
+    tenant = sensor["tenant_id"]
+    now = datetime.now(timezone.utc)
+
+    def enqueue(device, signal, service, days):
+        batch = new_id()
+        assert st.ingest_telemetry(device, signal, batch, export(signal, service), 1)
+        st.execute("UPDATE telemetry_exports SET received_at=$1 WHERE batch_id=$2",
+                   now - timedelta(days=days), batch)
+        return batch
+
+    foreign = enqueue(other, "logs", "claude-code", 45)
+    enqueue(sensor, "metrics", "cursor", 31)
+    enqueue(sensor, "metrics", "other", 25)
+    oldest = enqueue(sensor, "logs", "claude-code", 35)
+    next_oldest = enqueue(sensor, "logs", "claude-code", 20)
+    middle = enqueue(sensor, "metrics", "cursor", 10)
+    next_newest = enqueue(sensor, "metrics", "cursor", 2)
+    newest = enqueue(sensor, "logs", "claude-code", 1)
+    deferred = enqueue(sensor, "logs", "claude-code", 0)
+    st.execute("UPDATE telemetry_exports SET costs_retry_at=now()+interval '1 day' WHERE batch_id=$1", deferred)
+
+    def processed():
+        return {str(row["batch_id"]) for row in st.many(
+            "SELECT batch_id FROM telemetry_exports WHERE costs_processed_at IS NOT NULL")}
+
+    with st.transaction() as holder:
+        holder.execute("SELECT id FROM telemetry_exports WHERE batch_id IN (%s,%s) FOR UPDATE",
+                       (oldest, newest)).fetchall()
+        assert process_pending(st, tenant, limit=2) == {"exports": 2, "failed": 0}
+        assert processed() == {next_oldest, next_newest}
+
+    assert process_pending(st, tenant, limit=2) == {"exports": 2, "failed": 0}
+    assert processed() == {oldest, next_oldest, next_newest, newest}
+    assert process_pending(st) == {"exports": 2, "failed": 0}
+    assert processed() == {oldest, next_oldest, next_newest, newest, foreign, middle}
 
 
 def test_cursor_deltas_retry_retention_and_reports(backend):

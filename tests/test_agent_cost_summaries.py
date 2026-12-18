@@ -752,3 +752,136 @@ def test_revision_lock_precedes_hours_across_interleaved_writes(dashboard, write
     assert overview(st, tenant)["summary"]["cost_usd"] == (
         2 if writer == "trigger" else 1
     )
+
+
+def test_mirror_quotes_and_recovers_only_eligible_workspace_calls(dashboard, monkeypatch):
+    from decimal import Decimal
+    import httpx
+    from openaidr.server import agent_price_catalog as pricing
+
+    st, _, _, sensor, _, other = dashboard
+    tenant = sensor["tenant_id"]
+    now = st.scalar("SELECT now()").astimezone(timezone.utc)
+    start = now - timedelta(minutes=5)
+    model = "gpt-test-mirror"
+    version = "b" * 40
+    rates = dict(litellm_provider="openai", mode="responses",
+                 input_cost_per_token=.01, output_cost_per_token=.02,
+                 input_cost_per_token_priority=.03, output_cost_per_token_priority=.04)
+    mirror = {"schema_version": 1, "license": "MIT test notice", "upstream_commit": version, "published_at": now.isoformat(),
+              "models": {model: rates, "gpt-6.2-astra": rates},
+              "effective_from": {key: start.isoformat() for key in (model, "gpt-6.2-astra")}}
+
+    def ingest(device, ident, when, **attrs):
+        values = {"request_id": ident, "os.user": ident, "model": model,
+                  "input_token_count": 3, "output_token_count": 2, **attrs}
+        st.ingest_telemetry(device, "logs", new_id(), cost_payload("codex", when,
+                            [("codex.api_request", values)]), 1)
+
+    for device, ident, when, attrs in (
+        (sensor, "retained", start, {"service_tier": "fast"}),
+        (sensor, "expired-export", start, {}),
+        (sensor, "too-early", start - timedelta(seconds=1), {}),
+        (sensor, "reported", start, {"cost_usd": "0"}),
+        (sensor, "unsupported", start, {"service_tier": "other"}),
+        (other, "other-tenant", start, {}),
+        (sensor, "now-bundled", start, {"model": "gpt-6.2-astra"}),
+    ):
+        ingest(device, ident, when, **attrs)
+    assert process_pending(st)["exports"] == 7
+    # Old records can recover from matching canonical raw exports. New ones
+    # retain minimal pricing inputs even after policy removes the raw export.
+    st.execute("UPDATE agent_cost_records SET pricing_inputs=NULL WHERE user_name='retained'")
+    st.execute("""UPDATE agent_cost_records SET pricing_inputs=NULL,cost_usd=NULL,price_source='unpriced'
+                  WHERE user_name='now-bundled'""")
+    st.execute("DELETE FROM telemetry_exports WHERE id IN (SELECT export_id FROM agent_cost_records WHERE user_name='expired-export')")
+    responses = iter([httpx.Response(200, json=mirror, headers={"etag": '"mirror"'}),
+                      httpx.Response(304), httpx.Response(200, json={})])
+    client_factory = httpx.Client
+
+    def serve(request):
+        assert str(request.url) == "https://api.opensecura.ai/v1/pricing/models"
+        assert not ({"authorization", "cookie"} & set(request.headers))
+        return next(responses)
+    monkeypatch.setattr(pricing.httpx, "Client", lambda **kw: client_factory(transport=httpx.MockTransport(serve), **kw))
+
+    catalog, etag = pricing.refresh(st)
+    assert etag == '"mirror"' and catalog.revision == version
+    assert pricing.refresh(st) == (catalog, etag)
+    with pytest.raises(ValueError):
+        pricing.refresh(st)
+    assert pricing.load(st) == (catalog, etag)
+    assert pricing.replay_missing(st, tenant, catalog) == 4
+    assert pricing.replay_missing(st, tenant, catalog) == 0
+    ingest(sensor, "new", now, service_tier="fast")
+    assert process_pending(st, tenant, catalog=catalog)["exports"] == 1
+    facts = {row["user_name"]: (row["cost_usd"], row["catalog_version"])
+             for row in st.many("SELECT user_name,cost_usd,catalog_version FROM agent_cost_records")}
+    assert facts == {
+        "retained": (Decimal(".17"), version), "new": (Decimal(".17"), version),
+        "expired-export": (Decimal(".07"), version), "too-early": (None, None),
+        "now-bundled": (Decimal(".07"), version), "reported": (0, None), "unsupported": (None, version), "other-tenant": (None, None),
+    }
+    assert rebuild_pending(st, tenant)
+    result = overview(st, tenant, "24h")["summary"]
+    assert result["calls"] == 7 and result["priced_calls"] == 5
+    assert result["cost_usd"] == pytest.approx(.48)
+
+
+def test_price_projection_pins_current_snapshot_and_uses_witnessed_history(dashboard, monkeypatch):
+    import httpx
+    from psycopg.errors import LockNotAvailable
+    from decimal import Decimal
+    from openaidr.server import agent_price_catalog as pricing
+
+    st, _, _, device, _, _ = dashboard
+    now = st.scalar("SELECT now()").astimezone(timezone.utc)
+    model = "new-model"
+    def feed(commit, start, published, rate):
+        return {"schema_version": 1, "license": "MIT", "upstream_commit": commit * 40,
+                "published_at": published.isoformat(), "effective_from": {model: start.isoformat()},
+                "models": {model: {"mode": "chat", "litellm_provider": "openai",
+                                   "input_cost_per_token": rate, "output_cost_per_token": rate}}}
+
+    old = feed("a", now - timedelta(hours=5), now - timedelta(hours=3), .01)
+    new = feed("b", now - timedelta(hours=1), now, .02)
+    prior = feed("d", now - timedelta(hours=8), now - timedelta(hours=6), .005)
+    responses = iter([prior, old, new])
+    from test_telemetry_dashboard import concurrent_catalog_rollback
+    client_factory = httpx.Client
+    def serve(_):
+        feed = next(responses)
+        return httpx.Response(200, json=feed, headers={"etag": feed["upstream_commit"]})
+    monkeypatch.setattr(pricing.httpx, "Client", lambda **kw: client_factory(
+        transport=httpx.MockTransport(serve), **kw))
+    pricing.refresh(st)
+    stale, _ = pricing.refresh(st)
+    with st.transaction() as publisher:
+        publisher.execute("SELECT revision FROM agent_price_catalog WHERE singleton FOR UPDATE")
+        with pytest.raises(LockNotAvailable), st.transaction() as worker:
+            worker.execute("SET LOCAL lock_timeout='100ms'")
+            pricing.pin(worker, stale)
+    pricing.refresh(st)
+    for tag, when in (("historical", now - timedelta(hours=4)), ("gap", now - timedelta(hours=2)),
+                      ("current", now)):
+        attrs = {"os.user": tag, "request_id": tag, "model": model, "input_token_count": 1, "output_token_count": 1}
+        st.ingest_telemetry(device, "logs", new_id(), cost_payload("codex", when, [("codex.api_request", attrs)]), 1)
+    assert process_pending(st, device["tenant_id"], catalog=stale) == {"exports": 3, "failed": 0}
+    assert {v["user_name"]: (v["cost_usd"], v["catalog_version"]) for v in
+            st.many("SELECT user_name,cost_usd,catalog_version FROM agent_cost_records")} == {
+        "historical": (Decimal(".02"), "a" * 40), "current": (Decimal(".04"), "b" * 40), "gap": (None, None)}
+    rollback = concurrent_catalog_rollback(old, new, lambda: pricing.refresh(st))
+    monkeypatch.setattr(pricing.httpx, "Client", lambda **kw: client_factory(transport=rollback, **kw))
+    restored, _ = pricing.refresh(st)
+    assert restored.revision == old["upstream_commit"] and restored.generation > stale.generation
+    # Moving back to "old" must keep earlier witnessed prices and their gaps.
+    historical = restored.rates_at(model, now - timedelta(hours=7))
+    assert historical is not None and historical[2] == prior["upstream_commit"]
+    assert restored.rates_at(model, now - timedelta(hours=5, minutes=30)) is None
+    assert len(restored.history[model]) == 1
+    attrs.update({"os.user": "restored", "request_id": "restored"})
+    st.ingest_telemetry(device, "logs", new_id(), cost_payload("codex", now, [("codex.api_request", attrs)]), 1)
+    process_pending(st)
+    assert st.scalar("SELECT cost_usd FROM agent_cost_records WHERE user_name='restored'") == Decimal(".02")
+    assert st.scalar("SELECT catalog_version FROM agent_cost_records WHERE user_name='restored'") == "a" * 40
+    assert st.scalar("SELECT cost_usd FROM agent_cost_records WHERE user_name='current'") == Decimal(".04")

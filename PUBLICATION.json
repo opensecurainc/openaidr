@@ -367,6 +367,28 @@
         "tests/test_macos_universal.py",
         "tests/test_release_channel.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "6c67d492fcf8eabbbdbdfaff967e3782e400c048",
+      "source_base_commit": "8549e434e02d570add02dc6a0ed07b795e4a5da4",
+      "target_base_commit": "bdf51b0c5fce2167bbca144b58415c804b2b116d",
+      "paths": [
+        "docs/data-handling.md",
+        "src/openaidr/core/agent_usage.py",
+        "src/openaidr/core/model_pricing.py",
+        "src/openaidr/server/agent_cost_usage.py",
+        "src/openaidr/server/agent_costs.py",
+        "src/openaidr/server/agent_price_catalog.py",
+        "src/openaidr/server/agent_projects.py",
+        "src/openaidr/server/app.py",
+        "src/openaidr/server/cli.py",
+        "src/openaidr/server/migrations/0189_agent_price_catalog.sql",
+        "tests/test_agent_cost_summaries.py",
+        "tests/test_agent_costs.py",
+        "tests/test_cursor_costs.py",
+        "tests/test_telemetry_dashboard.py"
+      ]
     }
   ]
 }

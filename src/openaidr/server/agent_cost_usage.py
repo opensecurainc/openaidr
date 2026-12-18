@@ -5,6 +5,8 @@ import hashlib
 import json
 import logging
 
+from psycopg.types.json import Jsonb
+
 from .agent_costs import (
     DIMENSIONS,
     PRICE_DATE,
@@ -102,7 +104,7 @@ def resolve_contexts(conn, tenant, contexts):
     )
 
 
-def project_export(conn, export, *, attribution_only=False):
+def project_export(conn, export, *, attribution_only=False, catalog=None):
     from . import agent_sessions, cursor_costs, hook_estimates
     cursor_costs.project(conn, export)
     agent_sessions.project(conn, export)
@@ -115,7 +117,7 @@ def project_export(conn, export, *, attribution_only=False):
     sessions = set()
     scopes = {}
     contexts = set()
-    for event in extract(export):
+    for event in extract(export, catalog=catalog):
         session = key(event["scope"]) if event["scope"][-1] else None
         prompt = event["name"].endswith("user_prompt")
         turn = event["turn"] or (event["time"].isoformat() if prompt else "")
@@ -159,9 +161,11 @@ def project_export(conn, export, *, attribution_only=False):
                 event["activity"] or UNKNOWN,
                 usage.get("cost"),
                 usage.get("source"),
-                PRICE_DATE,
+                usage.get("price_date", PRICE_DATE),
                 *(usage.get(column, 0) for column in COUNTERS),
                 event["demo"],
+                usage.get("catalog_version"),
+                Jsonb(event["pricing_inputs"]) if event["pricing_inputs"] is not None else None,
             )
         )
     if not rows:
@@ -195,14 +199,16 @@ def project_export(conn, export, *, attribution_only=False):
                    (tenant_id,event_key,export_id,export_record,happened_at,session_key,
                     explicit_context,context_key,is_prompt,is_usage,user_name,model,
                     direct_project,direct_activity,project,activity,cost_usd,price_source,
-                    price_date,tokens,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,demo)
+                    price_date,tokens,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,demo,catalog_version,pricing_inputs)
                    VALUES {placeholders}
                    ON CONFLICT (tenant_id,event_key) DO UPDATE SET
                        cost_usd=excluded.cost_usd,price_source=excluded.price_source,
-                       price_date=excluded.price_date,tokens=excluded.tokens,
+                       price_date=excluded.price_date,catalog_version=excluded.catalog_version,
+                       pricing_inputs=excluded.pricing_inputs,tokens=excluded.tokens,
                        input_tokens=excluded.input_tokens,output_tokens=excluded.output_tokens,
                        cache_read_tokens=excluded.cache_read_tokens,cache_write_tokens=excluded.cache_write_tokens
                    WHERE agent_cost_records.export_id=excluded.export_id
+                     AND (agent_cost_records.catalog_version IS NULL OR agent_cost_records.cost_usd IS NULL)
                      AND agent_cost_records.price_date<>excluded.price_date""",
                 tuple(value for row in batch for value in row),
             )
@@ -248,34 +254,68 @@ def project_export(conn, export, *, attribution_only=False):
     resolve_contexts(conn, tenant, contexts)
 
 
-def process_pending(st, tenant_id=None, limit=50):
+def _claim_pending(conn, tenant_id, order):
+    logs = "e.signal='logs'"
+    cursor = """e.signal='metrics' AND e.service_names @> ARRAY['cursor']::text[]
+                AND e.received_at>=now()-interval '30 days'"""
+    eligible = f"({logs} OR ({cursor}))"
+    pending = "e.costs_processed_at IS NULL AND (e.costs_retry_at IS NULL OR e.costs_retry_at<=now())"
+    scope = "AND e.tenant_id=%(tenant)s" if tenant_id is not None else ""
+    params = {"tenant": tenant_id} if tenant_id is not None else {}
+    sort = f"ORDER BY received_at {order},id {order}"
+    fields = "e.id,e.tenant_id,e.sensor_id,e.batch_id,e.signal,e.payload,e.received_at,e.costs_reattribute"
+
+    # Each branch can take its first key from its own ordered partial index.
+    candidate = conn.execute(
+        f"""WITH candidate AS MATERIALIZED (
+                (SELECT e.tenant_id,e.storage_day,e.id,e.received_at FROM telemetry_exports e
+                 WHERE {logs} AND {pending} {scope} {sort} LIMIT 1)
+                UNION ALL
+                (SELECT e.tenant_id,e.storage_day,e.id,e.received_at FROM telemetry_exports e
+                 WHERE {cursor} AND {pending} {scope} {sort} LIMIT 1)
+                {sort} LIMIT 1
+            )
+            SELECT picked.*,coalesce(s.username,'') AS username FROM candidate c
+            LEFT JOIN LATERAL (
+                SELECT {fields} FROM telemetry_exports e
+                WHERE (e.tenant_id,e.storage_day,e.id)=(c.tenant_id,c.storage_day,c.id)
+                  AND {eligible} AND {pending} FOR UPDATE OF e SKIP LOCKED
+            ) picked ON true
+            LEFT JOIN sensors s ON s.id=picked.sensor_id AND s.tenant_id=picked.tenant_id""",
+        params,
+    ).fetchone()
+    if candidate is None or candidate["id"] is not None:
+        return candidate
+
+    # A candidate existed but could not be claimed. Skip it and claim the next
+    # available row, including another row of the same signal in this transaction.
+    return conn.execute(
+        f"""SELECT {fields},coalesce(s.username,'') AS username
+            FROM telemetry_exports e LEFT JOIN sensors s ON s.id=e.sensor_id AND s.tenant_id=e.tenant_id
+            WHERE {eligible} AND {pending} {scope}
+            ORDER BY e.received_at {order},e.id {order} LIMIT 1 FOR UPDATE OF e SKIP LOCKED""",
+        params,
+    ).fetchone()
+
+
+def process_pending(st, tenant_id=None, limit=50, *, catalog=None):
     """Commit each export and its accounting together; failures remain queued."""
+    from .agent_price_catalog import pin
     done = {"exports": 0, "failed": 0}
     for index in range(limit):
         with st.transaction() as conn:
             # Reserve part of each batch for old history while keeping new
             # telemetry moving during a large backfill.
             order = "ASC" if index % 5 == 0 else "DESC"
-            export = conn.execute(
-                f"""SELECT e.id,e.tenant_id,e.sensor_id,e.batch_id,e.signal,e.payload,e.received_at,e.costs_reattribute,
-                           coalesce(s.username,'') AS username
-                    FROM telemetry_exports e LEFT JOIN sensors s
-                      ON s.id=e.sensor_id AND s.tenant_id=e.tenant_id
-                    WHERE (e.signal='logs' OR (e.signal='metrics' AND e.service_names @> ARRAY['cursor']::text[]
-                           AND e.received_at>=now()-interval '30 days')) AND e.costs_processed_at IS NULL
-                      AND (e.costs_retry_at IS NULL OR e.costs_retry_at<=now())
-                      AND (%s::uuid IS NULL OR e.tenant_id=%s)
-                    ORDER BY e.received_at {order},e.id {order}
-                    LIMIT 1 FOR UPDATE OF e SKIP LOCKED""",
-                (tenant_id, tenant_id),
-            ).fetchone()
+            export = _claim_pending(conn, tenant_id, order)
             if export is None:
                 break
             try:
                 with conn.transaction():
                     conn.execute("SET LOCAL lock_timeout='5s'")
                     conn.execute("SET LOCAL statement_timeout='30s'")
-                    project_export(conn, export, attribution_only=export["costs_reattribute"])
+                    catalog = pin(conn, catalog)
+                    project_export(conn, export, attribution_only=export["costs_reattribute"], catalog=catalog)
                     conn.execute(
                         "UPDATE telemetry_exports SET costs_processed_at=clock_timestamp(),costs_retry_at=NULL,costs_reattribute=false WHERE id=%s",
                         (export["id"],),
@@ -300,7 +340,8 @@ def queue_repricing(st, tenant_id):
              AND jsonb_array_length(coalesce(e.payload->'resourceLogs','[]'::jsonb))>0
              AND EXISTS (SELECT 1 FROM agent_cost_records r
                  WHERE r.tenant_id=e.tenant_id AND r.export_id=e.id AND r.is_usage
-                   AND r.price_source IN ('calculated','unpriced') AND r.price_date<>$2::date)""",
+                   AND r.price_source IN ('calculated','unpriced') AND r.price_date<>$2::date
+                   AND (r.catalog_version IS NULL OR r.cost_usd IS NULL))""",
         tenant_id,
         PRICE_DATE,
     )
