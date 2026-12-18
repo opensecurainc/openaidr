@@ -131,13 +131,15 @@ class AsyncGuardrailClients:
         if entry is not None:
             self._retire(entry)
 
-    async def assess(self, tenant, key, state, *, company_policy="", timeout=None, request_id=None):
+    async def assess(self, tenant, key, state, *, company_policy="", timeout=None, request_id=None, max_credits=None):
         deadline = time.monotonic() + timeout if timeout is not None else None
         entry = self._lease(tenant, key)
         try:
             remaining = max(0, deadline - time.monotonic()) if deadline is not None else None
+            # Only the customer client takes a charge limit; existing callers never pass one.
             return await entry.client.assess(state, company_policy=company_policy, timeout=remaining,
-                                             **({"request_id": request_id} if request_id is not None else {}))
+                                             **({"request_id": request_id} if request_id is not None else {}),
+                                             **({"max_credits": max_credits} if max_credits is not None else {}))
         finally:
             # No await: cancellation or a deadline cannot strand the lease or
             # wait for network cleanup. Cleanup remains lifespan owned.

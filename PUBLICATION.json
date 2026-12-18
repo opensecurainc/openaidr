@@ -1116,6 +1116,23 @@
         "tests/test_sensor.py",
         "tests/test_telemetry_sensor.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "0f058f7917acf1633418fd96482300d35270e337",
+      "source_base_commit": "061ed1ae90a765897ce31c884cd882a43e9c2f62",
+      "target_base_commit": "398807457264ccacbf2d3ed2216bd7b4923945d3",
+      "paths": [
+        "src/openaidr/server/app.py",
+        "src/openaidr/server/customer_views.py",
+        "src/openaidr/server/detection_rankings.py",
+        "src/openaidr/server/guardrail/clients.py",
+        "src/openaidr/server/history_scorer.py",
+        "src/openaidr/server/history_scoring.py",
+        "tests/test_detection_rankings.py",
+        "tests/test_history_detection.py",
+        "tests/test_risk_store.py"
+      ]
     }
   ]
 }

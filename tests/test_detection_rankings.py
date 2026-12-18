@@ -32,6 +32,10 @@ def test_session_rankings_sort_peak_before_threshold_status_and_count_all_pages(
     system.db.execute("UPDATE agent_sessions SET started_at=now()-interval '60 days' WHERE id=$1", values[1].id)
     old = captured(system, (100,))
     system.db.execute("UPDATE agent_sessions SET last_event_at=now()-interval '8 days' WHERE id=$1", old.id)
+    # The scheduler never selects imported history, so it is not ranked.
+    imported = captured(system, (100,))
+    system.db.execute("UPDATE agent_sessions SET history_only=true WHERE id=$1", imported.id)
+    ordinary.finalize(system.db, system.tenant["id"], imported.id)
     foreign = captured(system, (100,), device="foreign_sensor")
     before = {table: system.db.scalar(f"SELECT count(*) FROM {table}") for table in (
         "session_snapshots", "session_investigation_jobs", "ordinary_session_input_dirty", "model_usage",

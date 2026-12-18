@@ -31,9 +31,9 @@ def spend(st, tenant_id, conn=None):
     """Microcredits history scoring spent or holds in the last seven days, and the latest price.
 
     A settled charge counts for seven days from settlement. A reservation still
-    open counts until it settles or is released. A request without a receipt,
-    whether in flight or lost, counts at the latest known price, because the
-    Intelligence API may have charged it.
+    open counts until it settles or is released. A request without a receipt
+    may have cost up to the remaining cap, even when no price is known yet.
+    Report that uncertainty separately so the scorer waits for a receipt.
     """
     row = st.one(f"""SELECT COALESCE(sum(CASE
           WHEN r.state='settled' AND r.updated_at>clock_timestamp()-interval '7 days' THEN r.charged_microcredits
@@ -45,7 +45,7 @@ def spend(st, tenant_id, conn=None):
         {_RECEIPTS} WHERE c.tenant_id=$1 AND COALESCE(r.charged_microcredits,r.reserved_microcredits) IS NOT NULL
         ORDER BY r.updated_at DESC LIMIT 1""", tenant_id, conn=conn)
     price = prices[0]["price"] if prices else 0
-    return int(row["known"]) + int(row["unknown"]) * price, price
+    return int(row["known"]), price, bool(row["unknown"])
 
 
 def stored(st, tenant_id, conn=None):
@@ -56,9 +56,16 @@ def stored(st, tenant_id, conn=None):
     return rows[0] if rows else dict(_DEFAULT)
 
 
+def _with_spend(st, tenant_id, setting, conn):
+    spent, _, pending = spend(st, tenant_id, conn)
+    result = {**setting, "spent_credits": amount(spent)}
+    if pending:
+        result["receipt_pending"] = True
+    return result
+
+
 def read(st, tenant_id, conn=None):
-    spent, _ = spend(st, tenant_id, conn)
-    return {**_view(stored(st, tenant_id, conn)), "spent_credits": amount(spent)}
+    return _with_spend(st, tenant_id, _view(stored(st, tenant_id, conn)), conn)
 
 
 def save(st, tenant_id, payload, actor):
@@ -93,5 +100,4 @@ def save(st, tenant_id, payload, actor):
                    **{name: after[name] for name in FIELDS}}),
             conn=conn,
         )
-        spent, _ = spend(st, tenant_id, conn)
-    return {**after, "spent_credits": amount(spent)}
+        return _with_spend(st, tenant_id, after, conn)
