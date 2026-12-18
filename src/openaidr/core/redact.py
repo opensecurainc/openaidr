@@ -36,13 +36,14 @@ class _FieldRedactor:
 
     def __init__(self, document):
         lower = document.lower()
+        # JSON can hide a keyword behind a Unicode escape or an escaped URL slash.
+        escaped = "\\u" in lower or "\\/" in lower
         self.rules = copy.copy(_REDACTOR)
         # Large documents can hold thousands of fields. Only rules whose
         # keywords occur somewhere in the document can match any of them.
         self.rules.patterns = [
             rule for rule in _REDACTOR.patterns
-            # A JSON escape can conceal a keyword until the field is decoded.
-            if "\\u" in lower or not rule[3] or any(word in lower for word in rule[3])
+            if escaped or not rule[3] or any(word in lower for word in rule[3])
         ]
         self.changed = False
         self.names = {}

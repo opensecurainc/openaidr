@@ -205,6 +205,13 @@ def test_escaped_keys_and_short_duplicate_values_cannot_bypass_field_rules():
     assert redacted_input(safe)["tool"]["input"] == safe
 
 
+def test_escaped_slashes_cannot_hide_url_passwords_in_json_strings():
+    source = r'{"dsn":"postgres:\/\/app:synthetic-pass@db\/x"}'
+    safe = redacted_input({"body": source})["tool"]["input"]
+    assert json.loads(safe["body"]) == {"dsn": "postgres://app:[REDACTED:url-password]@db/x"}
+    assert redacted_input(safe)["tool"]["input"] == safe
+
+
 def test_truncated_tool_input_is_redacted_before_it_is_cut():
     event = redacted_input(
         {"password": "synthetic-password", "content": "x" * 200}, max_text_bytes=64
