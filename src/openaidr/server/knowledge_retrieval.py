@@ -15,6 +15,11 @@ from . import knowledge
 MAX_REFERENCE_BYTES = 6000
 MAX_CANDIDATES = 64
 MAX_DOCUMENTS = 4
+# Retrieval runs inside a guardrail check, so it has a hard time budget: the
+# whole call, the wait for a pooled connection, and each statement.
+BUDGET_S = 0.050
+CONNECTION_WAIT_S = 0.005
+STATEMENT_MS = 25
 IDENTIFIER = re.compile(r"[\w./:@-]+")
 UNRESOLVED = re.compile(r"[$`;&|<>*?\[\]{}~\n\r]")
 
@@ -172,7 +177,7 @@ def _remaining(deadline):
 
 def _query(st, conn, deadline, query, *args, many=False):
     # SET LOCAL prevents retrieval timeouts leaking into other pool users.
-    milliseconds = max(1, min(25, int((_remaining(deadline) - 0.005) * 1000)))
+    milliseconds = max(1, min(STATEMENT_MS, int((_remaining(deadline) - 0.005) * 1000)))
     conn.execute(f"SET LOCAL statement_timeout = {milliseconds}; SET LOCAL lock_timeout = 3")
     return (st.many if many else st.one)(query, *args, conn=conn)
 
@@ -306,7 +311,7 @@ def retrieve(st, tenant_id, target, *, trusted_scope=None, deadline=None):
     ``trusted_scope``. Client arguments and natural language are not bindings.
     """
     started = time.monotonic()
-    deadline = min(started + 0.050, deadline) if deadline is not None else started + 0.050
+    deadline = min(started + BUDGET_S, deadline) if deadline is not None else started + BUDGET_S
     snapshot = {
         "enabled": False, "revision": 0, "retrieval_ms": 0,
         "coverage": knowledge.COVERAGE, "truncated": False, "documents": [],
@@ -315,7 +320,7 @@ def retrieve(st, tenant_id, target, *, trusted_scope=None, deadline=None):
     try:
         parsed = _parse(target)
         scope = trusted_scope if isinstance(trusted_scope, str) and 0 < len(trusted_scope) <= 240 else None
-        with st.data_pool().connection(timeout=min(0.005, _remaining(deadline))) as conn:
+        with st.data_pool().connection(timeout=min(CONNECTION_WAIT_S, _remaining(deadline))) as conn:
             with conn.transaction():
                 # Scope, category, and alias selectivity vary sharply between
                 # requests. A generic prepared plan can scan the whole corpus.
