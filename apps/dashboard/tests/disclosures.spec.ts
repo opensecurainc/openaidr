@@ -1,5 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
 import type { Overview } from "@/lib/api";
+import { creditFixture } from "./fixtures/credits";
 
 async function mockApi(page: Page, role = "") {
   await page.route("**/api/v1/**", (route) => {
@@ -9,6 +10,18 @@ async function mockApi(page: Page, role = "") {
         id: "u", name: "Test operator", email: "test@example.invalid", roles: role ? [role] : ["it_admin", "security_analyst", "security_leadership"],
         tenant: { id: "t", name: "Test tenant", slug: "test" },
       } } });
+    if (path.endsWith("inventory/roots"))
+      return route.fulfill({ json: { items: [{
+        id: "root", sensor_id: "device", hostname: "workstation", root: "/test",
+        source: new URL(route.request().url()).searchParams.get("source"), status: "ok",
+        collected_at: "2026-09-30T12:00:00Z", last_success_at: "2026-09-30T12:00:00Z", message: "", component_count: 0,
+      }], next_cursor: "" } });
+    if (path.endsWith("inventory/attention-history"))
+      return route.fulfill({ json: { scope: "tenant", timezone: "UTC", checks_enabled: false,
+        days: Array.from({ length: 30 }, (_, i) => ({
+          date: new Date(Date.UTC(2026, 8, i + 1)).toISOString().slice(0, 10), captured_at: null, categories: null,
+        })),
+      } });
     if (path.endsWith("telemetry/overview"))
       return route.fulfill({ json: {
         range: "24h", service: null, bucket_seconds: 3600,
@@ -53,12 +66,8 @@ async function mockApi(page: Page, role = "") {
         status: "waiting", message: "Waiting for the first host sample.",
         hostname: null, interval_seconds: 60, last_sample_at: null, samples: [],
       } });
-    if (path.endsWith("costs/detections"))
-      return route.fulfill({ json: {
-        since: "2026-09-29T00:00:00Z", until: "2026-09-30T00:00:00Z", bucket_seconds: 3600,
-        summary: { calls: 0, usage_calls: 0, priced_calls: 0, unpriced_calls: 0, pending_calls: 0, failed_calls: 0, input_tokens: null, output_tokens: null, tokens: null, cost_usd: null },
-        series: [], by_model: [], by_purpose: [],
-      } });
+    if (path.endsWith("/credits"))
+      return route.fulfill({ json: creditFixture() });
     if (path.endsWith("costs/agents/summary"))
       return route.fulfill({ json: {
         range: "24h", since: "2026-09-29T00:00:00Z", until: "2026-09-30T00:00:00Z",
@@ -88,8 +97,8 @@ const pages = [
   ["/administration/users", [["Role permissions", "Users can have multiple roles."]]],
   ["/administration/enrollment", [["Separate enrollment and sensor credentials", "Enrollment tokens register devices"]]],
   ["/costs/agents", [["How cost estimates are calculated", "Estimates use agent-reported costs or published token rates"]]],
-  ["/ai-supply-chain", [["How scan coverage works", "Each row is a reported scan location."]]],
-  ["/costs/openaidr", [["How costs are measured", "Input and output tokens come from model responses."]]],
+  ["/ai-supply-chain?view=records", [["How scan coverage works", "Each row is a reported scan location."]]],
+  ["/costs/openaidr", [["How credits work", "Credits pay for OpenAIDR features."]]],
 ] as const;
 
 test("dashboard explanations open on demand on narrow screens", async ({ page }) => {
@@ -100,8 +109,8 @@ test("dashboard explanations open on demand on narrow screens", async ({ page })
   for (const [path, disclosures] of pages) {
     await test.step(path, async () => {
       await page.goto(path);
-      if (path === "/ai-supply-chain") {
-        await page.getByRole("button", { name: "Collection details", exact: true }).click();
+      if (path === "/ai-supply-chain?view=records") {
+        await page.getByRole("button", { name: "View scan locations", exact: true }).click();
       }
       for (const [title, text] of disclosures) {
         const label = page.getByText(title, { exact: true });

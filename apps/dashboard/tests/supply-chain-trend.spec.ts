@@ -41,7 +41,7 @@ test("compact supply chain uses live weighted history and keeps review and cover
   await page.setViewportSize({ width: 1366, height: 768 });
   await mock(page, () => ({ json: history() }));
   const historyRequest = page.waitForRequest((request) => new URL(request.url()).pathname.endsWith("/attention-history"));
-  await page.goto("/ai-supply-chain");
+  await page.goto("/ai-supply-chain?view=records");
   expect(new URL((await historyRequest).url()).pathname).toBe("/api/v1/inventory/attention-history");
   await expect(page.getByRole("radio", { name: "Device-weighted", exact: true })).toBeChecked();
   await expect(page.locator("[data-day]")).toHaveCount(30);
@@ -130,7 +130,7 @@ test("missing history stays blank and distinct from zero while failed refreshes 
   data.days[1].categories = Object.fromEntries(sources.map((source) => [source, { components: 0, device_weighted: 0 }]));
   let failed = false;
   await mock(page, () => failed ? { status: 503, json: { error: { message: "History offline" } } } : { json: data });
-  await page.goto("/ai-supply-chain");
+  await page.goto("/ai-supply-chain?view=records");
   const missingDay = page.locator("[data-day]").first();
   await missingDay.focus();
   await expect(page.getByRole("tooltip")).toContainText("No snapshot recorded");

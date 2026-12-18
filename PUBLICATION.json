@@ -634,6 +634,24 @@
         "tests/test_supply_chain_capability.py",
         "tests/test_supply_chain_decisions.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "d35861df49479ef3264ee363f2cc7792f2ecf450",
+      "source_base_commit": "520397ccb640a4ba60d003c09c2e1a3fcee7e4b5",
+      "target_base_commit": "3b0940d0247d80bc58d8c900686134dde531ea17",
+      "paths": [
+        "apps/dashboard/src/app/(console)/ai-supply-chain/page.tsx",
+        "apps/dashboard/src/components/component-inventory.tsx",
+        "apps/dashboard/src/components/supply-chain-page.tsx",
+        "apps/dashboard/src/components/supply-chain-risk.tsx",
+        "apps/dashboard/tests/component-inventory.spec.ts",
+        "apps/dashboard/tests/dialog-fixture.ts",
+        "apps/dashboard/tests/disclosures.spec.ts",
+        "apps/dashboard/tests/supply-chain-redesign.spec.ts",
+        "apps/dashboard/tests/supply-chain-trend.spec.ts",
+        "docs/guide.md"
+      ]
     }
   ]
 }

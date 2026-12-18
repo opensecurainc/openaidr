@@ -160,7 +160,7 @@ test("supply chain shows all components by default, paginates, filters on the se
       },
     };
   });
-  await page.goto("/ai-supply-chain");
+  await page.goto("/ai-supply-chain?view=records");
   await expect(page.getByRole("button", { name: "All components", exact: true })).toHaveAttribute("aria-expanded", "true");
   await expect(records(page)).toBeVisible();
   await expect(records(page).getByRole("button", { name: "All", exact: true })).toHaveAttribute("aria-pressed", "true");
@@ -422,7 +422,7 @@ test("plugin details show declared skill relationships with pagination, retentio
       },
     };
   });
-  await page.goto("/ai-supply-chain");
+  await page.goto("/ai-supply-chain?view=records");
   await openComponents(page);
   await page.getByRole("button", { name: "Show Plugins", exact: true }).click();
   const trigger = page.getByRole("button", {
@@ -536,7 +536,7 @@ test("unreported, failed, and empty scans stay distinct from API failures", asyn
       },
     };
   });
-  await page.goto("/ai-supply-chain");
+  await page.goto("/ai-supply-chain?view=records");
   await openComponents(page);
   const coverage = loadedCoverage(page);
   await expect(
@@ -612,7 +612,7 @@ test("scan coverage keeps long locations and scan results inside the card", asyn
     items: url.pathname.endsWith("/roots") && url.searchParams.get("source") === root.source ? scans : [],
     next_cursor: "",
   } }));
-  await page.goto("/ai-supply-chain");
+  await page.goto("/ai-supply-chain?view=records");
   await openComponents(page);
   const coverage = loadedCoverage(page);
   await expect(coverage).toContainText("6 failed");
@@ -1266,8 +1266,11 @@ test("supply chain attention counts, affected-device sorting and category pagina
     } };
   });
   await page.goto("/ai-supply-chain/preview");
-  await openComponents(page);
   await expect(page).toHaveURL(/\/ai-supply-chain$/);
+  await page.getByRole("link", { name: "Scan records and device alerts" }).click();
+  await expect(page).toHaveURL(/\/ai-supply-chain\?view=records$/);
+  await expect(page.getByRole("link", { name: "View component risks" })).toHaveAttribute("href", "/ai-supply-chain");
+  await openComponents(page);
   await expect(page.getByRole("heading", { level: 1, name: "AI Supply Chain", exact: true })).toBeVisible();
   await expect(page.locator("iframe")).toHaveCount(0);
   await expect(page.getByRole("region", { name: "Inventory overview" })).toHaveCount(0);
@@ -1416,7 +1419,7 @@ test("collection gaps and missing versions do not trigger attention and remain a
       ? [{ ...root, component_count: 8 }, { ...root, id: "old-root", sensor_id: "old-enrollment", collected_at: oldScan }]
       : [...fresh, currentCopy, retained].map((record) => legacy ? { ...record, root_collected_at: undefined } : record), next_cursor: "" } };
   });
-  await page.goto("/ai-supply-chain");
+  await page.goto("/ai-supply-chain?view=records");
   await openComponents(page);
   const attentionList = queue(page);
   const table = records(page);
@@ -1512,7 +1515,7 @@ test("only known vulnerabilities trigger attention, including retained findings 
     ] : [];
     return { json: { items, next_cursor: "" } };
   });
-  await page.goto("/ai-supply-chain");
+  await page.goto("/ai-supply-chain?view=records");
   await openComponents(page);
   const npmButton = categoryButton(page, "npm packages");
   const attentionList = queue(page);
@@ -1615,7 +1618,7 @@ test("CVSS scores aggregate aliases and package copies, with explicit missing sc
       vulnerability: { ...assessment, findings: [{ ...finding, severity_vectors: [{ type: "CVSS_V3", score: vector.replace("C:H/I:H/A:H", "C:N/I:N/A:N") }] }] } },
   ];
   await mockApi(page, (url) => ({ json: { items: url.pathname.endsWith("/components") && url.searchParams.get("source") === "osquery-npm-packages" ? items : [], next_cursor: "" } }));
-  await page.goto("/ai-supply-chain");
+  await page.goto("/ai-supply-chain?view=records");
   await openComponents(page);
   const row = queue(page).getByRole("row").filter({ hasText: component.name });
   await expect(row).toContainText("3 known vulnerabilities");
@@ -1663,7 +1666,7 @@ test.describe("affected device count", () => {
       return { json: { items: url.pathname.endsWith("/components") && url.searchParams.get("source") === "osquery-npm-packages"
         ? rows.filter((row) => !selected || row.sensor_id === selected) : [], next_cursor: "" } };
     });
-    await page.goto("/ai-supply-chain");
+    await page.goto("/ai-supply-chain?view=records");
   await openComponents(page);
     const cell = queue(page).getByRole("row").nth(1).getByRole("cell").nth(2);
     const count = cell.getByRole("button", { name: `Show 14 affected devices for ${component.name}` });
@@ -1730,7 +1733,7 @@ test("supply chain reads only after sign-in and clears inventory on denied refre
   await mockApi(page, (url) => denied
     ? { status: 403, json: { error: { message: "Access denied" } } }
     : { json: { items: url.pathname.endsWith("/components") ? [{ ...component, source: url.searchParams.get("source"), id: url.searchParams.get("source") }] : [], next_cursor: "" } });
-  await page.goto("/ai-supply-chain");
+  await page.goto("/ai-supply-chain?view=records");
   await openComponents(page);
   await expect(page.getByRole("button", { name: `View details for ${component.name}` }).first()).toBeVisible();
   denied = true;
@@ -1749,7 +1752,7 @@ test('endpoint alerts use the loaded component scope and deduplicate device reci
     ] : [], next_cursor:''}}));
   await page.route('**/api/v1/auth/me', route => route.fulfill({json:{user:{id:'analyst',name:'Test analyst',email:'test@example.invalid',roles:['security_analyst'],tenant:{id:'tenant',name:'Test tenant',slug:'test'}}}}));
   const alerts = await alertApi(page);
-  await page.goto('/ai-supply-chain');
+  await page.goto('/ai-supply-chain?view=records');
   await openComponents(page);
   await records(page).getByRole('button', {name:'View details for LiteLLM',exact:true}).click();
   await page.getByRole('button', {name:'Alerts', exact:true}).click();
@@ -1857,7 +1860,7 @@ for (const width of [1440, 390]) {
   test(`supply chain notifications preview affected recipients and send only selected devices at ${width}px`, async ({ page }, info) => {
     const { affected, alerts } = await notificationApi(page);
     await page.setViewportSize({ width, height: width === 390 ? 640 : 900 });
-    await page.goto('/ai-supply-chain');
+    await page.goto('/ai-supply-chain?view=records');
     const row = queue(page).getByRole('row').filter({ hasText: component.name });
     await expect(queue(page).getByRole('columnheader', { name: 'Notify users', exact: true })).toBeVisible();
     await expect(row.getByRole('cell').nth(2)).toHaveText('2');
@@ -1927,7 +1930,7 @@ for (const width of [1440, 390]) {
 test('supply chain notifications keep read-only roles and unavailable backends from sending', async ({ page }) => {
   const { session, alerts } = await notificationApi(page);
   session.roles = ['security_leadership'];
-  await page.goto('/ai-supply-chain');
+  await page.goto('/ai-supply-chain?view=records');
   await expect(queue(page).getByRole('button', { name: /^Notify users for/ })).toHaveCount(0);
   await queue(page).getByRole('button', { name: `View alerts for ${component.name}`, exact: true }).click();
   const history = page.getByRole('dialog', { name: 'Alerts', exact: true });
@@ -1952,7 +1955,7 @@ test('supply chain notifications keep read-only roles and unavailable backends f
 
 test('supply chain notifications require a manual selection above the 100-device limit', async ({ page }) => {
   const { alerts } = await notificationApi(page, 101);
-  await page.goto('/ai-supply-chain');
+  await page.goto('/ai-supply-chain?view=records');
   await queue(page).getByRole('button', { name: `Notify users for ${component.name}`, exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Notify users', exact: true });
   await expect(dialog.getByRole('checkbox')).toHaveCount(101);

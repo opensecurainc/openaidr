@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useTimeZone } from "@/components/time-zone-context";
 import { EndpointAlerts } from "@/components/endpoint-alerts";
 import { useId, useRef, useState } from "react";
@@ -237,7 +238,12 @@ function InventoryRecords({ source, grouped }: {
     <>
       {grouped ? <>
         {errors}
-        <SupplyChainTrend data={history.data} error={history.error} loading={history.loading} reload={history.reload} actions={refreshButton} />
+        <SupplyChainTrend data={history.data} error={history.error} loading={history.loading} reload={history.reload} actions={<>
+          {refreshButton}
+          <Link href="/ai-supply-chain" className="text-sm font-medium text-primary underline-offset-4 hover:underline">
+            View component risks
+          </Link>
+        </>} />
         <section aria-labelledby={reviewId} className="space-y-2">
           <h2 id={reviewId} className="sr-only">Component review</h2>
           <p data-slot="review-summary" className="sr-only">{totalLabel === "Unknown" ? "Loaded component counts are unavailable for a failed category." : `${attentionLabel} of ${totalLabel} loaded components need attention.`}</p>
