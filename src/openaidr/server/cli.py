@@ -178,6 +178,7 @@ def main(argv=None):
                 st.migrate()
                 if args.telemetry_command == "costs":
                     from .agent_cost_usage import process_pending, queue_repricing
+                    from .agent_price_catalog import load as load_catalog
                     from .agent_cost_summaries import queue_rebuild, rebuild_pending
                     from .agent_projects import pending_count, process_pending as project_sessions
 
@@ -188,12 +189,13 @@ def main(argv=None):
                     if args.rebuild_summaries:
                         queue_rebuild(st, cfg.tenant_id)
 
+                    catalog, _ = load_catalog(st)
                     done_total = {"exports": 0, "failed": 0}
                     while True:
                         remaining = args.limit - sum(done_total.values()) if args.limit else 50
                         if remaining <= 0:
                             break
-                        done = process_pending(st, cfg.tenant_id or None, min(50, remaining))
+                        done = process_pending(st, cfg.tenant_id or None, min(50, remaining), catalog=catalog)
                         for key in done_total:
                             done_total[key] += done[key]
                         if sum(done.values()) == 0:

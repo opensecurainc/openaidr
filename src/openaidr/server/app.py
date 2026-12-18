@@ -2707,20 +2707,55 @@ def create_app(cfg, st, *, customer=False):
         from .agent_cost_usage import process_pending
         from .agent_cost_summaries import rebuild_pending
         from .agent_projects import process_pending as project_sessions
+        from . import agent_price_catalog as pricing
 
-        while not stop.is_set():
-            worked = False
-            try:
-                result = await run_in_threadpool(process_pending, st, cfg.tenant_id or None)
-                projects = await run_in_threadpool(project_sessions, st, cfg.tenant_id or None)
-                hours = await run_in_threadpool(rebuild_pending, st, cfg.tenant_id or None)
-                worked = bool(result["exports"] or projects or hours)
-            except Exception:
-                log.exception("Cost projection worker failed")
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=0.01 if worked else 2)
-            except TimeoutError:
-                pass
+        try:
+            catalog, _ = await run_in_threadpool(pricing.load, st)
+        except Exception:
+            log.warning("Agent price catalog cache unavailable", exc_info=True)
+            catalog = None
+
+        async def refresh_prices():
+            nonlocal catalog
+            while not stop.is_set():
+                try:
+                    if catalog is None:
+                        catalog, _ = await run_in_threadpool(pricing.load, st)
+                    catalog, _ = await run_in_threadpool(pricing.refresh, st)
+                    delay = 86400
+                except Exception as exc:
+                    # Only the type: HTTP client errors can quote proxy URLs,
+                    # including their credentials, from the environment.
+                    log.warning("Agent price catalog update failed (%s)", type(exc).__name__)
+                    delay = 3600
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=delay)
+                except TimeoutError:
+                    pass
+
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(refresh_prices())
+            next_replay = 0
+            while not stop.is_set():
+                worked = False
+                try:
+                    result = await run_in_threadpool(process_pending, st, cfg.tenant_id or None, catalog=catalog)
+                    projects = await run_in_threadpool(project_sessions, st, cfg.tenant_id or None)
+                    hours = await run_in_threadpool(rebuild_pending, st, cfg.tenant_id or None)
+                    worked = bool(result["exports"] or projects or hours)
+                except Exception:
+                    log.exception("Cost projection worker failed")
+                if catalog and time.monotonic() >= next_replay:
+                    try:
+                        replayed = await run_in_threadpool(pricing.replay_missing, st, cfg.tenant_id or None, catalog)
+                        next_replay = time.monotonic() + (1 if replayed else 60)
+                    except Exception:
+                        log.exception("Agent price recovery failed")
+                        next_replay = time.monotonic() + 60
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=0.01 if worked else 2)
+                except TimeoutError:
+                    pass
 
     @asynccontextmanager
     async def lifespan(app):

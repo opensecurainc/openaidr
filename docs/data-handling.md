@@ -70,7 +70,15 @@ The command covers event bodies and search fields, telemetry exports, readable
 rejected events and exports, and rule finding titles and summaries. It leaves
 sealed snapshots, hook checks, review evidence and investigation records intact.
 
-## Where the sensor gets model prices
+## Where model prices come from
+
+When cost processing is enabled, the dashboard server requests a public price
+catalog from `https://api.opensecura.ai/v1/pricing/models`. The request can
+include the previous catalog's ETag. It contains no tenant ID, authentication
+key, model names, prompts or token counts. The service sees the source IP
+address and the time of the request. The server keeps a local copy and checks
+for updated prices daily. When a refresh fails, it keeps the previous rates
+and retries in an hour.
 
 When telemetry is enabled, the sensor downloads a public JSON pricing table
 from `raw.githubusercontent.com` to estimate local Codex costs. GitHub sees the
@@ -83,9 +91,10 @@ prompts, or token counts. The sensor caches the rates for offline use.
 The server you run stores the delivered events, inventories, posture findings,
 guardrail decisions, usage and cost records, audit logs, and user accounts in
 its PostgreSQL database. Retention is configured under **Administration >
-Settings**. Nothing is sent to OpenSecura by the server unless an Intelligence
-service connection is configured. New local workspaces configure a free
-connection automatically; existing workspaces keep their configured connection.
+Settings**. The server can request public prices without an Intelligence
+connection. It sends evidence to the Intelligence service only when a connection
+is configured. New local workspaces configure a free connection automatically.
+Existing workspaces keep their configured connection.
 
 ## What the OpenSecura Intelligence service receives
 

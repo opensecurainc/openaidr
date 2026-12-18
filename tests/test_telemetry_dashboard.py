@@ -663,7 +663,7 @@ def test_agent_costs_reconcile_ranges_filters_and_native_usage(dashboard, label,
     assert "account@example.com" not in response.text
     data = response.json()
     for options in data["available_filters"].values():
-        assert options == sorted(options)
+        assert options == st.scalar("SELECT ARRAY(SELECT unnest($1::text[]) ORDER BY 1)", options)
     summary = data["summary"]
     assert summary["calls"] == 4
     assert summary["tokens"] == 5610
@@ -1028,6 +1028,32 @@ def test_project_metadata_heartbeat_repairs_history_without_replaying_usage(dash
         sensor.spool.close()
 
 
+def test_project_child_lookup_skips_parentless_evidence(dashboard):
+    from openaidr.server.agent_projects import CHILD_SESSIONS_SQL, observe
+
+    st, _, _, device, _, _ = dashboard
+    scope = (device["tenant_id"], device["id"], "claude-code")
+    with st.transaction() as conn:
+        conn.execute(
+            """INSERT INTO agent_project_evidence
+               (tenant_id,sensor_id,product,session_id,event_key,observed_at,project)
+               SELECT %s,%s,%s,'root','hook:'||n,now(),'project' FROM generate_series(1,5000) n""",
+            scope,
+        )
+        when = conn.execute("SELECT now() AS t").fetchone()["t"]
+        observe(conn, *scope, {"id": "child", "parent_id": "root"}, "child-hook", when)
+        observe(conn, *scope, {"id": "grandchild", "parent_id": "child"}, "grandchild-hook", when)
+        conn.execute("ANALYZE agent_project_evidence")
+
+        args = ("root", *scope)
+        assert {row["session_id"] for row in conn.execute(CHILD_SESSIONS_SQL, args)} == {
+            "root", "child", "grandchild",
+        }
+        plan = conn.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + CHILD_SESSIONS_SQL,
+                            args).fetchone()["QUERY PLAN"][0]["Plan"]
+        assert plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] < 64, plan
+
+
 def test_agent_project_directories_children_and_late_changes(dashboard):
     from openaidr.server import agent_projects
     from openaidr.server.agent_cost_summaries import overview, rebuild_pending
@@ -1164,8 +1190,84 @@ def test_agent_project_backfill_uses_snapshot_only_without_retained_directory_ev
     }
 
 
-def test_agent_cost_worker_processes_new_usage_for_bound_tenant(dashboard):
+def concurrent_catalog_rollback(old, new, refresh):
+    """The rollback commits while another conditional GET is still in flight."""
+    import httpx
+    calls = []
+    def serve(request):
+        assert request.headers["If-None-Match"] == new["upstream_commit"]
+        calls.append(request)
+        if len(calls) == 1:
+            refresh()
+            body = {**new, "upstream_commit": "c" * 40}
+        else:
+            body = old
+        return httpx.Response(200, json=body, headers={"etag": body["upstream_commit"]})
+    return httpx.MockTransport(serve)
+
+
+def test_price_worker_uses_public_catalog_without_credentials(dashboard, monkeypatch):
+    import httpx
+    from openaidr.server import agent_price_catalog
+
+    st, cfg, _, _, _, _ = dashboard
+    cfg.cost_processing = True
+    cfg.intelligence_origin = "https://api.opensecura.ai"
+    cfg.intelligence_api_key = "oasc_" + "a" * 32 + "." + "b" * 43
+    revision = "e" * 40
+    as_of = st.scalar("SELECT now()").isoformat()
+    seen = []
+
+    def serve(request):
+        seen.append(request)
+        return httpx.Response(200, json={
+            "schema_version": 1, "license": "MIT", "upstream_commit": revision,
+            "published_at": as_of, "effective_from": {"gpt-mirror-test": as_of},
+            "models": {"gpt-mirror-test": {"litellm_provider": "openai", "mode": "responses",
+                       "input_cost_per_token": .01, "output_cost_per_token": .02}},
+        }, headers={"etag": revision})
+
+    factory = httpx.Client
+    monkeypatch.setattr(agent_price_catalog.httpx, "Client", lambda **kw: factory(
+        transport=httpx.MockTransport(serve), **kw))
+    with TestClient(create_app(cfg, st)):
+        deadline = time.monotonic() + 5
+        while st.scalar("SELECT revision FROM agent_price_catalog WHERE singleton") != revision:
+            assert time.monotonic() < deadline, "Price worker did not persist the catalog"
+            time.sleep(.02)
+    request, = seen
+    assert str(request.url) == "https://api.opensecura.ai/v1/pricing/models"
+    assert request.method == "GET"
+    assert not ({"authorization", "cookie", "x-opensecura-tenant-id"} & set(request.headers))
+
+
+def test_price_worker_never_logs_proxy_credentials(dashboard, monkeypatch, caplog):
+    from openaidr.server import agent_price_catalog
+
+    st, cfg, *_ = dashboard
+    cfg.cost_processing = True
+
+    def fail(st):
+        raise ValueError("invalid proxy http://username:synthetic-proxy-password@invalid")
+
+    monkeypatch.setattr(agent_price_catalog, "refresh", fail)
+    with TestClient(create_app(cfg, st)):
+        deadline = time.monotonic() + 5
+        while "Agent price catalog update failed (ValueError)" not in caplog.text:
+            assert time.monotonic() < deadline
+            time.sleep(.02)
+    assert "synthetic-proxy-password" not in caplog.text
+
+
+def test_agent_cost_worker_processes_new_usage_for_bound_tenant(dashboard, monkeypatch):
     import time
+    from openaidr.server import agent_price_catalog
+
+    def unavailable(*args):
+        raise OSError("pricing temporarily unavailable")
+
+    monkeypatch.setattr(agent_price_catalog, "load", unavailable)
+    monkeypatch.setattr(agent_price_catalog, "refresh", unavailable)
 
     st, cfg, _, sensor, _, remote = dashboard
     cfg.cost_processing = True
@@ -1212,6 +1314,8 @@ def test_agent_cost_worker_processes_new_usage_for_bound_tenant(dashboard):
 @pytest.mark.parametrize(("model", "tier", "quote"), [
     ("gpt-6-astra", "default", .002),
     ("codex-auto-review", "default", 0),
+    ("gpt-6.2-astra", "default", .0016),
+    ("gpt-6.2-sol", "fast", .0008),
     ("gpt-6-astra", "ultrafast", .012),
     ("gpt-6.1-sol", "ultrafast", .0024),
     ("gpt-6-sol", "fast", .0008),

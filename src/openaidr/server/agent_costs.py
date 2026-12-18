@@ -10,8 +10,9 @@ from pathlib import PurePosixPath, PureWindowsPath
 import re
 
 from openaidr.core.agent_usage import (
-    PRICE_DATE, UNKNOWN, event_time, text, usage, extract as extract_usage,
+    PRICE_DATE, UNKNOWN, event_time, service_tier, text, usage, extract as extract_usage,
 )
+from openaidr.core.model_pricing import TIERS
 from .telemetry_events import COMMAND_TOOLS, READ_TOOLS, WRITE_TOOLS, _details
 
 
@@ -82,15 +83,23 @@ def activity(attrs):
     return ""
 
 
-def extract(export):
+def extract(export, *, catalog=None):
     """Add server attribution to the shared usage and correlation metadata."""
-    for event in extract_usage(export):
+    for event in extract_usage(export, catalog=catalog):
         attrs = event.pop("attributes")
+        inputs = None
+        if (event.pop("has_event_time") and event["name"].startswith("codex.")
+                and event["usage"] and event["usage"]["source"] != "reported"):
+            tier = service_tier(attrs)
+            retention = attrs.get("prompt_cache_retention")
+            if tier in TIERS and retention in (None, "", "30m", "12h"):
+                inputs = {"service_tier": tier, "prompt_cache_retention": retention}
         user = (text(attrs, "cursor.user.email", "cursor.user.account_id")
                 if event["name"] == "cursor.api_request"
                 else text(attrs, "os.user") or text(export, "username"))
         yield {
             **event,
+            "pricing_inputs": inputs,
             "user": user or UNKNOWN,
             "project": project({**_details(attrs), **attrs}),
             "activity": activity(attrs),

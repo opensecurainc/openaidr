@@ -22,6 +22,13 @@ SERVICES = {
     "workbuddy": ("workbuddy",),
 }
 SCOPE = "tenant_id=%s AND sensor_id=%s AND product=%s AND session_id=%s"
+CHILD_SESSIONS_SQL = """
+    WITH RECURSIVE children(session_id) AS (
+        SELECT %s::text UNION
+        SELECT e.session_id FROM agent_project_evidence e JOIN children c ON e.parent_id=c.session_id
+        WHERE e.tenant_id=%s AND e.sensor_id=%s AND e.product=%s AND e.parent_id<>''
+    ) SELECT session_id FROM children
+"""
 
 
 def pending_count(conn, tenant):
@@ -271,14 +278,7 @@ def process_pending(st, tenant_id=None, limit=50):
             groups[scope].append(row["event_key"])
         scopes = set(groups)
         for scope in groups:
-            for child in conn.execute(
-                """WITH RECURSIVE children(session_id) AS (
-                     SELECT %s::text UNION
-                     SELECT e.session_id FROM agent_project_evidence e JOIN children c ON e.parent_id=c.session_id
-                     WHERE e.tenant_id=%s AND e.sensor_id=%s AND e.product=%s
-                   ) SELECT session_id FROM children""",
-                (scope[3], *scope[:3]),
-            ):
+            for child in conn.execute(CHILD_SESSIONS_SQL, (scope[3], *scope[:3])):
                 scopes.add((*scope[:3], child["session_id"]))
         for scope in sorted(scopes):
             register(conn, *scope)
