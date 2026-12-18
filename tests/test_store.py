@@ -233,6 +233,12 @@ def test_tenants_auth_and_invites(db):
     assert "password_hash" not in public_record(user, "user")
 
 
+def test_history_controls_default_to_disabled(db):
+    ident = tenant(db)["id"]
+    for table in ("tenant_history_import", "tenant_history_scoring", "tenant_downtime_recovery"):
+        assert db.scalar(f"INSERT INTO {table}(tenant_id) VALUES($1) RETURNING enabled", ident) is False
+
+
 def test_identity_revocation_migration_preserves_existing_accounts(db):
     # This additive migration's predecessor differs only by the new empty table.
     db.execute("DROP TABLE tenant_identity_revocations")
@@ -638,7 +644,7 @@ def test_session_evidence_handles_unknown_stored_contracts_and_bad_cursors(db):
     # receivers would reject, to exercise the generated-column backfill too.
     db.execute("ALTER TABLE events DROP COLUMN evidence_stream, DROP COLUMN evidence_sequence, DROP COLUMN evidence_part")
     db.execute("DROP FUNCTION session_evidence_valid_v1(jsonb)")
-    db.execute("DELETE FROM schema_migrations WHERE version=28")
+    db.execute("DELETE FROM schema_migrations WHERE version IN (28,175,186)")
     legacy = captured_event(1, "session.end")
     del legacy["evidence"]
     events = [legacy]
@@ -662,7 +668,8 @@ def test_session_evidence_handles_unknown_stored_contracts_and_bad_cursors(db):
         event["evidence"] = metadata
         events.append(event)
     db.ingest_batch(s, events)
-    assert db.migrate() == ["0028_session_evidence_order.sql"]
+    assert db.migrate() == ["0028_session_evidence_order.sql", "0175_history_limit_evidence_order.sql",
+                            "0186_sensor_downtime_evidence_order.sql"]
     session_id = db.get_event(t["id"], legacy["id"])["session_id"]
     result = db.list_session_evidence(t["id"], session_id)
     assert result["coverage"]["status"] == "unknown"
