@@ -422,7 +422,7 @@
     {
       "source_repository": "opensecurainc/openaidr-internal",
       "source_commit": "c1b7e49adf1730f2d67b82dbf09def170973e79e",
-      "source_base_commit": "490b03dc6c1354bb8eaa58f0ae4ae7c983d3e6cd",
+      "source_base_commit": "dcf192392884f3c3985823eebb045b507d097997",
       "target_base_commit": "361b57f395f65088c0b284e3120ee4c2da739398",
       "paths": [
         "apps/dashboard/src/components/agent-costs.tsx",

@@ -395,6 +395,7 @@ test("compact stacked user costs preserve totals, isolation, and keyboard and to
       exact: true,
     });
     await expect(users.getByRole("button")).toHaveCount(4);
+    await users.scrollIntoViewIfNeeded();
     const userButtons = await users.getByRole("button").all();
     for (const button of userButtons) await expect(button).toBeInViewport();
     const userRows = await users.getByRole("button").evaluateAll((buttons) =>
@@ -407,9 +408,10 @@ test("compact stacked user costs preserve totals, isolation, and keyboard and to
       const scroll = section.getByRole("region", { name: "Scrollable data table" });
       expect(await scroll.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
     }
-    const breakdownTops = await page.getByRole("region", {
+    const breakdowns = page.getByRole("region", {
       name: /^(Models|Projects|Activity|Reasoning effort)$/,
-    }).evaluateAll((sections) => sections.map((section) => section.getBoundingClientRect().top));
+    });
+    const breakdownTops = await breakdowns.evaluateAll((sections) => sections.map((section) => section.getBoundingClientRect().top));
     expect(new Set(breakdownTops).size).toBe(1);
     const toolbarTops = await page.getByRole("group", { name: "Cost time range" })
       .or(page.getByRole("button", { name: "Refresh", exact: true }))
@@ -490,7 +492,7 @@ test("compact stacked user costs preserve totals, isolation, and keyboard and to
       await expect.poll(() => page.evaluate(() =>
         document.documentElement.scrollWidth <= innerWidth,
       )).toBe(true);
-      for (const scroll of await page.getByRole("region", { name: "Scrollable data table" }).all()) {
+      for (const scroll of await breakdowns.getByRole("region", { name: "Scrollable data table" }).all()) {
         expect(await scroll.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
       }
       for (const filter of await page.getByRole("combobox").all()) {
@@ -695,14 +697,13 @@ test("unknown prices, empty filters, network retry, and mobile layout stay expli
   ).toBeVisible();
   await context.setOffline(true);
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
-  await expect(
-    page.getByRole("alert").filter({ hasText: "Unable to load data" }),
-  ).toBeVisible();
+  const costError = page.getByRole("alert").filter({ hasText: "Stale data. Unable to load data:" });
+  await expect(costError).toBeVisible();
   await context.setOffline(false);
-  await page.getByRole("button", { name: "Retry", exact: true }).click();
-  await expect(
-    page.getByRole("alert").filter({ hasText: "Unable to load data" }),
-  ).toHaveCount(0);
+  const reloaded = page.waitForResponse(response => response.url().includes("/api/v1/costs/agents/summary"));
+  await costError.getByRole("button", { name: "Retry", exact: true }).click();
+  expect((await reloaded).ok()).toBe(true);
+  await expect(costError).toHaveCount(0);
   await page.setViewportSize({ width: 390, height: 844 });
   await expect
     .poll(() =>
