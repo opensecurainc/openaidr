@@ -1,7 +1,8 @@
 import { agentIcon } from '../../../packages/ui/agent-icons/index.js';
 import './posture.css';
+import { agentForProduct, presenceMessage, setIconPresence, type DisplayAgent, type PresenceStatus } from './agent-presence';
 
-type Status = {enrolled?:boolean; disabled?:boolean; desktop_removal?:unknown; sensor_id?:string; server_url?:string; connection_mode?:string};
+type Status = PresenceStatus & {enrolled?:boolean; disabled?:boolean; desktop_removal?:unknown; sensor_id?:string; server_url?:string; connection_mode?:string};
 type Group = 'apps'|'components'|'skills';
 type Asset = {id:string; name:string; kind:string; source:string|null; path:string|null; version:string|null; publisher:string|null;
   scope:string|null; last_seen_at:string|null; root_status:string|null; product:string|null; attention:boolean;
@@ -147,13 +148,28 @@ export function initPosture(request:(action:string, params?:Record<string,unknow
   }
   function row(asset:Asset, group:Group, overview = false) {
     const control = node('button','','posture-row'); control.type = 'button'; control.dataset.asset = asset.id;
+    const agent = group === 'apps' ? agentForProduct(asset.product) : undefined;
+    if (agent) control.dataset.agent = agent;
     const copy = node('span','','posture-row-copy'); copy.append(node('strong',asset.name));
     const local = snapshot?.source === 'local';
     const detail = overview ? asset.findings[0]?.title || (!local && asset.approval_status === 'unapproved' ? 'Awaiting review' : '') : [group === 'components' ? asset.kind : null,asset.version,asset.publisher || asset.source].filter(Boolean).join(' · ');
     if (detail) copy.append(node('small',detail));
     const chevron = node('span','›','posture-chevron'); chevron.setAttribute('aria-hidden','true');
     control.append(assetIcon(asset,group),copy,badge(asset,group,local),chevron);
+    if (agent) renderPresence(control,agent);
     control.addEventListener('click',() => detailView(asset,group,control)); return control;
+  }
+  function renderPresence(control:HTMLElement, agent:DisplayAgent) {
+    const presence = status.agent_presence?.[agent];
+    const image = control.querySelector<HTMLImageElement>('img');
+    if (image) setIconPresence(image,presence);
+    control.title = presence ? presenceMessage(presence) : '';
+    const note = control.querySelector<HTMLElement>('.agent-presence-note');
+    if (presence === 'data_only') {
+      const description = note ?? node('small','','agent-presence-note');
+      description.textContent = presenceMessage(presence);
+      if (!note) control.querySelector('.posture-row-copy')!.append(description);
+    } else note?.remove();
   }
   function render() {
     if (!snapshot) { controls(); return; }
@@ -290,6 +306,7 @@ export function initPosture(request:(action:string, params?:Record<string,unknow
     setAvailability(value:boolean) { available = value; controls(); schedule(); },
     setStatus(value:Status) {
       status = value; const next = value.enrolled && !value.disabled && !value.desktop_removal ? `${value.connection_mode}/${value.server_url}/${value.sensor_id}` : '';
+      panel.querySelectorAll<HTMLElement>('.posture-row[data-agent]').forEach(control => renderPresence(control,control.dataset.agent as DisplayAgent));
       if (identity !== next) { identity = next; revision++; readAt = 0; snapshot = undefined; opener = undefined; dialog.close(); el('content').hidden = true; el('check-message').textContent = ''; el('credit-details').removeAttribute('open'); el('coverage-details').removeAttribute('open'); select('overview'); message('Loading posture…'); }
       panel.hidden = !shown || !identity; schedule();
     },

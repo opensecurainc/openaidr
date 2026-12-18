@@ -5,6 +5,8 @@ const icons = new Map([
   ["claude_code", "claude-code.png"],
   ["cowork", "claude-code.png"],
   ["claude-ai", "claude-code.png"],
+  ["claude", "claude.png"],
+  ["ollama", "ollama.png"],
   ["gemini-cli", "gemini-cli.png"],
   ["copilot-cli", "github-copilot.png"],
   ["github-copilot", "github-copilot.png"],
@@ -17,6 +19,9 @@ const icons = new Map([
   ["aider", "aider.png"],
   ["windsurf", "windsurf.svg"],
   ["workbuddy", "workbuddy.svg"],
+  ["kiro", "kiro.svg"],
+  ["kiro-cli", "kiro.svg"],
+  ["grok-build", "grok-build.png"],
 ]);
 
 export function agentIcon(product) {

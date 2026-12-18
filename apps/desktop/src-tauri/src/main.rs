@@ -85,7 +85,7 @@ fn lock_sensor<'a>(gate: &'a Mutex<()>, preview: Option<PreviewCancellation<'_>>
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-enum GuardrailAgent { Codex, Claude, Copilot, Cursor, Antigravity, Opencode, Hermes, Workbuddy }
+enum GuardrailAgent { Codex, Claude, Copilot, Cursor, Antigravity, Opencode, Hermes, Workbuddy, Kiro, Grok }
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -1413,7 +1413,7 @@ mod tests {
 
     #[test]
     fn guardrail_actions_accept_only_fixed_agents_and_periods() {
-        for agent in ["codex", "claude", "copilot", "cursor", "antigravity", "opencode", "hermes", "workbuddy"] {
+        for agent in ["codex", "claude", "copilot", "cursor", "antigravity", "opencode", "hermes", "workbuddy", "kiro", "grok"] {
             for enabled in [true, false] {
                 let input = json!({"action":"guardrails.configure","agent":agent,"enabled":enabled});
                 assert_eq!(serde_json::from_value::<Request>(input).unwrap().payload().unwrap(),

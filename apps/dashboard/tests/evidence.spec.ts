@@ -14,20 +14,24 @@ async function auth(page: Page) {
 test.describe("evidence search", () => {
   test.use({ timezoneId: "America/Los_Angeles" });
 
-  test("WorkBuddy uses its product label and bundled publisher artwork", async ({ page }, info) => {
-    await auth(page);
-    await page.route("**/api/v1/events?*", route => route.fulfill({ json: {
-      items: [prompt, command].map(item => ({ ...item, agent: { product: "workbuddy" } })), next_cursor: "",
-    } }));
-    await page.goto("/evidence");
-    const sessions = page.getByRole("navigation", { name: "Matching sessions" });
-    await expect(sessions.getByRole("button")).toContainText("WorkBuddy");
-    const image = sessions.locator('[data-slot="agent-logo"]');
-    await expect(image).toHaveAttribute("src", "/agent-icons/workbuddy.svg");
-    await expect.poll(() => image.evaluate((node: HTMLImageElement) => node.complete && node.naturalWidth > 0)).toBe(true);
-    await expect(page.getByRole("region", { name: "Session details", exact: true })).toContainText("WorkBuddy");
-    await page.screenshot({ path: info.outputPath("workbuddy-evidence.png"), animations: "disabled" });
-  });
+  for (const [product, label, icon] of [
+    ["workbuddy", "WorkBuddy", "workbuddy.svg"], ["kiro", "Kiro", "kiro.svg"], ["grok-build", "Grok Build", "grok-build.png"],
+  ]) {
+    test(`${label} uses its product label and bundled publisher artwork`, async ({ page }, info) => {
+      await auth(page);
+      await page.route("**/api/v1/events?*", route => route.fulfill({ json: {
+        items: [prompt, command].map(item => ({ ...item, agent: { product } })), next_cursor: "",
+      } }));
+      await page.goto("/evidence");
+      const sessions = page.getByRole("navigation", { name: "Matching sessions" });
+      await expect(sessions.getByRole("button")).toContainText(label);
+      const image = sessions.locator('[data-slot="agent-logo"]');
+      await expect(image).toHaveAttribute("src", `/agent-icons/${icon}`);
+      await expect.poll(() => image.evaluate((node: HTMLImageElement) => node.complete && node.naturalWidth > 0)).toBe(true);
+      await expect(page.getByRole("region", { name: "Session details", exact: true })).toContainText(label);
+      await page.screenshot({ path: info.outputPath(`${product}-evidence.png`), animations: "disabled" });
+    });
+  }
 
   test("raw evidence copy stays reachable while scrolling and reports clipboard failures", async ({ page }, info) => {
     const retained = { ...command, tool: { input: {

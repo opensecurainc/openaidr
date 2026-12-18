@@ -13,12 +13,13 @@ import { initMenuBar } from './menu-bar';
 import { initLocalRuntime } from './local-runtime';
 import { initProxy, type ProxyStatus } from './proxy';
 import { initGoogleConnection } from './google-connection';
+import type { PresenceStatus } from './agent-presence';
 
 const enterpriseOnly = import.meta.env.VITE_ENTERPRISE_ONLY === true;
 
 type TelemetryAgent = 'codex' | 'claude';
 type TelemetryClient = {pid:number; process_name:string; started_at:string; last_failed_at:string; signals:string[]};
-type SensorStatus = {
+type SensorStatus = PresenceStatus & {
   enterprise_enrollment_required?: boolean;
   connection_mode?: 'free' | 'api_key' | 'organization';
   google_account?: {email:string};
@@ -40,7 +41,7 @@ type EnrollmentPreview = {server_url:string; tenant:{id:string; name:string}; au
 type WindowView = 'status' | 'link';
 
 const TELEMETRY_AGENTS: TelemetryAgent[] = ['codex', 'claude'];
-const AGENTS: Agent[] = [...TELEMETRY_AGENTS, 'copilot', 'cursor', 'antigravity', 'opencode', 'hermes', 'workbuddy'];
+const AGENTS: Agent[] = [...TELEMETRY_AGENTS, 'copilot', 'cursor', 'antigravity', 'opencode', 'hermes', 'workbuddy', 'grok'];
 const BUILD_TIME: string = import.meta.env.VITE_BUILD_TIME;
 const BUILD_COMMIT: string = import.meta.env.VITE_BUILD_COMMIT;
 const BUILD_VERSION: string = import.meta.env.VITE_BUILD_VERSION;
@@ -51,6 +52,7 @@ const STEP_NAMES: Record<string, string> = {
   'service.restart': 'Restarting the sensor',
   'telemetry.install': 'Connecting coding agents',
   'hooks.install': 'Installing agent guardrails',
+  'hooks.retire': 'Removing Kiro hooks',
 };
 // One automatic setup per drift, plus one extra pass for a service that is still starting.
 const MAX_AUTOMATIC_ATTEMPTS = 2;

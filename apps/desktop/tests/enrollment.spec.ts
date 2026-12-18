@@ -418,6 +418,7 @@ function guardrailStatus() {
     antigravity:{available:false,installed:false,config_exists:false,control_events:['PreToolUse'],config_path:profile + 'gemini/config/hooks.json'},
     opencode:{available:false,installed:false,config_exists:false,control_events:['PreToolUse'],config_path:profile + 'opencode/plugins/openaidr.js'},
     workbuddy:{...common,control_events:['PreToolUse'],config_path:profile + 'workbuddy-ai/settings.json'},
+    grok:{...common,control_events:['PreToolUse'],config_path:profile + 'grok/hooks/openaidr.json'},
   }};
 }
 
@@ -1046,7 +1047,7 @@ for (const maxWindowHeight of [720,320]) {
     await expect(page.locator('#guardrails-completed')).toHaveText('1,240');
     await expect(page.locator('#guardrails-deny-label')).toHaveText('Would deny');
     await expect(page.locator('#guardrails-exceptions')).toHaveText('3 checks unavailable');
-    await expect(page.locator('.agent-row strong')).toHaveText(['Codex','Claude Code','Hermes Agent','GitHub Copilot','Cursor','OpenCode','WorkBuddy','Antigravity']);
+    await expect(page.locator('.agent-row strong')).toHaveText(['Codex','Claude Code','Hermes Agent','GitHub Copilot','Cursor','OpenCode','WorkBuddy','Grok Build','Antigravity']);
     const lastAgent = page.locator('.agent-row').last();
     await lastAgent.scrollIntoViewIfNeeded();
     await expect(lastAgent).toBeInViewport({ratio:1});
@@ -1056,7 +1057,12 @@ for (const maxWindowHeight of [720,320]) {
     await expect(page.locator('#agent-path')).toHaveText(guardrailStatus().hooks.workbuddy.config_path);
     await expect(page.locator('#agent-checks')).toHaveText('Tool calls');
     await expect(page.locator('.agent-row[data-agent="workbuddy"] img')).toHaveAttribute('src','/agent-icons/workbuddy.svg');
-    await expect(page.locator('.agent-section-heading')).toContainText('8 supported agents');
+    await page.locator('.agent-row[data-agent="grok"]').click();
+    await expect(page.locator('#agent-name')).toHaveText('Grok Build');
+    await expect(page.locator('#agent-path')).toHaveText(guardrailStatus().hooks.grok.config_path);
+    await expect(page.locator('#agent-checks')).toHaveText('Tool calls');
+    await expect(page.locator('.agent-row[data-agent="grok"] img')).toHaveAttribute('src','/agent-icons/grok-build.png');
+    await expect(page.locator('.agent-section-heading')).toContainText('9 supported agents');
     const app = page.locator('#app');
     expect(await app.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
     if (maxWindowHeight === 720) {
@@ -1098,7 +1104,7 @@ test('Guardrails put undetected agents last and preserve selection and keyboard 
   await boot(page, {status,guardrails:guardrailActivity()});
   await page.getByRole('tab', {name:'Guardrails',exact:true}).click();
   const names = page.locator('.agent-row strong');
-  await expect(names).toHaveText(['Claude Code','Hermes Agent','GitHub Copilot','Cursor','OpenCode','WorkBuddy','Codex','Antigravity']);
+  await expect(names).toHaveText(['Claude Code','Hermes Agent','GitHub Copilot','Cursor','OpenCode','WorkBuddy','Grok Build','Codex','Antigravity']);
   const opencode = page.locator('.agent-row[data-agent="opencode"]');
   await opencode.click();
   await opencode.focus();
@@ -1113,15 +1119,15 @@ test('Guardrails put undetected agents last and preserve selection and keyboard 
     hooks.opencode = {...hooks.opencode,available:false,installed:false};
   });
   await returnToWindow(page);
-  await expect(names).toHaveText(['Codex','Claude Code','Hermes Agent','GitHub Copilot','Cursor','WorkBuddy','Antigravity','OpenCode']);
+  await expect(names).toHaveText(['Codex','Claude Code','Hermes Agent','GitHub Copilot','Cursor','WorkBuddy','Grok Build','Antigravity','OpenCode']);
   await expect(opencode).toHaveAttribute('aria-pressed','true');
   await expect(opencode).toBeFocused();
   await expect(page.locator('#agent-name')).toHaveText('OpenCode');
   await expect(page.locator('#agent-badge')).toHaveText('Agent not detected');
   await page.evaluate(() => { (window as unknown as {mock:Mock}).mock.status.hooks = {}; });
   await returnToWindow(page);
-  await expect(names).toHaveText(['Codex','Claude Code','Hermes Agent','GitHub Copilot','Cursor','Antigravity','OpenCode','WorkBuddy']);
-  await expect(page.locator('.agent-row small')).toHaveText(Array(8).fill('Status unavailable'));
+  await expect(names).toHaveText(['Codex','Claude Code','Hermes Agent','GitHub Copilot','Cursor','Antigravity','OpenCode','WorkBuddy','Grok Build']);
+  await expect(page.locator('.agent-row small')).toHaveText(Array(9).fill('Status unavailable'));
 });
 
 for (const maxWindowHeight of [720,320]) {
@@ -1135,7 +1141,7 @@ for (const maxWindowHeight of [720,320]) {
     await page.getByRole('tab', {name:'Guardrails',exact:true}).click();
     const codex = page.locator('.agent-row[data-agent="codex"]');
     await expect(codex).toHaveCount(3);
-    await expect(page.locator('.agent-row')).toHaveCount(10);
+    await expect(page.locator('.agent-row')).toHaveCount(11);
     await expect(codex.locator('strong')).toHaveText(['Codex','Codex','Codex']);
     for (const image of await codex.locator('img').all()) await expect(image).toHaveAttribute('src', '/agent-icons/codex.png');
     await expect(codex.locator('small')).toHaveText(profiles.map(row => `${row.name} · Installed · On`));
@@ -3113,12 +3119,21 @@ test('usage tool icons follow current detection rather than connection settings 
     {name:'telemetry disconnected',fields:{telemetry:{...telemetry,enabled:false,codex_opted_out:true,claude_opted_out:true}},names:['Codex','Claude Code']},
     {name:'WorkBuddy only',fields:{telemetry:{codex_available:false,claude_available:false,workbuddy_available:true,workbuddy_opted_out:true}},names:['WorkBuddy']},
     {name:'WorkBuddy configured without detection',fields:{telemetry:{workbuddy_current:true}},names:[]},
+    {name:'Codex, Claude Code, Antigravity CLI and OpenCode',fields:{agent_presence:{
+      codex:'installed',claude:'installed',antigravity:'installed',opencode:'installed'}},names:['Codex','Claude Code','Antigravity','OpenCode']},
+    {name:'other agents from legacy hook status',fields:{telemetry:{},hooks:{copilot:{available:true},cursor:{available:true},antigravity:{available:true},opencode:{available:true}}},names:['GitHub Copilot','Cursor','Antigravity','OpenCode']},
+    {name:'leftover data without an app',fields:{agent_presence:{codex:'data_only',claude:'data_only',hermes:'data_only',workbuddy:'data_only',kiro:'data_only'}},names:['Codex','Claude Code','Hermes Agent','WorkBuddy','Kiro']},
+    {name:'installed app without settings',fields:{agent_presence:{codex:'absent',claude:'absent',workbuddy:'installed'}},names:['WorkBuddy']},
+    {name:'absent app overrides old directory detection',fields:{agent_presence:{codex:'absent',claude:'absent'}},names:[]},
     {name:'Codex only',fields:{telemetry:{...telemetry,claude_available:false}},names:['Codex']},
     {name:'Claude Code only',fields:{telemetry:{...telemetry,codex_available:false}},names:['Claude Code']},
     {name:'Hermes only',fields:{telemetry:{...telemetry,codex_available:false,claude_available:false},hooks:{hermes:{available:true,installed:true,current:true}}},names:['Hermes Agent']},
     {name:'Hermes without telemetry status',fields:{telemetry:undefined,hooks:{hermes:{available:true,installed:true,current:true}}},names:['Hermes Agent']},
     {name:'Hermes awaiting native approval',fields:{hooks:{hermes:{available:true,installed:true,current:false,approval_pending:true}}},names:['Codex','Claude Code','Hermes Agent']},
     {name:'Hermes connection flags without detection',fields:{hooks:{hermes:{installed:true,current:true}}},names:['Codex','Claude Code']},
+    {name:'Kiro only',fields:{telemetry:{...telemetry,codex_available:false,claude_available:false},hooks:{kiro:{available:true,installed:true,current:true,control_events:[]}}},names:['Kiro']},
+    {name:'Kiro detected before setup',fields:{hooks:{kiro:{available:true,installed:false}}},names:['Codex','Claude Code','Kiro']},
+    {name:'Kiro connection flags without detection',fields:{hooks:{kiro:{available:false,installed:true,current:true}}},names:['Codex','Claude Code']},
     {name:'neither detected',fields:{telemetry:{...telemetry,codex_available:false,claude_available:false}},names:[]},
     {name:'legacy connection flags without detection',fields:{telemetry:{codex_installed:true,claude_installed:true}},names:[]},
     {name:'missing telemetry',fields:{telemetry:undefined},names:[]},
@@ -3130,6 +3145,14 @@ test('usage tool icons follow current detection rather than connection settings 
       await returnToWindow(page);
       await expect(icons).toHaveCount(example.names.length);
       expect(await icons.evaluateAll(nodes=>nodes.map(node=>node.getAttribute('aria-label')))).toEqual(example.names);
+      if (example.name === 'leftover data without an app') {
+        for (const icon of await icons.all()) {
+          await expect(icon.locator('img')).toHaveCSS('filter','grayscale(1)');
+          await expect(icon.locator('.detected-tooltip span')).toHaveText('App not found. Local data or logs remain.');
+        }
+      } else {
+        for (const icon of await icons.all()) await expect(icon.locator('img')).toHaveCSS('filter','none');
+      }
       if (example.names.length) await expect(tools).toBeVisible();
       else await expect(tools).toBeHidden();
       await expect(page.locator('#usage-cost')).toHaveText('$1.00');
@@ -3142,6 +3165,109 @@ test('usage tool icons follow current detection rather than connection settings 
   await returnToWindow(page);
   await expect(icons).toHaveCount(2);
 });
+
+for (const maxWindowHeight of [720,320]) {
+  test(`all supported agent presence states fit Usage, Guardrails, and Posture at ${maxWindowHeight}px`, async ({page}, testInfo) => {
+    const agents = [
+      ['codex','Codex','codex-cli'],['claude','Claude Code','claude-code'],['hermes','Hermes Agent','hermes'],
+      ['workbuddy','WorkBuddy','workbuddy'],['kiro','Kiro','kiro-cli'],['grok','Grok Build','grok-build'],
+      ['copilot','GitHub Copilot','github-copilot'],['cursor','Cursor','cursor'],['antigravity','Antigravity','antigravity'],
+      ['opencode','OpenCode','opencode'],
+      ['gemini','Gemini CLI','gemini-cli'],['cowork','Claude Cowork','cowork'],
+    ];
+    const posture = postureFixture();
+    const template = posture.groups.apps.items[0];
+    posture.groups.apps = {items:agents.map(([id,name,product]) => ({...template,id,name,product})),total:agents.length,truncated:false};
+    const status = {...guardrailStatus(),agent_presence:Object.fromEntries(agents.map(([id]) => [id,'data_only']))};
+    await boot(page,{status,usage:populatedUsage(),guardrails:guardrailActivity(),posture,maxWindowHeight});
+    const app = page.locator('#app');
+    const icons = page.locator('.detected-tool:visible');
+    await expect(icons).toHaveCount(agents.length);
+    expect(await icons.evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label')))).toEqual(agents.map(([,name]) => name));
+    await expect.poll(() => icons.locator('img').evaluateAll(images => images.every(image => image.complete && image.naturalWidth > 0))).toBe(true);
+    for (const icon of await icons.all()) {
+      await expect(icon.locator('img')).toHaveCSS('filter','grayscale(1)');
+      await icon.focus();
+      await expect(icon.getByRole('tooltip')).toContainText('App not found. Local data or logs remain.');
+      await expect(icon.getByRole('tooltip')).toBeInViewport({ratio:1});
+    }
+    expect(await app.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    await expect(page.getByRole('group',{name:'Usage period'})).toBeInViewport({ratio:1});
+    if (maxWindowHeight === 720) {
+      await expectFitsWindow(page);
+      await page.screenshot({path:testInfo.outputPath('all-agents-usage.png'),animations:'disabled'});
+    }
+    await page.getByRole('tab',{name:'Guardrails',exact:true}).click();
+    await expect(page.locator('.agent-row')).toHaveCount(9);
+    for (const row of await page.locator('.agent-row').all()) {
+      await expect(row.locator('img')).toHaveCSS('filter','grayscale(1)');
+      await expect(row).toHaveAttribute('title',/App not found\. Local data or logs remain\./);
+    }
+    await page.locator('.agent-row[data-agent=workbuddy]').click();
+    await expect(page.locator('#agent-presence')).toHaveText('App not found. Local data or logs remain.');
+    await expect(page.locator('#agent-enabled')).toBeChecked();
+    await page.locator('#agent-configuration').scrollIntoViewIfNeeded();
+    await expect(page.locator('#agent-configuration')).toBeInViewport({ratio:1});
+    expect(await app.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    await page.getByRole('tab',{name:'Posture',exact:true}).click();
+    await page.getByRole('tab',{name:'AI Apps',exact:true}).click();
+    const rows = page.locator('#posture-rows .posture-row');
+    await expect(rows).toHaveCount(6);
+    for (const row of await rows.all()) {
+      await expect(row.locator('img')).toHaveCSS('filter','grayscale(1)');
+      await expect(row.locator('.agent-presence-note')).toHaveText('App not found. Local data or logs remain.');
+    }
+    await page.locator('#posture-next').click();
+    await expect(rows).toHaveCount(agents.length - 6);
+    for (const row of await rows.all()) await expect(row.locator('img')).toHaveCSS('filter','grayscale(1)');
+    await page.locator('#posture-previous').click();
+    await rows.first().focus();
+    await page.evaluate(() => {
+      const presence = (window as unknown as {mock:Mock}).mock.status.agent_presence as Record<string,string>;
+      for (const agent of Object.keys(presence)) presence[agent] = 'installed';
+    });
+    await returnToWindow(page);
+    await expect(rows.first()).toBeFocused();
+    await expect(page.locator('.agent-presence-note')).toHaveCount(0);
+    for (const image of await rows.locator('img').all()) await expect(image).toHaveCSS('filter','none');
+    await page.evaluate(() => {
+      const presence = (window as unknown as {mock:Mock}).mock.status.agent_presence as Record<string,string>;
+      for (const agent of Object.keys(presence)) presence[agent] = 'absent';
+    });
+    await returnToWindow(page);
+    await expect(rows).toHaveCount(6);
+    for (const image of await rows.locator('img').all()) await expect(image).toHaveCSS('visibility','hidden');
+    expect(await app.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    await page.getByRole('tab',{name:'Usage',exact:true}).click();
+    await expect(icons).toHaveCount(0);
+    await page.getByRole('tab',{name:'Guardrails',exact:true}).click();
+    await expect(page.locator('.agent-row')).toHaveCount(9);
+    for (const image of await page.locator('.agent-row img').all()) await expect(image).toHaveCSS('visibility','hidden');
+    await page.locator('#status-footer').scrollIntoViewIfNeeded();
+    await expect(page.locator('#status-footer')).toBeInViewport({ratio:1});
+    await page.evaluate(() => {
+      const presence = (window as unknown as {mock:Mock}).mock.status.agent_presence as Record<string,string>;
+      for (const agent of Object.keys(presence)) presence[agent] = 'installed';
+    });
+    await returnToWindow(page);
+    for (const image of await page.locator('.agent-row img').all()) {
+      await expect(image).toHaveCSS('filter','none');
+      await expect(image).toHaveCSS('visibility','visible');
+    }
+    await page.getByRole('tab',{name:'Usage',exact:true}).click();
+    await expect(icons).toHaveCount(agents.length);
+    for (const image of await icons.locator('img').all()) await expect(image).toHaveCSS('filter','none');
+    expect(await app.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+    if (maxWindowHeight === 720) {
+      await expectFitsWindow(page);
+      await page.screenshot({path:testInfo.outputPath('all-agents-installed.png'),animations:'disabled'});
+    } else {
+      await app.hover();
+      await page.mouse.wheel(0,1000);
+      await expect(page.locator('#status-footer')).toBeInViewport({ratio:1});
+    }
+  });
+}
 
 test.describe('dashboard typography', () => {
   test.use({deviceScaleFactor:2});
@@ -3158,7 +3284,7 @@ test.describe('dashboard typography', () => {
             {...count(claudeCost),application:'claude_code',model:'claude-opus-5-5',reasoning_effort:'medium'},
             {...count(0),cost_usd:null,priced_calls:0,application:'workbuddy',model:'claude-opus-5-5',reasoning_effort:'unknown'}] : []};
       });
-      await boot(page, {status:{...converged,hooks:{hermes:{available:true,installed:true,current:true}},telemetry:{...converged.telemetry,codex_available:true,codex_installed:true,codex_current:true,workbuddy_available:true},heartbeat:{last_success_at:'2026-10-17T11:59:00Z',error:''}},preview,maxWindowHeight,
+      await boot(page, {status:{...converged,agent_presence:{workbuddy:'data_only'},hooks:{hermes:{available:true,installed:true,current:true},kiro:{available:true,installed:true,current:true,control_events:[]}},telemetry:{...converged.telemetry,codex_available:true,codex_installed:true,codex_current:true,workbuddy_available:true},heartbeat:{last_success_at:'2026-10-17T11:59:00Z',error:''}},preview,maxWindowHeight,
         usage:{summary:{...count(3959.23),tokens:8177300000,cached_input_tokens:8029440000,uncached_input_tokens:130560000,
           output_tokens:17300000,calls:40000,priced_calls:2040},series,breakdown:series.flatMap(day => day.breakdown),pending_exports:0,
           by_model:[{name:'gpt-6-astra',...count(3650.35)},{name:'claude-fable-5-1',...count(110.91)},
@@ -3172,11 +3298,12 @@ test.describe('dashboard typography', () => {
       await expect(page.locator('#status-label')).toHaveText('Connected');
       await page.evaluate(() => document.fonts.ready);
       const tools = page.getByRole('group',{name:'Coding tools detected on this device'});
-      await expect(tools.getByRole('img')).toHaveCount(4);
+      await expect(tools.getByRole('img')).toHaveCount(5);
       await expect(tools.getByRole('img',{name:'Codex',exact:true}).locator('img')).toHaveAttribute('src','/agent-icons/codex.png');
       await expect(tools.getByRole('img',{name:'Claude Code',exact:true}).locator('img')).toHaveAttribute('src','/agent-icons/claude-code.png');
       await expect(tools.getByRole('img',{name:'Hermes Agent',exact:true}).locator('img')).toHaveAttribute('src','/agent-icons/hermes.png');
       await expect(tools.getByRole('img',{name:'WorkBuddy',exact:true}).locator('img')).toHaveAttribute('src','/agent-icons/workbuddy.svg');
+      await expect(tools.getByRole('img',{name:'Kiro',exact:true}).locator('img')).toHaveAttribute('src','/agent-icons/kiro.svg');
       await expect.poll(()=>tools.locator('img').evaluateAll(images=>images.every(image=>image.complete && image.naturalWidth>0))).toBe(true);
       const title = (await page.locator('#usage-panel .usage-heading h1').boundingBox())!;
       const toolBounds = (await tools.boundingBox())!;
@@ -3202,8 +3329,13 @@ test.describe('dashboard typography', () => {
       await expect(page.locator('#hermes-detected')).toBeInViewport({ratio:1});
       await page.keyboard.press('Tab');
       await expect(tools.getByRole('img',{name:'WorkBuddy',exact:true})).toBeFocused();
-      await expect(page.locator('#workbuddy-detected')).toHaveText('WorkBuddyDetected on this device');
+      await expect(page.locator('#workbuddy-detected')).toHaveText('WorkBuddyApp not found. Local data or logs remain.');
+      await expect(tools.getByRole('img',{name:'WorkBuddy',exact:true}).locator('img')).toHaveCSS('filter','grayscale(1)');
       await expect(page.locator('#workbuddy-detected')).toBeInViewport({ratio:1});
+      await page.keyboard.press('Tab');
+      await expect(tools.getByRole('img',{name:'Kiro',exact:true})).toBeFocused();
+      await expect(page.locator('#kiro-detected')).toHaveText('KiroDetected on this device');
+      await expect(page.locator('#kiro-detected')).toBeInViewport({ratio:1});
       await page.keyboard.press('Tab');
       await expect(page.getByRole('button',{name:'24 hours',exact:true})).toBeFocused();
       await expect(page.locator('#claude-detected')).toBeHidden();
@@ -4185,16 +4317,21 @@ for (const [application, label] of [['copilot', 'GitHub Copilot'], ['cursor', 'C
         return {date:new Date(Date.UTC(2026,8,8+i)).toISOString().slice(0,10),...(row ?? empty),breakdown:row ? [row] : []};
       });
       const status = {...converged,telemetry:{...converged.telemetry,claude_available:false},
-        hooks:{[application]:{available:true,installed:true,current:true}}};
+        hooks:{[application]:{available:true,installed:true,current:true}},
+        agent_presence:maxWindowHeight === 720 ? {[application]:'data_only'} : undefined};
       await boot(page,{status,maxWindowHeight,usage:{summary,series,breakdown,pending_exports:0,
         by_model:breakdown.map(row => ({name:row.model,...row})),by_reasoning_effort:[{name:'unknown',...summary}]}});
-      if (application === 'hermes') {
-        const tools = page.getByRole('group',{name:'Coding tools detected on this device'});
-        await expect(tools.getByRole('img')).toHaveCount(1);
-        const logo = tools.getByRole('img',{name:'Hermes Agent',exact:true}).locator('img');
-        await expect(logo).toHaveAttribute('src','/agent-icons/hermes.png');
-        await expect.poll(()=>logo.evaluate((image:HTMLImageElement)=>image.complete && image.naturalWidth>0)).toBe(true);
-      }
+      const tools = page.getByRole('group',{name:'Coding tools detected on this device'});
+      await expect(tools.getByRole('img')).toHaveCount(1);
+      const name = application === 'antigravity' ? 'Antigravity' : label;
+      const icon = tools.getByRole('img',{name,exact:true});
+      const logo = icon.locator('img');
+      if (maxWindowHeight === 720) await expect(logo).toHaveCSS('filter','grayscale(1)');
+      if (application === 'hermes') await expect(logo).toHaveAttribute('src','/agent-icons/hermes.png');
+      await expect.poll(()=>logo.evaluate((image:HTMLImageElement)=>image.complete && image.naturalWidth>0)).toBe(true);
+      await icon.focus();
+      await expect(icon.getByRole('tooltip')).toBeInViewport({ratio:1});
+      await page.keyboard.press('Escape');
       await expect(page.locator('#usage-cost')).toHaveText('N/A');
       await expect(page.locator('#usage-legend')).toHaveText(label);
       await page.getByRole('button',{name:'24 hours',exact:true}).click();

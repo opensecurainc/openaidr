@@ -51,3 +51,19 @@ Product trademarks remain the property of their respective owners.
 
 - `hermes.png`: [Hermes Agent publisher favicon](https://github.com/NousResearch/hermes-agent/blob/290080e19e8e143d35f67427e89aed662161faf8/website/static/img/favicon-32x32.png),
   under the [MIT license](hermes.LICENSE).
+
+- `kiro.svg`: [Kiro's site icon](https://kiro.dev/icon.svg), linked by
+  [Kiro's official site](https://kiro.dev/), retrieved on 2026-11-09. Kiro IDE
+  and Kiro CLI use this same artwork.
+
+- `grok-build.png`: the 512x512 site icon that
+  [Grok Build's documentation](https://docs.x.ai/build/features/hooks) declares,
+  `https://docs.x.ai/_next/static/media/icon.2jebtfdg6783w.png`, retrieved on
+  2026-11-12. Only Grok Build uses it; Grok Bot has no bundled artwork.
+
+- `claude.png`: the 128x128 PNG extracted from `electron.icns` in
+  [Anthropic's signed Claude for macOS](https://claude.com/download) 2.31226.1.
+  The `claude` inventory product uses the Claude desktop mark.
+- `ollama.png`: the 64x64 PNG extracted from
+  [Ollama's macOS app icon](https://github.com/ollama/ollama/blob/508d8be9c8a43d6b9f98d6abca099f51320bff2b/app/darwin/Ollama.app/Contents/Resources/icon.icns),
+  under the [MIT license](ollama.LICENSE).

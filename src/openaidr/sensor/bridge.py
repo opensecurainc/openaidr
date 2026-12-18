@@ -414,6 +414,7 @@ def status(config, *, deadline=None, private=False):
             "last_error": (live.get("ship") or {}).get("last_error", ""),
         } if live is not None else None,
         "telemetry": telemetry,
+        "agent_presence": integrations.presence(config),
         "hooks": hook_state,
         "config_path": str(config.path),
         "ca_cert": config.get("ca_cert", ""),

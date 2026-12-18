@@ -1,12 +1,13 @@
 import { agentIcon } from '../../../packages/ui/agent-icons/index.js';
 import { initCheckReview } from './guardrail-review';
+import { presenceMessage, setIconPresence, type PresenceStatus } from './agent-presence';
 
-export type Agent = 'codex' | 'claude' | 'hermes' | 'copilot' | 'cursor' | 'antigravity' | 'opencode' | 'workbuddy';
-export const AGENT_NAMES: Record<Agent, string> = {codex:'Codex', claude:'Claude Code', hermes:'Hermes Agent', copilot:'GitHub Copilot', cursor:'Cursor', antigravity:'Antigravity', opencode:'OpenCode', workbuddy:'WorkBuddy'};
+export type Agent = 'codex' | 'claude' | 'hermes' | 'copilot' | 'cursor' | 'antigravity' | 'opencode' | 'workbuddy' | 'grok';
+export const AGENT_NAMES: Record<Agent, string> = {codex:'Codex', claude:'Claude Code', hermes:'Hermes Agent', copilot:'GitHub Copilot', cursor:'Cursor', antigravity:'Antigravity', opencode:'OpenCode', workbuddy:'WorkBuddy', grok:'Grok Build'};
 export const AGENTS = Object.keys(AGENT_NAMES) as Agent[];
-const products: Record<Agent, string> = {codex:'codex-cli', claude:'claude-code', hermes:'hermes-agent', copilot:'github-copilot', cursor:'cursor', antigravity:'antigravity', opencode:'opencode', workbuddy:'workbuddy'};
+const products: Record<Agent, string> = {codex:'codex-cli', claude:'claude-code', hermes:'hermes-agent', copilot:'github-copilot', cursor:'cursor', antigravity:'antigravity', opencode:'opencode', workbuddy:'workbuddy', grok:'grok-build'};
 export type HookState = {available?:boolean; installed?:boolean; partial?:boolean; trusted?:boolean; current?:boolean; opted_out?:boolean; disabled?:boolean; approval_pending?:boolean; config_path?:string; config_exists?:boolean; control_events?:string[]; name?:string; profiles?:HookState[]};
-type Status = {connection_mode?:'free'|'api_key'|'organization'; sensor_id?:string; server_url?:string; enrolled?:boolean; disabled?:boolean; desktop_removal?:unknown; hooks?:Partial<Record<Agent, HookState>>};
+type Status = PresenceStatus & {connection_mode?:'free'|'api_key'|'organization'; sensor_id?:string; server_url?:string; enrolled?:boolean; disabled?:boolean; desktop_removal?:unknown; hooks?:Partial<Record<Agent, HookState>>};
 export function agentEntries(hooks:Status['hooks']) {
   return AGENTS.flatMap(agent => (agent === 'codex' && hooks?.codex?.profiles?.length
     ? hooks.codex.profiles.map(state => ({agent, state, profile:state.config_path}))
@@ -87,6 +88,7 @@ export function initGuardrails(request:Request, configure:Request, visible:() =>
       <div class="agent-list" role="group" aria-label="Coding agents"></div>
       <div id="agent-detail" class="agent-detail" role="region" aria-labelledby="agent-name">
         <div class="agent-detail-heading"><h2 id="agent-name"></h2><span id="agent-badge" class="installation-badge"></span></div>
+        <p id="agent-presence" class="agent-subtitle" hidden></p>
         <p id="agent-last-check" class="agent-subtitle"></p>
         <div class="desktop-preference"><label for="agent-enabled">Enable guardrails<input type="checkbox" id="agent-enabled"></label></div>
         <div class="agent-config-heading">Supported checks</div><div id="agent-checks" class="agent-checks"></div>
@@ -139,10 +141,12 @@ export function initGuardrails(request:Request, configure:Request, visible:() =>
         row.innerHTML = `<img src="${agentIcon(products[entry.agent])}" alt=""><span><strong></strong><small></small></span><span class="chevron" aria-hidden="true">›</span>`;
         row.addEventListener('click', () => { selected = entry.id; feedback(''); renderAgent(); });
       }
-      row.title = entry.profile || AGENT_NAMES[entry.agent];
+      const presence = status.agent_presence?.[entry.agent];
+      row.title = (entry.profile || AGENT_NAMES[entry.agent]) + (presence ? `: ${presenceMessage(presence)}` : '');
+      setIconPresence(row.querySelector('img')!,presence);
       row.setAttribute('aria-pressed', String(entry.id === selected));
       row.querySelector('strong')!.textContent = AGENT_NAMES[entry.agent];
-      row.querySelector('small')!.textContent = `${entry.profile ? entry.state?.name + ' · ' : ''}${setupLabel(entry.state)}`;
+      row.querySelector('small')!.textContent = `${entry.profile ? entry.state?.name + ' · ' : ''}${presence === 'data_only' ? 'Local data only · ' : ''}${setupLabel(entry.state)}`;
       return row;
     });
     const undetected = rows.filter((_, index) => setupLabel(entries[index].state) === 'Agent not detected');
@@ -153,6 +157,9 @@ export function initGuardrails(request:Request, configure:Request, visible:() =>
       focusedRow?.focus({preventScroll:true});
     }
     const {state, agent, profile} = entries.find(entry => entry.id === selected)!;
+    const presence = status.agent_presence?.[agent];
+    el('agent-presence').hidden = !presence || presence === 'installed';
+    el('agent-presence').textContent = presenceMessage(presence);
     el('agent-name').textContent = AGENT_NAMES[agent] + (profile ? ` · ${state?.name}` : '');
     const label = setupLabel(state);
     el('agent-badge').textContent = label === 'Installed · On' ? 'Installed' : label;
