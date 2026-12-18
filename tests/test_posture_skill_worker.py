@@ -131,6 +131,9 @@ def test_all_skill_files_are_assessed_once_without_persisted_request_content(tmp
     secret = "sk-proj-" + "b"*60
     for index, path in enumerate(paths):
         (path.parent / "helper.py").write_text(f"# Skill {index}\nTOKEN='{secret}'\nprint('private skill body {index}')\n")
+    outside = tmp_path / "outside-skill.txt"
+    outside.write_text("Excluded skill content")
+    (paths[0].parent / outside.name).symlink_to(outside)
     calls = []
     worker = assessments.Worker(cfg, transport=httpx.MockTransport(remote(cfg, calls)))
     for _ in range(2):
@@ -147,6 +150,7 @@ def test_all_skill_files_are_assessed_once_without_persisted_request_content(tmp
     assert asyncio.run(worker.once()) is False and len(skill_calls(calls)) == 2
     for item in desktop_posture.read(cfg)["groups"]["skills"]["items"]:
         assert item["assessment_status"] == "partial" and "one billed request" in item["metadata"]["assessment_coverage"]
+        assert item["assessment_incomplete"] is (item["path"] == str(paths[0]))
 
 
 def test_changed_content_invalidates_projection_and_reads_do_not_capture_or_dispatch(tmp_path, monkeypatch, intelligence_key):

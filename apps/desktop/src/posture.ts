@@ -1,6 +1,9 @@
 import { agentIcon } from '../../../packages/ui/agent-icons/index.js';
 import './posture.css';
 import { agentForProduct, presenceMessage, setIconPresence, type DisplayAgent, type PresenceStatus } from './agent-presence';
+import { groupPostureApps } from './posture-apps';
+import { attentionReasons, type AttentionReason } from './posture-attention';
+import { attentionGuidance } from './posture-guidance';
 
 type Status = PresenceStatus & {enrolled?:boolean; disabled?:boolean; desktop_removal?:unknown; sensor_id?:string; server_url?:string; connection_mode?:string};
 type Group = 'apps'|'components'|'skills';
@@ -8,6 +11,7 @@ type Asset = {id:string; name:string; kind:string; source:string|null; path:stri
   scope:string|null; last_seen_at:string|null; root_status:string|null; product:string|null; attention:boolean;
   approval_status:'approved'|'unapproved'|'monitoring'|'unavailable';
   assessment_status:'complete'|'partial'|'pending'|'failed'|'stale'|'unsupported'|'disabled';
+  finding_needs_review?:boolean; assessment_incomplete?:boolean;
   findings:{title:string;detail:string}[]; findings_truncated:boolean; metadata:Record<string,unknown>};
 type Inventory = {items:Asset[]; total:number; truncated:boolean};
 type Checks = {enabled:boolean; state:string;
@@ -16,6 +20,7 @@ type Checks = {enabled:boolean; state:string;
 type Snapshot = {supported:true; schema_version:1; source?:'local'; sensor_id:string; server_url:string; scope:string; collected_at:string|null;
   assessments?:unknown;
   groups:Record<Group,Inventory>; coverage:{status:'complete'|'partial'|'unavailable'; sources:{source:string;status:'ok'|'partial'|'error'|'unavailable';collected_at:string|null;message:string}[]}};
+type InventoryRow = {asset:Asset; copies:Asset[]; reasons:AttentionReason[]};
 const groups:Record<Group,{label:string;noun:string}> = {
   apps:{label:'AI Apps',noun:'apps'},
   components:{label:'Supply Chain',noun:'components'},
@@ -27,6 +32,16 @@ const record = (value:unknown):value is Record<string,unknown> => !!value && typ
 const stamp = (value:string|null) => value ? new Date(value).toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}) : 'Not reported';
 const date = (value:unknown) => value === null || typeof value === 'string' && Number.isFinite(Date.parse(value));
 const groupKeys = Object.keys(groups) as Group[];
+const defaultAttentionOnly = {apps:true,components:true,skills:true};
+function inventoryRows(snapshot:Snapshot, group:Group):InventoryRow[] {
+  const items = snapshot.groups[group].items;
+  const grouped = group === 'apps' ? groupPostureApps(items) : items.map(item => [item]);
+  return grouped.map(copies => ({
+    asset:copies[0],
+    copies,
+    reasons:[...new Set(copies.flatMap(asset => attentionReasons(asset,group,snapshot.source === 'local')))],
+  }));
+}
 function checks(value:unknown):Checks|undefined {
   const amount = (value:unknown) => typeof value === 'string' && value.length <= 40 && /^(0|[1-9]\d*)(\.\d{1,6})?$/.test(value);
   if (!record(value) || typeof value.enabled !== 'boolean' || typeof value.state !== 'string') return;
@@ -54,12 +69,20 @@ function valid(value:unknown):value is Snapshot {
           && ['source','path','version','publisher','scope','root_status','product'].every(field => item[field] === null || typeof item[field] === 'string')
           && date(item.last_seen_at) && typeof item.attention === 'boolean' && Object.hasOwn(approvals,String(item.approval_status))
           && Object.hasOwn(assessments,String(item.assessment_status)) && record(item.metadata)
+          && ['finding_needs_review','assessment_incomplete'].every(field => item[field] === undefined || typeof item[field] === 'boolean')
           && Array.isArray(item.findings) && item.findings.length <= 10 && typeof item.findings_truncated === 'boolean'
           && item.findings.every(finding => record(finding) && typeof finding.title === 'string' && typeof finding.detail === 'string'));
     });
 }
 function node<K extends keyof HTMLElementTagNameMap>(tag:K, text = '', className = '') {
   const element = document.createElement(tag); element.textContent = text; element.className = className; return element;
+}
+function disclosure(label:string) {
+  const details = node('details','','posture-disclosure');
+  const summary = node('summary');
+  summary.append(node('span',label));
+  details.append(summary);
+  return details;
 }
 function groupIcon(group:Group) {
   const paths = {apps:'M7 7h10v10H7zM5 3h14v18H5zM1 7h4m-4 5h4m-4 5h4m14-10h4m-4 5h4m-4 5h4',components:'m12 3 9 5v9l-9 5-9-5V8zM3 8l9 5 9-5m-9 5v9M7 5l10 6',skills:'M12 5C8 2 5 3 2 4v16c4-2 7-1 10 1 3-2 6-3 10-1V4c-3-1-6-2-10 1zm0 0v16'};
@@ -71,10 +94,21 @@ function assetIcon(asset:Asset, group:Group) {
   if (src) { const image = node('img','','posture-icon'); image.src = src; image.alt = ''; return image; }
   const mark = groupIcon(group); mark.classList.add('posture-icon'); return mark;
 }
-function badge(asset:Asset, group:Group, local = false) {
-  const findings = `${asset.findings.length}${asset.findings_truncated ? '+' : ''} finding${asset.findings.length === 1 && !asset.findings_truncated ? '' : 's'}`;
-  const label = local || group === 'components' ? asset.findings.length ? findings : assessments[asset.assessment_status] : approvals[asset.approval_status];
-  return node('span',label,`posture-badge${asset.attention ? ' posture-warning' : ''}`);
+function assessmentLabel(asset:Asset) {
+  const total = asset.findings.length;
+  if (!total) return asset.findings_truncated ? 'Findings reported' : assessments[asset.assessment_status];
+  const count = `${total}${asset.findings_truncated ? '+' : ''}`;
+  return `${count} ${count === '1' ? 'finding' : 'findings'}`;
+}
+function badge(copies:Asset[], group:Group, local:boolean, reasons:AttentionReason[]) {
+  const asset = copies[0];
+  const review = !local && group !== 'components';
+  const status = review ? 'approval_status' : 'assessment_status';
+  let label = review ? approvals[asset.approval_status] : assessmentLabel(asset);
+  if (!review && copies.length > 1 && reasons.includes('finding')) label = 'Findings reported';
+  if (copies.some(copy => copy[status] !== asset[status])) label = review ? 'Mixed reviews' : 'Mixed assessments';
+  const warning = review ? reasons.includes('unapproved') : reasons.length > 0;
+  return node('span',label,`posture-badge${warning ? ' posture-warning' : ''}`);
 }
 
 export function initPosture(request:(action:string, params?:Record<string,unknown>) => Promise<unknown>, visible:() => boolean) {
@@ -93,8 +127,9 @@ export function initPosture(request:(action:string, params?:Record<string,unknow
         </section>
         <section class="card posture-card"><div class="posture-section-heading"><h2>Needs attention <span id="posture-attention-count" class="posture-count"></span></h2></div><div id="posture-attention"></div></section>
       </section>
-      <section id="posture-inventory" role="tabpanel" hidden><div class="posture-filters"><input id="posture-search" type="search" aria-label="Search loaded assets" placeholder="Search loaded assets"><label><input type="checkbox" id="posture-only-attention">Needs attention</label></div>
-        <section class="card posture-card"><div class="posture-list-heading"><span id="posture-column">Asset</span><span id="posture-review-column">Organization review</span></div><div id="posture-rows"></div><div class="posture-list-footer"><span id="posture-result" role="status"></span><div><button type="button" class="button button-secondary" id="posture-previous" aria-label="Previous asset page">‹</button><span id="posture-page-number"></span><button type="button" class="button button-secondary" id="posture-next" aria-label="Next asset page">›</button></div></div></section>
+      <section id="posture-inventory" role="tabpanel" hidden><div class="posture-filters"><input id="posture-search" type="search" aria-label="Search loaded assets" placeholder="Search loaded assets">
+        <div class="usage-period" role="group" aria-label="Filter inventory"><button type="button" id="posture-flagged">Needs attention</button><button type="button" id="posture-all">All assets</button></div></div>
+        <section class="card posture-card"><div class="posture-list-heading"><span id="posture-column">Asset</span><span id="posture-review-column">Organization review</span></div><div id="posture-rows"></div><div class="posture-list-footer"><span id="posture-result" role="status"></span><div id="posture-pagination"><button type="button" class="button button-secondary" id="posture-previous" aria-label="Previous asset page">‹</button><span id="posture-page-number"></span><button type="button" class="button button-secondary" id="posture-next" aria-label="Next asset page">›</button></div></div></section>
       </section>
       <details id="posture-coverage-details" class="card posture-card posture-coverage"><summary aria-label="Collection details" aria-describedby="posture-coverage-title posture-loaded"><span class="posture-coverage-copy"><strong id="posture-coverage-title"></strong><span id="posture-loaded" hidden></span></span><span class="posture-coverage-toggle" aria-hidden="true">Details <span>›</span></span></summary><div class="posture-coverage-body"><p id="posture-collected"></p><p class="posture-note" id="posture-note"></p><div id="posture-sources"></div></div></details>
     </div>`;
@@ -104,12 +139,13 @@ export function initPosture(request:(action:string, params?:Record<string,unknow
   document.body.append(dialog);
   const el = (id:string) => document.getElementById(`posture-${id}`)!;
   const button = (id:string) => el(id) as HTMLButtonElement;
-  const search = el('search') as HTMLInputElement, attention = el('only-attention') as HTMLInputElement;
+  const search = el('search') as HTMLInputElement;
   const nav = panel.querySelector('.posture-nav')!;
   const pages = ['overview',...groupKeys] as const;
   let selected:typeof pages[number] = 'overview', page = 0, identity = '', revision = 0, readAt = 0;
-  let status:Status = {}, snapshot:Snapshot|undefined, shown = false, available = false, fetching = false, opener:HTMLElement|undefined;
+  let status:Status = {}, snapshot:(Snapshot & {rows:Record<Group,InventoryRow[]>})|undefined, shown = false, available = false, fetching = false, opener:HTMLElement|undefined;
   let configuring = false;
+  const attentionOnly = {...defaultAttentionOnly};
   let timer:ReturnType<typeof setTimeout>|undefined;
   const active = () => shown && available && !!identity && visible();
   const tabs = pages.map(key => {
@@ -122,42 +158,62 @@ export function initPosture(request:(action:string, params?:Record<string,unknow
     button('refresh').disabled = !available || fetching || configuring;
     button('configure').disabled = !available || fetching || configuring || !checks(snapshot?.assessments);
     tabs.forEach(tab => { tab.disabled = !available; });
-    search.disabled = attention.disabled = !available;
+    search.disabled = !available;
+    button('flagged').disabled = button('all').disabled = !available;
     panel.querySelectorAll<HTMLButtonElement>('[data-asset], .posture-stat').forEach(control => { control.disabled = !available; });
-    if (selected !== 'overview' && snapshot) {
+    if (selected !== 'overview' && selected !== 'skills' && snapshot) {
       const count = filtered().length;
       button('previous').disabled = !available || page === 0;
       button('next').disabled = !available || (page+1)*6 >= count;
     }
   }
   function select(key:typeof selected) {
-    selected = key; page = 0; search.value = ''; attention.checked = false;
+    selected = key; page = 0; search.value = '';
+    el('rows').scrollTop = 0;
     tabs.forEach((tab,i) => { tab.setAttribute('aria-selected',String(pages[i] === key)); tab.tabIndex = pages[i] === key ? 0 : -1; });
     el('overview').hidden = key !== 'overview'; el('inventory').hidden = key === 'overview';
     panel.querySelector('h1')!.textContent = key === 'overview' ? 'AI posture' : groups[key].label;
     if (key !== 'overview') {
       el('inventory').setAttribute('aria-labelledby',`posture-${key}-tab`);
+      el('pagination').hidden = key === 'skills';
+      el('rows').classList.toggle('posture-skills-scroll',key === 'skills');
       search.placeholder = `Search ${groups[key].noun}`;
     }
     render();
   }
   function filtered() {
     if (!snapshot || selected === 'overview') return [];
+    const group = selected;
     const query = search.value.trim().toLocaleLowerCase();
-    return snapshot.groups[selected].items.filter(item => (!attention.checked || item.attention) && [item.name,item.kind,item.source,item.publisher,item.path].some(value => value?.toLocaleLowerCase().includes(query)));
+    const local = snapshot.source === 'local';
+    return snapshot.rows[group].filter(({copies,reasons}) => {
+      if (attentionOnly[group] && !reasons.length) return false;
+      if (!query) return true;
+      return copies.some(item => [item.name,item.kind,item.source,item.publisher,item.path,item.version,...item.findings.map(finding => finding.title)]
+        .some(value => value?.toLocaleLowerCase().includes(query))) ||
+        reasons.some(reason => attentionGuidance(reason,group,local).label.toLocaleLowerCase().includes(query));
+    });
   }
-  function row(asset:Asset, group:Group, overview = false) {
+  function row(item:InventoryRow, group:Group, overview = false) {
+    const {asset,copies,reasons} = item;
     const control = node('button','','posture-row'); control.type = 'button'; control.dataset.asset = asset.id;
     const agent = group === 'apps' ? agentForProduct(asset.product) : undefined;
     if (agent) control.dataset.agent = agent;
     const copy = node('span','','posture-row-copy'); copy.append(node('strong',asset.name));
     const local = snapshot?.source === 'local';
-    const detail = overview ? asset.findings[0]?.title || (!local && asset.approval_status === 'unapproved' ? 'Awaiting review' : '') : [group === 'components' ? asset.kind : null,asset.version,asset.publisher || asset.source].filter(Boolean).join(' · ');
-    if (detail) copy.append(node('small',detail));
+    if (!overview && (group !== 'skills' || !reasons.length)) {
+      const detail = copies.length > 1 ? `${copies.length} installation records` :
+        [group === 'components' ? asset.kind : null,asset.version,asset.publisher || asset.source].filter(Boolean).join(' · ');
+      if (detail) copy.append(node('small',detail,'posture-row-meta'));
+    }
+    if (reasons.length) {
+      const label = attentionGuidance(reasons[0],group,local).label;
+      copy.append(node('small',label+(reasons.length > 1 ? ` · ${reasons.length-1} more` : ''),'posture-reason'));
+    }
     const chevron = node('span','›','posture-chevron'); chevron.setAttribute('aria-hidden','true');
-    control.append(assetIcon(asset,group),copy,badge(asset,group,local),chevron);
+    control.append(assetIcon(asset,group),copy,badge(copies,group,local,reasons),chevron);
     if (agent) renderPresence(control,agent);
-    control.addEventListener('click',() => detailView(asset,group,control)); return control;
+    control.addEventListener('click',() => detailView(item,group,control)); return control;
   }
   function renderPresence(control:HTMLElement, agent:DisplayAgent) {
     const presence = status.agent_presence?.[agent];
@@ -189,15 +245,19 @@ export function initPosture(request:(action:string, params?:Record<string,unknow
     if (selected === 'overview') {
       const stats = panel.querySelector('.posture-stats')!;
       stats.replaceChildren(...groupKeys.map(group => {
-        const inventory = snapshot!.groups[group], count = inventory.items.filter(item => item.attention).length;
+        const inventory = snapshot!.groups[group], rows = snapshot!.rows[group], count = rows.filter(item => item.reasons.length).length;
         const stat = node('button','','card posture-card posture-stat'); stat.type = 'button'; stat.setAttribute('aria-label',`View ${groups[group].label}`);
         const title = node('span','','posture-stat-title'); title.append(groupIcon(group),node('span',groups[group].label));
-        stat.append(title,node('strong',inventory.total.toLocaleString()),node('small',`${count}${inventory.truncated ? ' loaded' : ''} ${count === 1 ? 'needs' : 'need'} attention`));
+        const total = group === 'apps' ? rows.length : inventory.total;
+        if (group === 'apps' && inventory.truncated) title.append(node('span','(loaded)'));
+        stat.append(title,node('strong',total.toLocaleString()),node('small',`${count}${inventory.truncated ? ' loaded' : ''} ${count === 1 ? 'needs' : 'need'} attention`));
         stat.addEventListener('click',() => { select(group); tabs[pages.indexOf(group)].focus(); }); return stat;
       }));
-      const issues = groupKeys.flatMap(group => snapshot!.groups[group].items.filter(asset => asset.attention).map(asset => ({asset,group})));
+      const issuesByGroup = groupKeys.map(group => snapshot!.rows[group].filter(item => item.reasons.length).map(item => ({item,group})));
+      const issues = issuesByGroup.flat();
+      const preview = [...issuesByGroup.flatMap(group => group.slice(0,1)),...issuesByGroup.flatMap(group => group.slice(1))].slice(0,3);
       el('attention-count').textContent = `${issues.length}${groupKeys.some(group => snapshot!.groups[group].truncated) ? ' loaded' : ''}`;
-      el('attention').replaceChildren(...issues.slice(0,3).map(({asset,group}) => row(asset,group,true)));
+      el('attention').replaceChildren(...preview.map(({item,group}) => row(item,group,true)));
       if (!issues.length) el('attention').append(node('p','No attention items in loaded records.','posture-empty'));
       if (issues.length > 3) el('attention').append(node('p','Open a category for more.','posture-note'));
     } else {
@@ -205,12 +265,32 @@ export function initPosture(request:(action:string, params?:Record<string,unknow
       page = Math.min(page,pages-1);
       el('column').textContent = selected === 'apps' ? 'Application' : selected === 'skills' ? 'Skill' : 'Component';
       el('review-column').textContent = local || selected === 'components' ? 'Assessment' : 'Organization review';
-      el('rows').replaceChildren(...rows.slice(page*6,page*6+6).map(asset => row(asset,selected as Group)));
-      if (!rows.length) el('rows').append(node('p',inventory.items.length ? 'No matching assets. Clear the search or attention filter.' : 'No assets have been reported in this category.','posture-empty'));
-      el('result').textContent = `${rows.length ? `${page*6+1}–${Math.min(page*6+6,rows.length)} of ${rows.length}` : '0'}${inventory.truncated ? ' loaded' : ''} ${groups[selected].noun}`;
-      el('page-number').textContent = `${page+1} / ${pages}`;
+      const skills = selected === 'skills', loaded = inventory.truncated ? ' loaded' : '';
+      const allRows = snapshot.rows[selected];
+      const count = allRows.filter(item => item.reasons.length).length;
+      const noun = groups[selected].noun;
+      const onlyAttention = attentionOnly[selected];
+      button('flagged').textContent = `Needs attention (${count}${loaded})`;
+      button('all').textContent = `All ${noun} (${allRows.length}${loaded})`;
+      button('flagged').setAttribute('aria-pressed',String(onlyAttention));
+      button('all').setAttribute('aria-pressed',String(!onlyAttention));
+      const visibleRows = skills ? rows : rows.slice(page*6,page*6+6);
+      el('rows').replaceChildren(...visibleRows.map(item => row(item,selected as Group)));
+      if (!rows.length) {
+        const empty = !inventory.items.length ? `No ${noun} loaded.` : onlyAttention && !count ? `No loaded ${noun} need attention.` : `No matching ${noun}.`;
+        el('rows').append(node('p',empty,'posture-empty'));
+      }
+      if (skills) {
+        el('result').textContent = `${rows.length} of ${inventory.items.length}${loaded} skills`;
+      } else {
+        el('result').textContent = `${rows.length ? `${page*6+1}–${Math.min(page*6+6,rows.length)} of ${rows.length}` : '0'}${loaded} ${noun}`;
+        el('page-number').textContent = `${page+1} / ${pages}`;
+      }
     }
-    const incomplete = groupKeys.filter(group => snapshot!.groups[group].truncated).map(group => `${groups[group].label}: ${snapshot!.groups[group].items.length} of ${snapshot!.groups[group].total} loaded`);
+    const incomplete = groupKeys.filter(group => snapshot!.groups[group].truncated).map(group => {
+      const inventory = snapshot!.groups[group];
+      return `${groups[group].label}: ${inventory.items.length} of ${inventory.total}${group === 'apps' ? ' installation records' : ''} loaded`;
+    });
     const coverage = snapshot.coverage;
     el('coverage-title').textContent = coverage.status === 'complete' ? 'Collection complete' : coverage.status === 'partial' ? 'Collection incomplete' : 'Collection unavailable';
     el('loaded').textContent = incomplete.join(' · ');
@@ -223,16 +303,70 @@ export function initPosture(request:(action:string, params?:Record<string,unknow
     if (!snapshot.coverage.sources.length) el('sources').append(node('p','No collection source details were reported.'));
     controls();
   }
-  function detailView(asset:Asset, group:Group, control:HTMLElement) {
+  function detailView({asset,copies,reasons}:InventoryRow, group:Group, control:HTMLElement) {
     opener = control; el('detail-title').textContent = asset.name;
     const content = el('detail-content'); content.replaceChildren();
     const local = snapshot?.source === 'local';
-    const states = node('p','','posture-detail-states'); states.append(badge(asset,group,local),node('span',`Assessment: ${assessments[asset.assessment_status]}${!local && group === 'components' ? ' · Organization review: '+approvals[asset.approval_status] : ''}`)); content.append(states);
-    content.append(node('h3','Reported findings'));
-    if (asset.findings.length) for (const finding of asset.findings) { content.append(node('strong',finding.title),node('p',finding.detail)); }
-    else content.append(node('p',asset.assessment_status === 'complete' ? 'No findings were included in the completed assessment.' : 'No completed finding details are available.'));
-    if (asset.findings_truncated) content.append(node('p',local ? 'Additional findings are not shown in this view.' : 'Additional findings are available in the dashboard.'));
-    if (asset.attention) { content.append(node('h3','Suggested next step'),node('p',local ? 'Review the reported findings and source details before using this asset.' : 'Review the reported findings and source with your administrator in the dashboard. This view does not change approval or agent configuration.')); }
+    let guidance:HTMLElement|undefined;
+    if (reasons.length) {
+      guidance = node('section','','posture-guidance');
+      const steps = reasons.map(reason => attentionGuidance(reason,group,local).nextStep);
+      guidance.append(node('h3',steps.length === 1 ? 'Suggested next step' : 'Suggested next steps'));
+      if (steps.length === 1) guidance.append(node('p',steps[0]));
+      else {
+        const list = node('ul');
+        list.append(...steps.map(step => node('li',step)));
+        guidance.append(list);
+      }
+    }
+    if (copies.length === 1) {
+      appendAssetDetails(content,asset,group,local,guidance);
+      const installation = disclosure('Installation details');
+      installation.append(assetFacts(asset));
+      content.append(installation);
+    } else {
+      if (guidance) content.append(guidance);
+      content.append(node('h3',`Installation records (${copies.length})`));
+      for (const copy of copies) {
+        const installation = node('section','','posture-installation');
+        appendAssetDetails(installation,copy,group,local);
+        installation.append(assetFacts(copy));
+        content.append(installation);
+      }
+    }
+    dialog.showModal(); dialog.scrollTop = 0; dialog.querySelector<HTMLButtonElement>('.close-button')!.focus();
+  }
+  function appendAssetDetails(content:HTMLElement, asset:Asset, group:Group, local:boolean, guidance?:HTMLElement) {
+    const states = node('p','','posture-detail-states');
+    if (!local && (group !== 'components' || asset.approval_status !== 'unavailable')) {
+      states.append(node('span',approvals[asset.approval_status],`posture-badge${asset.approval_status === 'unapproved' ? ' posture-warning' : ''}`));
+    }
+    states.append(node('span',`Assessment: ${assessments[asset.assessment_status]}`));
+    content.append(states);
+    if (guidance) content.append(guidance);
+    if (asset.findings.length || asset.findings_truncated) {
+      const count = asset.findings.length ? ` (${asset.findings.length}${asset.findings_truncated ? '+' : ''})` : '';
+      const findings = disclosure('Reported findings'+count);
+      const body = node('div','','posture-disclosure-body');
+      if (asset.findings.length === 1) {
+        const [finding] = asset.findings;
+        body.append(node('strong',finding.title),node('p',finding.detail));
+      } else {
+        for (const finding of asset.findings) {
+          const entry = disclosure(finding.title);
+          entry.classList.add('posture-finding');
+          entry.append(node('p',finding.detail));
+          body.append(entry);
+        }
+      }
+      if (asset.findings_truncated) body.append(node('p',local ? 'Additional findings are not shown in this view.' : 'Additional findings are available in the dashboard.'));
+      findings.append(body);
+      content.append(findings);
+    } else if (group !== 'apps' && asset.assessment_status === 'complete') {
+      content.append(node('p','No findings reported.'));
+    }
+  }
+  function assetFacts(asset:Asset) {
     const facts = node('dl','','posture-facts');
     const values:[string,unknown][] = [['Kind',asset.kind],['Source',asset.source],['Publisher',asset.publisher],['Version',asset.version],['Scope',asset.scope],['Location',asset.path],['Root status',asset.root_status],['Last detected',stamp(asset.last_seen_at)]];
     for (const [key,label] of Object.entries({description:'Description',license:'License',repository_url:'Repository',source_url:'Source URL',revision:'Revision',content_sha256:'Content hash',tools:'Tools',assessment_scope:'Review scope',assessment_coverage:'Review coverage'})) {
@@ -242,7 +376,7 @@ export function initPosture(request:(action:string, params?:Record<string,unknow
     const prepared = asset.metadata.assessment_prepared_at;
     if (typeof prepared === 'number' && Number.isFinite(prepared) && date(new Date(prepared*1000).toString())) values.push(['Prepared',stamp(new Date(prepared*1000).toISOString())]);
     for (const [label,value] of values) if (value) { const line = node('div'); line.append(node('dt',label),node('dd',String(value))); facts.append(line); }
-    content.append(facts); dialog.showModal(); dialog.scrollTop = 0; dialog.querySelector<HTMLButtonElement>('.close-button')!.focus();
+    return facts;
   }
   function schedule() { clearTimeout(timer); if (active()) timer = setTimeout(() => void refresh(),30000); }
   async function refresh(force = false) {
@@ -258,7 +392,12 @@ export function initPosture(request:(action:string, params?:Record<string,unknow
       } else {
         if (!valid(response)) throw new Error('Posture data is unavailable. Try refreshing shortly.');
         if (snapshot?.scope !== response.scope) { el('check-message').textContent = ''; el('credit-details').removeAttribute('open'); }
-        snapshot = response; message(''); render();
+        snapshot = {...response,rows:{
+          apps:inventoryRows(response,'apps'),
+          components:inventoryRows(response,'components'),
+          skills:inventoryRows(response,'skills'),
+        }};
+        message(''); render();
       }
     } catch (error) {
       if (revision !== current) return;
@@ -286,7 +425,10 @@ export function initPosture(request:(action:string, params?:Record<string,unknow
       configuring = false; render(); await refresh(true);
     }
   });
-  search.addEventListener('input',() => { page = 0; render(); }); attention.addEventListener('change',() => { page = 0; render(); });
+  function resetResults() { page = 0; el('rows').scrollTop = 0; render(); }
+  search.addEventListener('input',resetResults);
+  button('flagged').addEventListener('click',() => { if (selected !== 'overview') { attentionOnly[selected] = true; resetResults(); } });
+  button('all').addEventListener('click',() => { if (selected !== 'overview') { attentionOnly[selected] = false; resetResults(); } });
   button('previous').addEventListener('click',() => { page--; render(); }); button('next').addEventListener('click',() => { page++; render(); });
   button('refresh').addEventListener('click',() => void refresh(true));
   nav.addEventListener('keydown',event => {
@@ -307,7 +449,13 @@ export function initPosture(request:(action:string, params?:Record<string,unknow
     setStatus(value:Status) {
       status = value; const next = value.enrolled && !value.disabled && !value.desktop_removal ? `${value.connection_mode}/${value.server_url}/${value.sensor_id}` : '';
       panel.querySelectorAll<HTMLElement>('.posture-row[data-agent]').forEach(control => renderPresence(control,control.dataset.agent as DisplayAgent));
-      if (identity !== next) { identity = next; revision++; readAt = 0; snapshot = undefined; opener = undefined; dialog.close(); el('content').hidden = true; el('check-message').textContent = ''; el('credit-details').removeAttribute('open'); el('coverage-details').removeAttribute('open'); select('overview'); message('Loading posture…'); }
+      if (identity !== next) {
+        identity = next; revision++; readAt = 0; snapshot = undefined;
+        Object.assign(attentionOnly,defaultAttentionOnly);
+        opener = undefined; dialog.close(); el('content').hidden = true;
+        el('check-message').textContent = ''; el('credit-details').removeAttribute('open'); el('coverage-details').removeAttribute('open');
+        select('overview'); message('Loading posture…');
+      }
       panel.hidden = !shown || !identity; schedule();
     },
   };

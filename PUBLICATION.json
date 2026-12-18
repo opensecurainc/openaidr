@@ -936,6 +936,26 @@
         "tests/test_telemetry_sensor.py",
         "tests/test_usage_recovery.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "8549e434e02d570add02dc6a0ed07b795e4a5da4",
+      "source_base_commit": "3e640e72f865791ea4c969cc7b4ec9bf2f249f81",
+      "target_base_commit": "dffbee3b31fb2ef044bf95eec9eb44f063d100d7",
+      "paths": [
+        "apps/desktop/README.md",
+        "apps/desktop/e2e/native-ui.ts",
+        "apps/desktop/src/posture-apps.ts",
+        "apps/desktop/src/posture-attention.ts",
+        "apps/desktop/src/posture-guidance.ts",
+        "apps/desktop/src/posture.css",
+        "apps/desktop/src/posture.ts",
+        "apps/desktop/tests/enrollment.spec.ts",
+        "src/openaidr/sensor/posture_skill_state.py",
+        "src/openaidr/server/desktop_posture.py",
+        "tests/test_desktop_posture.py",
+        "tests/test_posture_skill_worker.py"
+      ]
     }
   ]
 }
