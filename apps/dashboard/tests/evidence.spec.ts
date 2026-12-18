@@ -240,6 +240,9 @@ test.describe("evidence search", () => {
     for (const width of [1920, 1440, 1024, 390]) {
       await page.setViewportSize({ width, height: 900 });
       await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      const activityTypeBox = (await page.getByRole("combobox", { name: "Activity type" }).boundingBox())!;
+      const searchBox = (await page.getByRole("button", { name: "Search", exact: true }).boundingBox())!;
+      expect(activityTypeBox.y).toBeCloseTo(searchBox.y, 0);
       expect(await sessions.evaluate(element => element.scrollHeight > element.clientHeight)).toBe(true);
       if (width < 1024) {
         await expect(details).toBeHidden();

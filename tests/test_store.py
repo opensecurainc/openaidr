@@ -137,6 +137,30 @@ def test_serving_timeout_preserves_tighter_connection_limit(db):
                     assert conn.execute("SHOW statement_timeout").fetchone()["statement_timeout"] == expected
 
 
+def test_activity_snapshot_claim_after_competing_refresh_commits(db, monkeypatch):
+    from openaidr.server import risk_activity
+
+    tenant_id = tenant(db)["id"]
+    risk_activity.request_snapshot(db, tenant_id, "UTC")
+    db.execute("""INSERT INTO risk_activity_snapshots(tenant_id,time_zone,last_requested_at)
+        VALUES($1,'Europe/Paris',now()-interval '25 hours')""", tenant_id)
+    many = db.many
+
+    def claim_after_winner(*args, **kwargs):
+        # Cleanup has established the loser's snapshot. Commit the winner on a
+        # second connection before PostgreSQL executes the loser's locking read.
+        monkeypatch.setattr(db, "many", many)
+        assert risk_activity.refresh_one(db, tenant_id)
+        return many(*args, **kwargs)
+
+    monkeypatch.setattr(db, "many", claim_after_winner)
+    assert not risk_activity.refresh_one(db, tenant_id)
+    assert db.scalar("SELECT until IS NOT NULL AND NOT refresh_failed FROM risk_activity_snapshots WHERE time_zone='UTC'")
+    # The loser rolled back its cleanup. The next worker can still do that work.
+    assert risk_activity.refresh_one(db, tenant_id)
+    assert not risk_activity.refresh_one(db, tenant_id)
+
+
 def test_ingestion_uses_the_full_hook_request_index(db, monkeypatch):
     tenant_id = tenant(db)["id"]
     device, _, _ = sensor(db, tenant_id)
