@@ -929,3 +929,51 @@ test("relative app version age shows eleven fleet buckets, offline stacks, acces
   await expect(chart.getByRole("button")).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test("the device page lists the selected sensor's downtime periods and fits a phone", async ({ page }) => {
+  const now = "2026-11-19T07:00:00Z";
+  await page.clock.setFixedTime(new Date(now));
+  const devices = ["laptop", "quiet"].map((id) => ({ id, hostname: id === "laptop" ? "pan-m5.local" : "Quiet build host",
+    label: "", status: "online", queue_depth: 0, os: "darwin", arch: "arm64", version: "2026.11.19+0000000",
+    host_kind: "workstation", last_heartbeat_at: now, telemetry_queue_depth: 0, cpu_percent: 1, memory_rss_bytes: 1 << 26,
+    health: { status: "healthy", reasons: [], reported_at: now, stale: false, report: null } }));
+  const windows = [
+    { covered_until: "2026-11-19T06:20:42Z", resumed_at: "2026-11-19T06:22:42Z", received_at: "2026-11-19T06:23:06Z" },
+    { covered_until: "2026-11-16T09:00:00Z", resumed_at: "2026-11-18T12:30:00Z", received_at: "2026-11-18T12:31:00Z" },
+  ];
+  await page.route("**/api/v1/**", async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("auth/me")) return route.fulfill({ json: { user: {
+      id: "u", name: "Operator", email: "operator@example.invalid", roles: ["it_admin"],
+      tenant: { id: "t", name: "Customer", slug: "customer" },
+    } } });
+    if (path.endsWith("sensors/health")) return route.fulfill({ json: { items: devices } });
+    if (path.endsWith("telemetry/overview")) return route.fulfill({ json: {
+      range: "24h", service: null, generated_at: now, window_start: now, bucket_seconds: 3600,
+      summary: { exports: 0, records: 0, log_records: 0, metric_points: 0, spans: 0,
+        devices: 2, online_devices: 2, offline_devices: 0, disabled_devices: 0, last_export_at: null },
+      activity: [], available_services: [], services: [], recent_exports: [],
+      devices: devices.map(({ version, ...device }) => ({ ...device, sensor_version: version,
+        exports: 0, log_records: 0, metric_points: 0, spans: 0, latest_export_at: null })),
+    } });
+    if (path.endsWith("sensors/laptop/downtime")) return route.fulfill({ json: { items: windows, limit: 50 } });
+    if (path.endsWith("/downtime")) return route.fulfill({ json: { items: [], limit: 50 } });
+    if (path.endsWith("/metrics")) return route.fulfill({ json: {
+      sensor_id: path.split("/").at(-2), range: "24h", generated_at: now, window_start: now, bucket_seconds: 300,
+      latest: { last_heartbeat_at: now, status: "online", cpu_percent: 1, memory_rss_bytes: 1 << 26 }, samples: [],
+    } });
+    return route.fulfill({ json: { items: [] } });
+  });
+  await page.goto("/administration/app");
+  const downtime = page.getByRole("region", { name: "Sensor downtime", exact: true });
+  const rows = downtime.getByRole("row");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(1)).toContainText("2 min");
+  await expect(rows.nth(2)).toContainText("2 days 3 h");
+  await expect(downtime).toContainText("pan-m5.local");
+  await page.getByRole("combobox", { name: "Sensor for resource usage" }).click();
+  await page.getByRole("option", { name: "Quiet build host" }).click();
+  await expect(downtime.getByText("No downtime reported", { exact: true })).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});

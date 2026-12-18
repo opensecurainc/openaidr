@@ -7,7 +7,7 @@ import { useTimeZone } from "@/components/time-zone-context";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CATEGORIES, LEGEND, type ActivityCategory } from "@/lib/activity";
-import { productLabel } from "@/lib/api";
+import { productLabel, type AgentEvent } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 export function ActivitySessionButton({
@@ -65,6 +65,15 @@ export function ActivityCategoryFilters({ picked, onToggle, onReset }: {
     <Button variant="ghost" size="xs" className={cn("text-muted-foreground", !filtering && "invisible")}
       aria-hidden={!filtering} tabIndex={filtering ? 0 : -1} onClick={onReset}>Show all kinds</Button>
   </div>;
+}
+
+/** Marks activity recovered from a transcript after the sensor was stopped. */
+export function RecoveredBadge({ event, className }: { event: Pick<AgentEvent, "evidence">; className?: string }) {
+  if (event.evidence?.origin !== "recovered") return null;
+  return <Badge variant="outline" className={cn("shrink-0", className)}
+    title="Read from the agent's transcript after the sensor restarted; it happened while the sensor was stopped.">
+    Recovered
+  </Badge>;
 }
 
 export function ActivityTimelineButton({

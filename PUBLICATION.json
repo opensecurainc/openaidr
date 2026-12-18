@@ -1134,6 +1134,27 @@
         "tests/test_history_detection.py",
         "tests/test_risk_store.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "79adba785e9770b005485c6660af6975f3cb4fc9",
+      "source_base_commit": "73a8cc3b6bb2f69039f58150a9073bd27e7af2ba",
+      "target_base_commit": "39c20a91f110a77b0a5229570a5c75dfba0818c9",
+      "paths": [
+        "apps/dashboard/src/app/(console)/administration/app/page.tsx",
+        "apps/dashboard/src/app/(console)/evidence/page.tsx",
+        "apps/dashboard/src/components/activity-presentation.tsx",
+        "apps/dashboard/src/components/admin-pages.tsx",
+        "apps/dashboard/src/components/history-import.tsx",
+        "apps/dashboard/src/components/page-layout.tsx",
+        "apps/dashboard/src/components/sensor-downtime.tsx",
+        "apps/dashboard/src/components/telemetry-retention.tsx",
+        "apps/dashboard/src/lib/api.ts",
+        "apps/dashboard/tests/design.spec.ts",
+        "apps/dashboard/tests/evidence.spec.ts",
+        "apps/dashboard/tests/history-import.spec.ts",
+        "apps/dashboard/tests/sensor-metrics.spec.ts"
+      ]
     }
   ]
 }

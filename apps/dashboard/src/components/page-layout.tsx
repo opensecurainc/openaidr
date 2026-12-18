@@ -192,10 +192,12 @@ export function PageToolbar({
 export function TableLayout({
   children,
   footer,
+  capped = false,
   label = "Scrollable data table",
 }: {
   children: ReactNode;
   footer?: ReactNode;
+  capped?: boolean;
   label?: string;
 }) {
   return (
@@ -209,7 +211,7 @@ export function TableLayout({
         tabIndex={0}
         role="region"
         aria-label={label}
-        className="overflow-x-auto focus-visible:outline-2 focus-visible:outline-ring [&_[data-slot=table-container]]:overflow-visible"
+        className={`${capped ? "max-h-[min(28rem,60dvh)] overflow-auto" : "overflow-x-auto"} focus-visible:outline-2 focus-visible:outline-ring [&_[data-slot=table-container]]:overflow-visible`}
       >
         {children}
       </div>

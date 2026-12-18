@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Search } from "lucide-react";
 import { useDashboard } from "@/components/dashboard-context";
 import { SensorMetricsPanel } from "@/components/sensor-metrics";
+import { SensorDowntimePanel } from "@/components/sensor-downtime";
 import { healthStatus } from "@/components/sensor-health";
 import { Button } from "@/components/ui/button";
 import { EmptyState, ErrorState, LoadingState } from "@/components/page-layout";
@@ -132,6 +133,7 @@ export default function AppHealthPage() {
         range={resourceRange}
         onRangeChange={setResourceRange}
       />}
+      {haveDevices && <SensorDowntimePanel devices={devices} sensorId={sensorId} />}
       <div className="mb-4 grid items-stretch gap-4 xl:grid-cols-[2.1fr_1fr]">
         {data ? <>
           <ActivityPanel data={data} stale={Boolean(error)} />
