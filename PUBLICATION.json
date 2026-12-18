@@ -1155,6 +1155,22 @@
         "apps/dashboard/tests/history-import.spec.ts",
         "apps/dashboard/tests/sensor-metrics.spec.ts"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "d429448e8e38c7c7851e12f6b681378c0fb1a4f7",
+      "source_base_commit": "d146af6093833e5abb2917ad1e57c702938ba05d",
+      "target_base_commit": "e65452e562964dde567d4f2af0aed74de1471b1c",
+      "paths": [
+        "apps/dashboard/src/components/overview.tsx",
+        "apps/dashboard/tests/guardrail.spec.ts",
+        "src/openaidr/server/app.py",
+        "src/openaidr/server/overview_recovery.py",
+        "src/openaidr/server/overview_summary.py",
+        "src/openaidr/server/service_generation.py",
+        "src/openaidr/server/service_summaries.py",
+        "tests/test_service_billing.py"
+      ]
     }
   ]
 }

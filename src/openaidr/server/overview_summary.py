@@ -254,7 +254,7 @@ class OverviewSummary:
                 sources = collect(user, read)
                 require(any(s["status"] == "available" for s in sources),
                         "Summary sources are unavailable. Try again shortly.", 503)
-                result = self._generate(tenant, key, chat, connection, sources)
+                result = self._generate(tenant, key, chat, connection, sources, refresh=refresh)
             pending.set_result(result)
             return result
         except BaseException as error:
@@ -264,7 +264,7 @@ class OverviewSummary:
             with self._lock:
                 self._pending.pop(key, None)
 
-    def _generate(self, tenant, key, chat, connection, sources):
+    def _generate(self, tenant, key, chat, connection, sources, *, refresh=False):
         from openaidr_api_client.validation.page_chat import MODEL
         from .service_costs import Call
 

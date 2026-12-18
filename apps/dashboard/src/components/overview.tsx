@@ -143,9 +143,11 @@ function AISummary() {
     return () => clearInterval(timer);
   }, []);
   const showSource = (id: string) => { setSourceId(id); setPanel("sources"); };
+  // A citation opens its source page; Overview itself and inaccessible pages show the source details instead.
   const citations = (item: SummaryItem, limit = item.citations.length) => {
     const chips = item.citations.slice(0, limit).map((id) => {
       const source = summary!.sources.find((entry) => entry.id === id)!;
+      if (source.path !== "/" && canAccessPage(user, source.path)) return <Link key={id} href={source.path} className="summary-citation" aria-label={`Source ${id}: ${source.title}`} title={`Open ${source.title}`} onClick={() => setPanel(null)}>{id}</Link>;
       return <button key={id} type="button" className="summary-citation" aria-label={`Source ${id}: ${source.title}`} title={source.title} onClick={() => showSource(id)}>{id}</button>;
     });
     const hidden = item.citations.length - chips.length;

@@ -147,3 +147,55 @@ def test_additive_storage_upgrade_preserves_legacy_settings_and_accounting(db):
     current = db.one("SELECT * FROM tenant_session_detection_settings WHERE tenant_id=$1", new_tenant)
     for field in ("model", "max_tokens_per_attempt", "max_cost_usd_per_attempt", "hourly_tokens", "hourly_cost_usd"):
         assert current[field] == saved_settings[field]
+
+
+def test_overview_recovery_requires_a_matching_outcome_or_an_expired_confirmed_miss(db, intelligence_key):
+    import httpx
+
+    from openaidr.server.httpx import APIError
+    from openaidr.server.overview_recovery import NOT_FOUND, reconcile
+    from openaidr.server.service_operations import ServiceOperation
+
+    tid = tenant(db)["id"]
+    connection = Connection("https://intelligence.example.test", intelligence_key, tid)
+    current = ServiceOperation(db, tid, "overview_summaries", connection)
+    scope, ident = new_id(), new_id()
+    db.execute("""INSERT INTO service_call_intents
+        (tenant_id,request_id,service,origin,api_tenant_id,request_sha256,scope_id,attempt)
+        VALUES($1,$2,'overview_summaries',$3,$1,$4,$5,1)""", tid, ident, connection.origin, "a" * 64, scope)
+
+    def check(status, payload, regenerate=False):
+        def respond(request):
+            assert request.method == "GET" and request.headers["Idempotency-Key"] == ident
+            assert request.url.path == "/v1/services/summaries/generate"
+            return httpx.Response(status, json=payload)
+        return reconcile(current, scope, regenerate=regenerate, transport=httpx.MockTransport(respond))
+
+    with pytest.raises(APIError) as fresh:
+        check(404, NOT_FOUND)
+    assert fresh.value.status == 503
+    db.execute("UPDATE service_call_intents SET created_at=now()-interval '1 hour' WHERE request_id=$1", ident)
+    with pytest.raises(APIError):
+        check(404, {"error": "route_not_found"}, True)
+    receipt = {"request_id": new_id(), "service": "overview_summaries", "state": "settled",
+               "credits_reserved": "1", "credits_charged": "1", "rate_version": "test-v1"}
+    result = {"schema_version": 1, "outcome": "completed", "billing": receipt}
+    with pytest.raises(APIError):
+        check(200, result, True)
+    receipt["request_id"] = ident
+    with pytest.raises(APIError) as completed:
+        check(200, result)
+    assert completed.value.status == 409
+    assert db.scalar("SELECT outcome FROM service_call_intents WHERE request_id=$1", ident) is None
+    assert check(200, result, True) == 1
+    assert db.scalar("SELECT count(*) FROM service_credit_receipts WHERE request_id=$1", ident) == 1
+    assert db.scalar("SELECT outcome FROM service_call_intents WHERE request_id=$1", ident) == "completed"
+    assert db.scalar("SELECT count(*) FROM audit_log WHERE action='overview.summary.reconcile'") == 1
+
+    ident = new_id()
+    db.execute("""INSERT INTO service_call_intents
+        (tenant_id,request_id,service,origin,api_tenant_id,request_sha256,scope_id,attempt,created_at)
+        VALUES($1,$2,'overview_summaries',$3,$1,$4,$5,2,now()-interval '1 hour')""",
+        tid, ident, connection.origin, "b" * 64, scope)
+    assert check(404, NOT_FOUND) == 2
+    assert db.scalar("SELECT outcome FROM service_call_intents WHERE request_id=$1", ident) == "failed"
