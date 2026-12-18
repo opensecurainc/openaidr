@@ -1,9 +1,18 @@
 "use client";
 
-import { useContext, useEffect, useId, useRef, useState } from "react";
+import { useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import {
   ArrowDown,
+  ArrowRight,
+  ChevronRight,
+  Clock,
+  Cloud,
+  FileText,
+  HelpCircle,
+  ListChecks,
+  Monitor,
+  Terminal,
   TriangleAlert,
   CircleCheck,
   CircleX,
@@ -23,6 +32,7 @@ import {
   TableLayout,
 } from "@/components/page-layout";
 import { useTimeZone } from "@/components/time-zone-context";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ReviewCard, reviewTable, reviewTableHeader, type ReviewTone } from "@/components/review-card";
 import {
@@ -1666,6 +1676,7 @@ export function ApplicationReview() {
                   <UserList app={selectedApp} />
                 ) : (
                   <>
+                    <AppSummary app={selectedApp} />
                     <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-4">
                       {requiresReview(selectedApp) ? (
                         <Status tone={tones[selectedApp.approval_status]}>
@@ -1730,7 +1741,10 @@ export function ApplicationReview() {
                         for all its installations.
                       </p>
                     )}
-                    <RiskAssessment app={selectedApp} />
+                    <section aria-label="Risk assessment">
+                      <PossibleHarms app={selectedApp} />
+                      <Evidence app={selectedApp} />
+                    </section>
                     {selectedApp.similar.length > 0 && (
                       <section className="space-y-2 border-t p-4" aria-label="Similar to unapproved apps">
                         <h3 className="font-semibold">Similar to unapproved apps</h3>
@@ -1821,176 +1835,321 @@ export function ApplicationReview() {
   );
 }
 
-function RiskAssessment({ app }: { app: RankedApplication }) {
+type CapabilityKey = keyof typeof capabilityLabels;
+const capabilityKeys = Object.keys(capabilityLabels) as CapabilityKey[];
+// Fixed first-glance wording, chosen only from the category and each capability's
+// documented 0-3 level, so it is the same for every app at that level. Level 1 code
+// execution and autonomy are bounded and add no row; unknown levels are grouped.
+const harmRows: Record<CapabilityKey, Partial<Record<number, [string, string]>>> = {
+  code_execution: { 3: ["Runs commands", "Could change or delete files"], 2: ["Runs limited code", "Could run unwanted code"] },
+  file_access: {
+    3: ["Accesses many files", "Could expose files beyond the project"],
+    2: ["Accesses project files", "Could expose project files"],
+    1: ["Opens files you pick", "Could expose files you share"],
+  },
+  external_transmission: {
+    3: ["Sends data in background", "Could send sensitive data elsewhere"],
+    2: ["Sends project data", "Could send project data elsewhere"],
+    1: ["Sends what you share", "Could send shared content elsewhere"],
+  },
+  autonomy: { 3: ["Runs unattended", "Could act with no one watching"], 2: ["Multi-step tasks", "Could err between checkpoints"] },
+};
+const checkTopics: Record<CapabilityKey, Partial<Record<number, [string, string]>>> = {
+  code_execution: { 3: ["Command approvals", "How commands are approved before they run"], 2: ["Code permissions", "What code it is allowed to run"] },
+  file_access: {
+    3: ["File access scope", "Which folders and files it can reach"],
+    2: ["File access scope", "Which folders and files it can reach"],
+    1: ["File sharing", "Which files people share with it"],
+  },
+  external_transmission: {
+    3: ["Where data is sent", "Which services receive data"],
+    2: ["Where data is sent", "Which services receive data"],
+    1: ["Where data is sent", "Which services receive shared content"],
+  },
+  autonomy: { 3: ["Unattended runs", "Whether scheduled or unattended tasks are set up"], 2: ["Review checkpoints", "Who reviews each step before it continues"] },
+};
+const headlineVerbs: Partial<Record<CapabilityKey, Partial<Record<number, string>>>> = {
+  code_execution: { 3: "run commands", 2: "run code" },
+  file_access: { 3: "access files", 2: "access files" },
+  autonomy: { 3: "work unattended" },
+};
+const categoryNoun: Partial<Record<keyof typeof categories, string>> = {
+  coding_agent: "AI coding agent", chat_assistant: "AI chat assistant", other_ai: "AI tool",
+};
+const unknownNames: Record<CapabilityKey, string> = {
+  code_execution: "commands", file_access: "files", external_transmission: "sending data", autonomy: "acting alone",
+};
+const capabilityIcons = { code_execution: Terminal, file_access: FileText, external_transmission: Cloud, autonomy: Clock };
+const levelAnswer = (level: number | null) =>
+  level === null ? "Unknown" : level === 0 ? "No" : level === 1 ? "Limited" : "Yes";
+
+function headline(app: Application) {
+  if (app.category === "local_model_runtime") return "Runs AI models on the computer";
+  const noun = app.category ? categoryNoun[app.category] : undefined;
+  if (!noun) return null;
+  const assessment = app.assessment;
+  const verbs = assessment ? [...new Set((["code_execution", "file_access", "autonomy"] as CapabilityKey[])
+    .map(key => assessment[key].level === null ? undefined : headlineVerbs[key]?.[assessment[key].level!])
+    .filter((verb): verb is string => Boolean(verb)))].slice(0, 2) : [];
+  return noun + (verbs.length ? ` that can ${verbs.join(" and ")}` : "");
+}
+
+function harmsFor(app: Application) {
+  const assessment = app.assessment;
+  if (!assessment) return [];
+  return capabilityKeys.flatMap(key => {
+    const level = assessment[key].level;
+    const row = level === null ? undefined : harmRows[key][level];
+    return row ? [{ key, level: level!, ability: row[0], consequence: row[1] }] : [];
+  });
+}
+
+// One check topic per listed harm, without repeats (file access levels share a topic).
+function checksFor(harms: ReturnType<typeof harmsFor>) {
+  const topics = new Map<string, string>();
+  for (const harm of harms) {
+    const topic = checkTopics[harm.key][harm.level];
+    if (topic) topics.set(topic[0], topic[1]);
+  }
+  return [...topics];
+}
+
+function SourceLinks({ urls, label = "Source" }: { urls: string[]; label?: string }) {
+  if (!urls.length) return null;
+  return (
+    <ul className="flex flex-wrap gap-x-3 gap-y-1">
+      {urls.map((url, index) => (
+        <li key={url}>
+          <a href={url} title={url} target="_blank" rel="noopener noreferrer" className="text-primary hover:underline">
+            {label} {index + 1}
+            <span className="sr-only">: {url}</span>
+          </a>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+// Show the full stored text when expanded.
+function More({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <details className="group">
+      <summary className="inline-flex min-h-8 cursor-pointer list-none items-center gap-1 rounded-sm text-sm font-medium text-primary outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+        <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 group-open:rotate-90" />
+        {label}
+      </summary>
+      <div className="mt-1 space-y-2 rounded-md bg-muted/60 px-3 py-2.5 text-sm text-muted-foreground">{children}</div>
+    </details>
+  );
+}
+
+// First glance: what the app is, how risky it is estimated to be, and its reach.
+function AppSummary({ app }: { app: RankedApplication }) {
+  const report = app.assessment?.report;
+  const title = headline(app);
+  const rating = app.riskScore === null ? null : riskLabel(app.riskScore);
+  const tones = { Critical: "critical", High: "high", Moderate: "medium", Low: "low" } as const;
+  return (
+    <div className="space-y-1.5 px-4 pt-3 wrap-anywhere">
+      <p className={title ? "text-base leading-snug font-semibold" : "text-sm"}>
+        {title ?? (report?.purpose.reason || app.reason || "The product's purpose has not been established yet.")}
+      </p>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+        <Badge variant={rating ? tones[rating] : "outline"} title={rating ? "Based on product documentation. Local settings have not been checked." : undefined}>
+          {rating ? `Estimated ${rating.toLowerCase()} risk` : unscoredLabel(app)}
+        </Badge>
+        {app.assessment?.risk?.provisional_score != null && <span>Provisional rating</span>}
+        <span className="inline-flex items-center gap-1" title="Installed does not mean used. How it is used and set up on these computers is unknown.">
+          <Monitor aria-hidden="true" className="size-3.5" />
+          {count(app.device_count)} {app.device_count === 1 ? "installation" : "installations"} · settings not checked
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function PossibleHarms({ app }: { app: RankedApplication }) {
+  const assessment = app.assessment;
+  const harms = harmsFor(app);
+  const unknown = assessment ? capabilityKeys.filter(key => assessment[key].level === null) : [];
+  const stored = assessment?.report?.harms ?? [];
+  const checks = checksFor(harms);
+  const rating = app.riskScore === null ? null : riskLabel(app.riskScore);
+  const tint = rating === "Critical" ? "bg-severity-critical/12 text-severity-critical-text"
+    : rating === "High" ? "bg-severity-high/12 text-severity-high-text"
+    : rating === "Moderate" ? "bg-severity-medium/12 text-severity-medium-text" : "bg-muted text-foreground";
+  return (
+    <section aria-label="Possible harms" className="space-y-2.5 px-4 py-4 wrap-anywhere">
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="text-sm font-semibold">Possible harms</h3>
+        <span className="rounded-full border px-2 py-0.5 text-xs text-muted-foreground" title="Potential harms based on documented abilities. They are not observed incidents.">
+          Based on documentation
+        </span>
+      </div>
+      {!assessment ? (
+        <p className="text-sm text-muted-foreground">Not assessed in this report yet.</p>
+      ) : harms.length > 0 ? (
+        <ul aria-label="Possible harms" className="divide-y overflow-hidden rounded-md border">
+          {harms.map(harm => {
+            const Icon = capabilityIcons[harm.key];
+            return (
+              <li key={harm.key}>
+                <details className="group">
+                  <summary className="grid cursor-pointer list-none grid-cols-[minmax(7rem,38%)_1fr_auto] outline-none focus-visible:ring-[3px] focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+                    <span className="flex items-center gap-2 bg-secondary px-3 py-2.5 text-sm font-semibold text-primary">
+                      <Icon aria-hidden="true" className="hidden size-4 shrink-0 sm:block" />
+                      {harm.ability}
+                    </span>
+                    <span className={`flex items-center gap-2 px-3 py-2.5 text-sm font-semibold ${tint}`}>
+                      <ArrowRight aria-hidden="true" className="size-3.5 shrink-0 opacity-70" />
+                      {harm.consequence}
+                    </span>
+                    <span className={`flex items-center pr-2 ${tint}`}>
+                      <ChevronRight aria-hidden="true" className="size-4 shrink-0 opacity-70 group-open:rotate-90" />
+                    </span>
+                  </summary>
+                  <div className="space-y-1 border-t bg-card px-3 py-2.5 text-sm text-muted-foreground">
+                    <p>{assessment[harm.key].reason}</p>
+                    <SourceLinks urls={assessment[harm.key].sources} />
+                  </div>
+                </details>
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <p className="text-sm text-muted-foreground">No documented ability adds a listed harm.</p>
+      )}
+      {unknown.length > 0 && (
+        <p className="flex items-center gap-2 rounded-md border px-3 py-2 text-sm" title="Research could not confirm these abilities either way. Unknown does not mean safe.">
+          <HelpCircle aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+          <span><span className="font-semibold">Unconfirmed abilities ·</span> {unknown.map(key => unknownNames[key]).join(", ")}</span>
+        </p>
+      )}
+      {stored.length > 0 && (
+        <More label={`Researched scenarios (${stored.length})`}>
+          <ol aria-label="Researched scenarios" className="list-decimal space-y-2 pl-4">
+            {stored.map((harm, index) => (
+              <li key={index} className="space-y-0.5">
+                <p className="text-foreground">{harm.damage}</p>
+                <p><span className="font-medium text-foreground">When: </span>{harm.likelihood}</p>
+                <SourceLinks urls={harm.sources} />
+              </li>
+            ))}
+          </ol>
+        </More>
+      )}
+      {checks.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 text-sm" aria-label="Check on these computers">
+          <span className="inline-flex items-center gap-1 font-semibold text-primary" title="Settings on these computers have not been checked. Available safeguards are not necessarily turned on.">
+            <ListChecks aria-hidden="true" className="size-4" />
+            Check:
+          </span>
+          {checks.map(([label, detail]) => (
+            <span key={label} title={detail} className="rounded-md border bg-card px-2 py-0.5 text-xs">{label}</span>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+// Everything behind the first glance: full purpose, abilities, safeguards, the
+// rating and its reasons, and reach. Stored text is shown in full.
+function Evidence({ app }: { app: RankedApplication }) {
   const { chartTimestamp } = useTimeZone();
   const assessment = app.assessment;
   const report = assessment?.report;
-  const sources = (urls: string[], label = "Source") =>
-    urls.length > 0 && (
-      <ul className="flex flex-wrap gap-x-3 gap-y-1">
-        {urls.map((url, index) => (
-          <li key={url}>
-            <a
-              href={url}
-              title={url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-primary hover:underline"
-            >
-              {label} {index + 1}
-              <span className="sr-only">: {url}</span>
-            </a>
-          </li>
-        ))}
-      </ul>
-    );
+  const checks = checksFor(harmsFor(app));
+  const limitations = [
+    assessment?.risk?.provisional_score != null && `Provisional estimate.${app.category === null ? " Product identity is unresolved." : ""}${assessment.risk.sources.length === 0 ? " No public sources were cited for this estimate." : ""}`,
+    app.assessment_status === "unavailable" && "Research is temporarily unavailable.",
+    (app.assessment_status === "stale" || app.research_status === "retry_pending") && "Research refresh is delayed.",
+  ].filter((value): value is string => Boolean(value));
+  const heading = "text-sm font-semibold text-foreground";
   return (
-    <section className="space-y-4 border-t p-4 wrap-anywhere" aria-label="Risk assessment">
-      <div className="space-y-1">
-        <h3 className="text-sm font-semibold">What it does</h3>
-        <p className="text-sm">
-          {report?.purpose.reason || app.reason || "The product's purpose has not been established yet."}
-        </p>
-      </div>
-      <div className="space-y-2">
-        <h3 className="text-sm font-semibold">Potential harm and likelihood</h3>
-        <Table className="table-fixed" aria-label="Potential harm and likelihood">
-          <TableHeader>
-            <TableRow>
-              <TableHead className="whitespace-normal">What could go wrong?</TableHead>
-              <TableHead className="whitespace-normal">How likely?</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {report && report.harms.length > 0 ? report.harms.map((harm, index) => (
-              <TableRow key={index}>
-                <TableCell className="align-top whitespace-normal">{harm.damage}</TableCell>
-                <TableCell className="align-top whitespace-normal">{harm.likelihood}</TableCell>
-              </TableRow>
-            )) : (
-              <TableRow>
-                <TableCell className="align-top whitespace-normal">
-                  {report ? "Not established by the available evidence." : "Not assessed in this report yet."}
-                </TableCell>
-                <TableCell className="align-top whitespace-normal">
-                  Unknown. Product capabilities and local settings need verification.
-                </TableCell>
-              </TableRow>
-            )}
-          </TableBody>
-        </Table>
-        <p className="text-xs text-muted-foreground">
-          Potential scenarios, not observed incidents. Local settings and use are unverified.
-        </p>
-      </div>
-      <div className="space-y-1">
-        <p className="text-sm font-medium">
-          {app.riskScore === null
-            ? unscoredLabel(app)
-            : `Risk score ${app.riskScore}/100 · ${riskLabel(app.riskScore)} risk`}
-        </p>
-        {app.riskScore === null && (
-          <p className="mt-1 text-sm text-muted-foreground">
-            No applicable risk estimate is available yet.
-          </p>
+    <details className="group border-t">
+      <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between px-4 py-2.5 text-sm font-semibold text-primary outline-none hover:bg-muted/50 focus-visible:ring-[3px] focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+        Evidence
+        <ChevronRight aria-hidden="true" className="size-4 group-open:rotate-90" />
+      </summary>
+      <div className="space-y-4 px-4 pb-4 text-sm text-muted-foreground wrap-anywhere">
+        {checks.length > 0 && (
+          <section className="space-y-1">
+            <h3 className={heading}>What to check on these computers</h3>
+            <ul className="list-disc space-y-0.5 pl-5">{checks.map(([label, detail]) => <li key={label}>{detail}</li>)}</ul>
+            <p className="text-xs">Settings on these computers have not been checked.</p>
+          </section>
         )}
-        {assessment?.risk?.provisional_score != null && (
-          <p className="mt-1 text-sm text-muted-foreground">
-            Provisional estimate.
-            {app.category === null && " Product identity is unresolved."}
-            {assessment.risk.sources.length === 0 && " No public sources were cited for this estimate."}
-          </p>
-        )}
-        {app.assessment_status === "unavailable" && (
-          <p className="mt-1 text-sm text-muted-foreground">
-            Research is temporarily unavailable.
-          </p>
-        )}
+        <section className="space-y-1">
+          <h3 className={heading}>What it does</h3>
+          <p className="text-foreground">{report?.purpose.reason || app.reason || "The product's purpose has not been established yet."}</p>
+          {report && <SourceLinks urls={report.purpose.sources} />}
+        </section>
         {assessment ? (
           <>
-            <p className="text-xs text-muted-foreground">
-              {assessment.risk?.provisional_score != null
-                ? `Risk confidence: low · Capability confidence: ${assessment.confidence}`
-                : `Research confidence: ${assessment.confidence}`}
-              {app.checked_at
-                ? ` · Checked ${chartTimestamp(app.checked_at)}`
-                : ""}
-              {app.assessment_status === "stale" || app.research_status === "retry_pending" ? " · Refresh delayed" : ""}
-            </p>
-            <p className="text-xs text-muted-foreground">The score compares product risk; it is not a probability of harm.</p>
+            <section className="space-y-2">
+              <h3 className={heading}>Documented abilities</h3>
+              <ul className="space-y-2">
+                {capabilityKeys.map(key => (
+                  <li key={key} className="space-y-0.5">
+                    <p className="font-medium text-foreground">{capabilityLabels[key]} · {levelAnswer(assessment[key].level)}</p>
+                    <p>{assessment[key].reason}</p>
+                    <SourceLinks urls={assessment[key].sources} />
+                  </li>
+                ))}
+              </ul>
+              <p className="text-xs">These capabilities come from product documentation. Unknown means the research could not confirm the capability.</p>
+            </section>
+            <section className="space-y-1">
+              <h3 className={heading}>Safeguards{assessment.controls.sources.length === 0 && <span className="font-normal text-muted-foreground"> · Unverified</span>}</h3>
+              <p className="text-foreground">{assessment.controls.reason}</p>
+              <SourceLinks urls={assessment.controls.sources} />
+              <p className="text-xs">Available safeguards are not necessarily turned on.</p>
+            </section>
           </>
         ) : (
-          <p className="text-xs text-muted-foreground">
-            A sourced capability assessment is not available yet.
-          </p>
+          <p>A sourced capability assessment is not available yet.</p>
         )}
-      </div>
-      {assessment && (
-        <PageNotice title="Evidence and available controls" collapsible>
-          {report && (
+        <section className="space-y-1">
+          <h3 className={heading}>Why this rating</h3>
+          <p className="font-medium text-foreground">
+            {app.riskScore === null
+              ? unscoredLabel(app)
+              : `Risk score ${app.riskScore}/100 · ${riskLabel(app.riskScore)} risk`}
+          </p>
+          {app.riskScore === null && <p>No applicable risk estimate is available yet.</p>}
+          {limitations.map(text => <p key={text}>{text}</p>)}
+          {assessment && (
             <>
-              <div className="space-y-1">
-                <p className="font-medium">Product purpose sources</p>
-                {report.purpose.sources.length ? sources(report.purpose.sources) : <p>No public sources were cited.</p>}
-              </div>
-              {report.harms.map((harm, index) => (
-                <div key={index} className="space-y-1">
-                  <p className="font-medium">{harm.damage}</p>
-                  {sources(harm.sources)}
+              <p className="text-xs">
+                {assessment.risk?.provisional_score != null
+                  ? `Risk confidence: low · Capability confidence: ${assessment.confidence}`
+                  : `Research confidence: ${assessment.confidence}`}
+                {app.checked_at ? ` · Checked ${chartTimestamp(app.checked_at)}` : ""}
+              </p>
+              {assessment.risk && <><p className="text-foreground">{assessment.risk.reason}</p><SourceLinks urls={assessment.risk.sources} label="Risk source" /></>}
+              <p>{assessment.summary}</p>
+              {assessment.reputation && (
+                <div className="space-y-0.5">
+                  <p className="font-medium text-foreground">Security history and community reputation</p>
+                  <p>{assessment.reputation.reason}</p>
+                  <SourceLinks urls={assessment.reputation.sources} />
                 </div>
-              ))}
+              )}
             </>
           )}
-          {assessment.risk && (
-            <div className="space-y-1">
-              <p className="font-medium">Risk reasoning</p>
-              <p>{assessment.risk.reason}</p>
-              {sources(assessment.risk.sources, "Risk source")}
-            </div>
-          )}
-          <p>{assessment.summary}</p>
-          {(
-            Object.keys(capabilityLabels) as (keyof typeof capabilityLabels)[]
-          ).map((key) => (
-            <div key={key} className="space-y-1">
-              <p className="font-medium">
-                {capabilityLabels[key]} ·{" "}
-                {assessment[key].level === null
-                  ? "Unverified"
-                  : `${assessment[key].level}/3`}
-              </p>
-              <p>{assessment[key].reason}</p>
-              {sources(assessment[key].sources)}
-            </div>
-          ))}
-          <div className="space-y-1">
-            <p className="font-medium">
-              Available controls
-              {assessment.controls.sources.length === 0
-                ? " · Unverified"
-                : ""}
-            </p>
-            <p>{assessment.controls.reason}</p>
-            {sources(assessment.controls.sources)}
-          </div>
-          {assessment.reputation && (
-            <div className="space-y-1">
-              <p className="font-medium">
-                Security history and community reputation
-              </p>
-              <p>{assessment.reputation.reason}</p>
-              {sources(assessment.reputation.sources)}
-            </div>
-          )}
-          <p>
-            These are documented product capabilities. Enabled settings, use
-            on these devices, and the effectiveness of controls are not
-            verified. Confidence describes the research, not a probability of
-            harm.
+          <p className="text-xs">The score compares product risk. It does not give the probability of harm.</p>
+        </section>
+        <section className="space-y-1">
+          <h3 className={heading}>Where it is installed</h3>
+          <p className="text-foreground">
+            {count(app.device_count)} {app.device_count === 1 ? "computer" : "computers"} · {count(userCount(app))} reported {userCount(app) === 1 ? "user" : "users"}
           </p>
-        </PageNotice>
-      )}
-    </section>
+          <p className="text-xs">Installed does not mean used. Activity is not available in this report. Installed devices are listed below.</p>
+        </section>
+      </div>
+    </details>
   );
 }
 
