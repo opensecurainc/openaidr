@@ -1,8 +1,10 @@
 """Ordinary hook decisions through HTTP and PostgreSQL, with only the external model transport mocked."""
 
+import asyncio
 import copy
 import time
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from pathlib import Path
 from types import SimpleNamespace
 from dataclasses import replace
@@ -110,6 +112,133 @@ def check(system, value, expected=200, device="sensor"):
     assert result.status_code == expected, result.text
     assert result.headers["cache-control"] == "no-store"
     return result.json()
+
+
+def test_sustained_report_work_preserves_event_ingestion_and_evaluated_hooks(system):
+    policy(system, "deny")
+    configure(system, "enforce")
+    restricted = system.db.pools["restricted"]
+    stop = Event()
+
+    def run_queries(started):
+        calls = 0
+        with system.db.transaction() as conn:
+            setting = conn.execute("SHOW max_parallel_workers_per_gather").fetchone()
+            assert setting["max_parallel_workers_per_gather"] == "0"
+            conn.execute("SET LOCAL statement_timeout = '1s'")
+            while not stop.is_set():
+                conn.execute("SELECT sum(n) FROM generate_series(1,20000) n").fetchone()
+                calls += 1
+                if calls == 2:
+                    started.set()
+        return calls
+
+    occupied = [Event() for _ in range(restricted.max_size)]
+    completed = []
+
+    async def worker(shutdown):
+        completed.extend(await asyncio.gather(*(asyncio.to_thread(run_queries, active) for active in occupied)))
+
+    config = replace(system.cfg)
+    config.set_services("ingest")
+    app = create_app(config, system.db)
+    # Install an unfamiliar query in an ordinary startup worker without a
+    # source label or a pool override. It must inherit restricted capacity.
+    app.state.service.skill_content.run = worker
+    with TestClient(app), ThreadPoolExecutor(max_workers=2) as executor:
+        try:
+            assert all(active.wait(5) for active in occupied)
+            # A report without a page header must queue behind the occupied slots.
+            report = executor.submit(browser, system, "GET", "response/hook-settings")
+            preview = executor.submit(browser, system, "POST", "settings/summary-reports/preview", {})
+            deadline = time.monotonic() + 3
+            while restricted.get_stats()["requests_waiting"] < 2:
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+            request = payload()
+            start = time.monotonic()
+            decision = check(system, request)
+            assert time.monotonic() - start < request["timeout_ms"] / 1000
+            assert decision["evaluated_decision"] == decision["returned_decision"] == "deny"
+            event, accepted = upload_receipt(system, request, "delivered", "deny")
+            assert accepted["accepted"] == 1
+            assert system.db.scalar("SELECT count(*) FROM events WHERE id=$1", event["id"]) == 1
+        finally:
+            stop.set()
+        assert report.result(timeout=5).status_code == 200
+        assert "report" in preview.result(timeout=5).json()
+    assert len(completed) == restricted.max_size and min(completed) >= 2
+
+
+def test_authenticated_mcp_and_background_work_share_two_active_queries(system):
+    from openaidr.server.store import database_workload
+    from test_dashboard_mcp import rpc, setup, token
+
+    policy(system, "deny")
+    configure(system, "enforce")
+    db = system.db
+    _, cfg, principal, registration, cookie, app = setup(db, "https://tenant.example.test", item=system.tenant)
+    key = int(new_id().replace("-", "")[-7:], 16)
+    ident = new_id()
+    db.execute("""INSERT INTO inventory_roots(id,tenant_id,sensor_id,source,root,platform,scope,status,collected_at)
+        VALUES($1,$2,$3,'test','/sample','linux','system','ok',now())""",
+        ident, system.tenant["id"], system.sensors["sensor"][0]["id"])
+    # Make the tool's real inventory SELECT CPU-bound until the test releases
+    # its latch. A separate shared advisory lock identifies its active backend.
+    with db.transaction() as conn:
+        conn.execute(f"""CREATE FUNCTION run_report_work() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock_shared({key}, 1);
+                WHILE NOT pg_try_advisory_xact_lock_shared({key}, 2) LOOP
+                    PERFORM sum(n) FROM generate_series(1,20000) n;
+                END LOOP;
+                RETURN true;
+            END $$""")
+        conn.execute("ALTER TABLE inventory_roots RENAME TO workload_inventory_roots")
+        conn.execute("CREATE VIEW inventory_roots AS SELECT * FROM workload_inventory_roots WHERE run_report_work()")
+
+    def active_queries():
+        return db.scalar("""SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+            WHERE l.locktype='advisory' AND l.classid=$1 AND l.objid=1 AND l.objsubid=2
+                AND l.granted AND a.state='active'""", key)
+
+    def background_report():
+        with database_workload(restricted=True):
+            return db.scalar("SELECT run_report_work()")
+
+    restricted = db.pools["restricted"]
+    cfg.set_services("ingest")
+    with TestClient(app, base_url=cfg.public_url, headers={auth.CSRF_HEADER: "1"}) as http, \
+            ThreadPoolExecutor(max_workers=4) as callers:
+        # Keep unrelated API jobs out of the measured workload.
+        cfg.set_services("api,ingest")
+        http.cookies.set(auth.cookie_name(secure=True), cookie)
+        access = token((db, cfg, principal, registration, http, app), scopes=("inventory:read",))
+        with db.transaction() as latch:
+            latch.execute("SELECT pg_advisory_xact_lock(%s,2)", (key,))
+            first_worker = callers.submit(background_report)
+            first_mcp = callers.submit(rpc, http, access, "tools/call", {}, "list_scan_roots")
+            deadline = time.monotonic() + 3
+            while active_queries() != 2:
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+            next_worker = callers.submit(background_report)
+            next_mcp = callers.submit(rpc, http, access, "tools/call", {}, "list_scan_roots")
+            while restricted.get_stats()["requests_waiting"] < 2:
+                assert active_queries() == 2 and time.monotonic() < deadline
+                time.sleep(0.005)
+            request = payload()
+            started = time.monotonic()
+            decision = check(system, request)
+            assert time.monotonic() - started < request["timeout_ms"] / 1000
+            assert decision["evaluated_decision"] == decision["returned_decision"] == "deny"
+            _, accepted = upload_receipt(system, request, "delivered", "deny")
+            assert accepted["accepted"] == 1 and active_queries() == 2
+        assert first_worker.result() and next_worker.result()
+        for result in (first_mcp.result(), next_mcp.result()):
+            assert result.status_code == 200, result.text
+            items = result.json()["result"]["structuredContent"]["data"]["items"]
+            assert [item["id"] for item in items] == [ident]
 
 
 def test_shadow_settings_permissions_versions_and_audit(system):

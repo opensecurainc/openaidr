@@ -17,7 +17,7 @@ from functools import partial
 import anyio
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
-from psycopg.errors import LockNotAvailable
+from psycopg.errors import LockNotAvailable, QueryCanceled
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, Response, RedirectResponse, PlainTextResponse, StreamingResponse
@@ -372,6 +372,10 @@ class Service:
             return error_response(exc.status, exc.message, content_type)
         except store.Conflict as exc:
             return error_response(409, str(exc), content_type)
+        except QueryCanceled:
+            result = error_response(503, "telemetry storage is temporarily unavailable", content_type)
+            result.headers["Retry-After"] = "1"
+            return result
         except Exception:
             log.exception("OTLP persistence failed")
             return error_response(
@@ -2580,7 +2584,7 @@ class Service:
             return response(
                 {"error": {"code": "conflict", "message": "already exists"}}, 409
             )
-        except (store.Busy, LockNotAvailable):
+        except (store.Busy, LockNotAvailable, QueryCanceled):
             result = response(
                 {
                     "error": {
@@ -2842,12 +2846,29 @@ def create_app(cfg, st, *, customer=False):
                     pass
 
     @asynccontextmanager
-    async def lifespan(app):
+    async def serve(app):
         if cfg.deletion_register_url:
             from .data_lifecycle import replay
             # Runs before any worker, listener readiness or external publication.
             await run_in_threadpool(partial(replay, st, cfg, restore=True))
         risk_stop = asyncio.Event()
+        stop_scopes = {}
+
+        def cancellable(work):
+            # Stop these jobs through an anyio scope, not Task.cancel(). A native
+            # cancel abandons a running worker thread, which then keeps using
+            # stores that shutdown closes. The scope waits for that thread unless
+            # the call opted into abandon_on_cancel, and still interrupts sleeps.
+            scope = anyio.CancelScope()
+
+            async def run():
+                with scope:
+                    return await work
+
+            running = asyncio.create_task(run())
+            stop_scopes[running] = scope
+            return running
+
         cleanup = AsyncExitStack()
         cleanup.callback(dashboard_mcp.close)
         intelligence = None
@@ -2935,9 +2956,9 @@ def create_app(cfg, st, *, customer=False):
                             "protocol_version": 4,
                         }
                         log.warning("Session investigation unavailable: initialization failed")
-            task = asyncio.create_task(source_job("Detection and maintenance", background(session_store, investigator_readiness)))
+            task = cancellable(source_job("Detection and maintenance", background(session_store, investigator_readiness)))
             investigator_task = (
-                asyncio.create_task(source_job("Session investigation", investigate(investigator, risk_stop, investigator_readiness)))
+                cancellable(source_job("Session investigation", investigate(investigator, risk_stop, investigator_readiness)))
                 if investigator else None
             )
             risk_task = (
@@ -2952,14 +2973,14 @@ def create_app(cfg, st, *, customer=False):
             from .osv import run as assess_inventory
 
             osv_task = (
-                asyncio.create_task(source_job("Inventory vulnerabilities", assess_inventory(st, risk_stop, cfg.tenant_id,
+                cancellable(source_job("Inventory vulnerabilities", assess_inventory(st, risk_stop, cfg.tenant_id,
                                                                                              intelligence=intelligence, customer=customer)))
                 if cfg.osv_assessment and cfg.enabled("detect") else None
             )
             from .inventory_history import run as record_inventory_history
 
             inventory_history_task = (
-                asyncio.create_task(source_job("Inventory attention history", record_inventory_history(st, risk_stop, cfg.tenant_id)))
+                cancellable(source_job("Inventory attention history", record_inventory_history(st, risk_stop, cfg.tenant_id)))
                 if cfg.osv_assessment and cfg.enabled("detect") else None
             )
             platform_tasks = []
@@ -2987,7 +3008,7 @@ def create_app(cfg, st, *, customer=False):
             )
             from .application_classifier import run as classify_applications
             classification_task = (
-                asyncio.create_task(source_job("Application classification", classify_applications(st, cfg, risk_stop, customer=customer)))
+                cancellable(source_job("Application classification", classify_applications(st, cfg, risk_stop, customer=customer)))
                 if cfg.application_classification and cfg.enabled("api") else None
             )
             telemetry_task = (
@@ -3012,9 +3033,9 @@ def create_app(cfg, st, *, customer=False):
                              if cfg.tenant_id and cfg.enabled("api") else None)
             from . import free_tier
             if enrollment is not None:
-                credit_task = asyncio.create_task(enrollment.run_configured(cfg, risk_stop))
+                credit_task = cancellable(enrollment.run_configured(cfg, risk_stop))
             elif not customer and free_tier.active(cfg):
-                credit_task = asyncio.create_task(free_tier.run(cfg, risk_stop))
+                credit_task = cancellable(free_tier.run(cfg, risk_stop))
             skill_content_task = asyncio.create_task(service.skill_content.run(risk_stop))
             upload_task = asyncio.create_task(service.uploads.run(risk_stop))
             async with AsyncExitStack() as stack:
@@ -3028,9 +3049,8 @@ def create_app(cfg, st, *, customer=False):
                 diagnostics_task, summary_report_task, feedback_task, *platform_tasks, overview_summary_task,
                 risk_activity_task, session_summary_task, classification_task, skill_content_task,
                 statistics_task, upload_task) if running]
-            for running in (task, credit_task, osv_task, inventory_history_task, classification_task, investigator_task):
-                if running:
-                    running.cancel()
+            for scope in stop_scopes.values():
+                scope.cancel()
             try:
                 await asyncio.gather(*tasks, return_exceptions=True)
             finally:
@@ -3044,6 +3064,22 @@ def create_app(cfg, st, *, customer=False):
                         finally:
                             service.link_checker = None
                             service.inline_guardrail = None
+
+    @asynccontextmanager
+    async def lifespan(app):
+        lifetime = serve(app)
+
+        async def shutdown(*exc_info):
+            with store.database_workload(restricted=True):
+                return await lifetime.__aexit__(*exc_info)
+
+        async with AsyncExitStack() as cleanup:
+            # Startup tasks inherit the budget. Restore the caller's choice
+            # before yielding because teardown may run in a different task.
+            with store.database_workload(restricted=True):
+                await lifetime.__aenter__()
+            cleanup.push_async_exit(shutdown)
+            yield
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.service = service
@@ -3142,7 +3178,16 @@ def create_app(cfg, st, *, customer=False):
                 raise
             return response({"error": {"code": "unavailable", "message": "MCP request interrupted"}}, 503)
         request.state.body = bytes(content)
-        with query_source(request_source(request.method, request.url.path, request.headers)):
+        path = request.url.path
+        # Reports can use POST to accept query parameters or build a preview.
+        console_request = request.method in ("GET", "HEAD", "POST") and path.startswith(("/api/v1/", "/admin/v1/"))
+        control = path.startswith(("/api/v1/me/approvals/", "/api/v1/auth/", "/admin/v1/auth/"))
+        restricted = (console_request and not control) or path in MCP_PATHS or path.startswith("/api/v1/mcp/")
+        dashboard = request.method == "GET" and path in (
+            "/api/v1/system/status", "/api/v1/overview/summary", "/api/v1/guardrail/active",
+        )
+        source = request_source(request.method, path, request.headers)
+        with store.database_workload(restricted=restricted, dashboard=dashboard), query_source(source):
             result = await call_next(request)
         result.headers["X-Request-Id"] = request_id
         if guarded:

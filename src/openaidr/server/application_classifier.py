@@ -7,6 +7,7 @@ from datetime import timedelta
 from functools import partial
 
 import httpx
+from psycopg.errors import LockNotAvailable, QueryCanceled
 from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 
@@ -21,9 +22,10 @@ from openaidr_api_client.validation.applications import (
 from . import application_review
 from openaidr_api_client.client import IntelligenceClient, Unavailable
 from .intelligence import selected_connection
-from .store import new_id, now
+from .store import Busy, new_id, now
 
 log = logging.getLogger(__name__)
+POLL_SECONDS = 10
 
 
 async def classify_remote(item, connection, call):
@@ -182,6 +184,13 @@ async def run_once(st, cfg, tenant, cooldowns=None, run_sync=run_in_threadpool, 
     return True
 
 
+async def _wait_for_poll(stop):
+    try:
+        await asyncio.wait_for(stop.wait(), timeout=POLL_SECONDS)
+    except TimeoutError:
+        pass
+
+
 async def _worker(st, cfg, stop, cooldowns, run_sync, *, customer=False):
     while not stop.is_set():
         worked = False
@@ -201,10 +210,7 @@ async def _worker(st, cfg, stop, cooldowns, run_sync, *, customer=False):
             log.warning("Application classification deferred")
         if worked:
             continue
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=10)
-        except TimeoutError:
-            pass
+        await _wait_for_poll(stop)
 
 
 async def run(st, cfg, stop, *, customer=False):
@@ -224,8 +230,14 @@ async def run(st, cfg, stop, *, customer=False):
         async with database_slots:
             return await run_in_threadpool(function, *args)
 
-    connection = await run_sync(selected_connection, cfg, st)
-    if connection is None:
+    while not stop.is_set():
+        try:
+            if await run_sync(selected_connection, cfg, st) is None:
+                return
+            break
+        except (Busy, LockNotAvailable, QueryCanceled):
+            await _wait_for_poll(stop)
+    else:
         return
     # Acquire service capacity before claiming two-minute leases.
     concurrency = min(cfg.application_classification_concurrency, 8)

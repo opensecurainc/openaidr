@@ -7,7 +7,7 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
@@ -40,7 +40,7 @@ def create_app(cfg, st):
 
 
 @pytest.fixture
-def system():
+def system(request):
     url = os.environ.get("OPENAIDR_TEST_DATABASE_URL")
     if not url:
         pytest.skip("OPENAIDR_TEST_DATABASE_URL is not set")
@@ -58,9 +58,10 @@ def system():
     cfg.set_services("all")
     app = create_app(cfg, st)
     try:
-        with TestClient(
+        client = TestClient(
             app, headers={"X-OpenAIDR-CSRF": "1", "Origin": cfg.public_url}
-        ) as client:
+        )
+        with closing(client) if getattr(request, "param", "") == "explicit_workers" else client:
             if PLATFORM_AVAILABLE:
                 assert (
                     client.post(
@@ -1200,6 +1201,9 @@ def test_database_diagnostics_collect_without_requests_and_stop_with_server(syst
         assert fresh["window_seconds"] == 0
 
 
+# Drive each worker explicitly so unrelated startup jobs cannot fill the top 20
+# query groups or run while this test deliberately breaks the observer.
+@pytest.mark.parametrize("system", ["explicit_workers"], indirect=True)
 def test_query_source_requests_workers_and_database_errors(system, monkeypatch):
     from openaidr.server import database_diagnostics as diagnostics
     from openaidr.server.query_sources import Source, current_source, query_source, source_job

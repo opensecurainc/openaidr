@@ -154,7 +154,9 @@ def main(argv=None):
             cfg.database_url,
             db_pool_size=cfg.db_pool_size,
             auth_pool_size=cfg.auth_pool_size,
+            restricted_pool_size=cfg.restricted_pool_size if args.command == "serve" else None,
             db_pool_timeout=cfg.db_pool_timeout,
+            db_statement_timeout_ms=cfg.db_statement_timeout_ms if args.command == "serve" else None,
         )
         try:
             if args.command == "migrate":

@@ -33,6 +33,8 @@ type DatabaseHealth = { status: "disabled"; message: string } | {
   } | null;
 };
 
+const poolLabels: Record<string, string> = { data: "Data", auth: "Authentication", restricted: "Reports and workers", dashboard: "Dashboard status" };
+
 function elapsed(seconds: number) {
   if (seconds > 0 && seconds < 1) return "<1 s";
   if (seconds < 60) return `${Math.floor(seconds)} s`;
@@ -113,7 +115,7 @@ export function DatabaseHealthPanel({ connection, connectionStale }: {
                   <tbody>
                     {health.pools.map((pool) => (
                       <tr key={pool.name}>
-                        <th scope="row" className="pt-1 text-left font-normal">{pool.name === "data" ? "Data" : "Authentication"}</th>
+                        <th scope="row" className="pt-1 text-left font-normal">{poolLabels[pool.name] ?? "Other"}</th>
                         <td className="number pt-1 pl-4 text-right">{number(Math.max(0, pool.size - pool.available))} / {number(pool.maximum)}</td>
                         <td className="number pt-1 pl-4 text-right">{number(pool.waiting)}</td>
                       </tr>
