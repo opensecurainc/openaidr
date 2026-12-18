@@ -35,25 +35,31 @@ def resolve(st, c, connection, digest):
 
     Capture has already locked and checked all current evidence authority. The
     key also binds the exact same session, owner, sensor and history identities.
-    Only a terminal retained report is copied, with its original scope intact.
+    Only a completed analysis is copied, with its original scope intact.
     """
     job, attempt, conn = c["job"], c["attempt"], c["conn"]
-    rows = st.many("""SELECT a.id,a.report,j.state AS job_state
+    rows = st.many("""SELECT a.id,a.report,a.state,j.state AS job_state
         FROM session_investigation_submissions b
         JOIN session_investigation_attempts a ON a.id=b.attempt_id AND a.tenant_id=b.tenant_id
         JOIN session_investigation_jobs j ON j.id=a.job_id AND j.tenant_id=a.tenant_id
-        WHERE b.tenant_id=$1 AND b.origin=$2 AND b.dedup_sha256=$3""",
+        WHERE b.tenant_id=$1 AND b.origin=$2 AND b.dedup_sha256=$3 AND NOT b.dedup_retired""",
         job["tenant_id"], connection.origin, digest, conn=conn)
     if not rows:
         return False
     source = rows[0]
-    if source["report"] is None or source["job_state"] not in ("completed", "inconclusive", "superseded"):
+    if source["job_state"] in ("queued", "running"):
         return True
-    state = "completed" if source["job_state"] == "completed" else "inconclusive"
+    if (source["job_state"] != "completed" or source["state"] != "completed"
+            or (source["report"] or {}).get("status") not in ("finding", "no_finding")):
+        # Keep the original binding and receipts. Release only the unique
+        # input slot, in the same transaction that captures the retry.
+        st.execute("""UPDATE session_investigation_submissions SET dedup_retired=true
+            WHERE tenant_id=$1 AND attempt_id=$2""", job["tenant_id"], source["id"], conn=conn)
+        return False
     result = Jsonb(dict(source_attempt_id=source["id"]))
     st.execute("""UPDATE session_investigation_attempts SET source_attempt_id=$2,state='released',
         report=$3,result=$4,completed_at=$5 WHERE id=$1 AND state='reserved' AND dispatched_at IS NULL""",
         attempt["id"], source["id"], Jsonb(source["report"]), result, c["now"], conn=conn)
-    st.execute("""UPDATE session_investigation_jobs SET state=$2,result=$3,completed_at=$4,
-        claim_token=NULL,lease_deadline=NULL WHERE id=$1""", job["id"], state, result, c["now"], conn=conn)
+    st.execute("""UPDATE session_investigation_jobs SET state='completed',result=$2,completed_at=$3,
+        claim_token=NULL,lease_deadline=NULL WHERE id=$1""", job["id"], result, c["now"], conn=conn)
     return True

@@ -1,7 +1,8 @@
 ALTER TABLE session_investigation_submissions ADD COLUMN dedup_sha256 text
     CHECK (dedup_sha256 ~ '^[a-f0-9]{64}$');
+ALTER TABLE session_investigation_submissions ADD COLUMN dedup_retired boolean NOT NULL DEFAULT false;
 CREATE UNIQUE INDEX investigation_submission_input
-    ON session_investigation_submissions(tenant_id,origin,dedup_sha256);
+    ON session_investigation_submissions(tenant_id,origin,dedup_sha256) WHERE NOT dedup_retired;
 
 CREATE FUNCTION preserve_investigation_input() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
