@@ -20,6 +20,7 @@ PUBLISHERS = 'findings,session_investigation_jobs,risk_cases,overview_summaries,
 LIFECYCLE_MIGRATIONS = {
     158: '0158_customer_data_lifecycle.sql',
     160: '0160_supply_chain_decisions.sql',
+    163: '0163_grok_build_hooks.sql',
     189: '0189_agent_price_catalog.sql',
     191: '0191_skill_labels.sql',
     192: '0192_skill_daily_summary.sql',
