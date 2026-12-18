@@ -8,11 +8,20 @@ from pathlib import Path
 
 import pytest
 
-from openaidr.sensor import bridge, hooks, integrations, local_runtime, removal, service
+from openaidr.sensor import bridge, hook_runtime, hooks, integrations, local_runtime, removal, service
 from openaidr.sensor.config import Config
 from openaidr.sensor.telemetry import settings
+from test_hook_apps import old_kiro_hook_file
 
 REAL_CODEX_PATHS = hooks.codex_paths
+
+
+def install_hook(path, agent, config_path):
+    if agent == "kiro":
+        old_kiro_hook_file(path, "/fake/openaidr-sensor", config_path)
+        hook_runtime.register(config_path, hook_runtime.directory(path, agent))
+    else:
+        hooks.install(path, "/fake/openaidr-sensor", agent, config_path=config_path)
 
 
 @pytest.fixture
@@ -20,7 +29,8 @@ def installation(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(hooks, "codex_config_path", lambda config=None: tmp_path / ".codex/config.toml")
-    monkeypatch.setattr(hooks, "settings_path", lambda agent="claude", config=None: tmp_path / (".claude/settings.json" if agent == "claude" else f".{agent}/hooks.json"))
+    paths = {"claude": ".claude/settings.json", "kiro": ".kiro/hooks/openaidr.json"}
+    monkeypatch.setattr(hooks, "settings_path", lambda agent="claude", config=None: tmp_path / paths.get(agent, f".{agent}/hooks.json"))
     monkeypatch.setattr(service.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(removal, "is_root", lambda: False)
     managed = tmp_path / "Library/Application Support/OpenAIDR"
@@ -35,7 +45,7 @@ def installation(tmp_path, monkeypatch):
         path.write_text('model = "original"\n' if agent == "codex" else '{"theme":"original"}')
     integrations.install(config)
     for agent in hooks.AGENTS:
-        hooks.install(hooks.settings_path(agent), "/fake/openaidr-sensor", agent, config_path=config.path)
+        install_hook(hooks.settings_path(agent), agent, config.path)
     config = Config.load(config.path)
     config["telemetry"]["disabled_agents"] = ["claude"]
     config.save()
@@ -228,9 +238,7 @@ def test_removal_stops_collection_restores_settings_and_retains_data(installatio
     queue = Path(config["data_dir"]) / "queued-private-records"
     queue.parent.mkdir(exist_ok=True)
     queue.write_text("retained records")
-    from openaidr.sensor import hook_runtime
-
-    health = [hook_runtime.directory(hooks.settings_path(agent)) for agent in hooks.AGENTS]
+    health = [hook_runtime.directory(hooks.settings_path(agent), agent) for agent in hooks.AGENTS]
     assert set(health) <= hook_runtime.registered_directories(config)
     for directory, agent in zip(health, hooks.AGENTS):
         directory.mkdir(exist_ok=True)
@@ -473,7 +481,7 @@ def test_removal_rejects_other_config_and_manual_sensor(installation, monkeypatc
 def test_removal_keeps_hooks_owned_by_a_different_sensor(installation, agent, unknown_event):
     config, _, _ = installation
     path = hooks.settings_path(agent)
-    hooks.install(path, "/fake/openaidr-sensor", agent, config_path=config.path.parent / "another.yaml")
+    install_hook(path, agent, config.path.parent / "another.yaml")
     key = "openaidr" if agent == "antigravity" else "hooks"
     if unknown_event:
         document = hooks.load_settings(path)
