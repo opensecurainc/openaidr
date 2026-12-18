@@ -554,6 +554,17 @@
         "tests/test_database_diagnostics.py",
         "tests/test_server_e2e.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "b307949431113d77f250d547e4cc9643dea18ade",
+      "source_base_commit": "6d2d51aa47661484bdff0b725b311ea8a4a89fca",
+      "target_base_commit": "b58287164715b82078f6f90fa38f06b4e9ef7b91",
+      "paths": [
+        "src/openaidr/server/telemetry_retention.py",
+        "tests/test_raw_retention.py",
+        "tests/test_telemetry_retention.py"
+      ]
     }
   ]
 }

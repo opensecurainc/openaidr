@@ -199,6 +199,8 @@ def test_fixed_age_keeps_younger_data_other_tenants_and_cleans_keys_after_restar
     other = st.bootstrap_tenant('Other', 'other')
     remote, _, _ = st.enroll_sensor({'enrollment_token': other['enrollment_token'], 'hostname': 'other'})
     foreign, _ = seed(st, remote, days + 2)
+    # Model unconfigured workspaces explicitly. New workspaces default to 30 days.
+    st.execute('DELETE FROM tenant_telemetry_retention WHERE tenant_id=ANY($1::uuid[])', [tenant, remote['tenant_id']])
     retention.tick(st, cfg)
     assert st.scalar('SELECT count(*) FROM events') == 3
     policy(st, tenant, cfg, str(days))
@@ -274,6 +276,50 @@ def test_missing_stale_wrong_or_shared_disk_never_deletes(database, tmp_path):
     cfg.telemetry_retention_disk_path = '/data'
     st.bootstrap_tenant('Other', 'other')
     retention.tick(st, cfg)
+    assert st.scalar('SELECT count(*) FROM events') == 1
+
+
+def test_pressure_cleanup_can_pass_a_busy_day_and_revisit_it(database, tmp_path):
+    st, sensor = database
+    tenant, path = sensor['tenant_id'], tmp_path / 'metrics.json'
+    cfg = config(st, tenant, str(path))
+    locked, day = seed(st, sensor, 32)
+    protected, _ = seed(st, sensor, 31, pending=True)
+    eligible, _ = seed(st, sensor, 30)
+    sample(path, 863)
+    policy(st, tenant, cfg, '90', cleanup_threshold_percent=70)
+    intents = []
+    register = SimpleNamespace(raw_deleted=lambda conn, tenant, day: intents.append(day))
+    leaf = 'events_' + tenant.replace('-', '') + '_' + day.strftime('%Y%m%d')
+    with st.transaction() as reader:
+        reader.execute(f'LOCK TABLE {leaf} IN ACCESS SHARE MODE')
+        retention.tick(st, cfg, authority=(register, None))
+        assert retention.get_settings(st, tenant, cfg)['status'] == 'busy'
+        assert max(intents) < day
+        retention.tick(st, cfg, authority=(register, None))
+        assert not st.scalar('SELECT EXISTS(SELECT 1 FROM events WHERE id=$1)', eligible)
+        assert st.scalar('SELECT count(*) FROM events WHERE id=ANY($1::uuid[])', [locked, protected]) == 2
+        assert day + timedelta(days=1) not in intents
+    advance_feedback(st, tenant)
+    sample(path, 850)
+    retention.tick(st, cfg)
+    assert not st.scalar('SELECT EXISTS(SELECT 1 FROM events WHERE id=$1)', locked)
+    assert st.scalar('SELECT EXISTS(SELECT 1 FROM events WHERE id=$1)', protected)
+
+
+def test_automatic_capacity_change_pauses_without_rearming(database, tmp_path):
+    st, sensor = database
+    tenant, path = sensor['tenant_id'], tmp_path / 'metrics.json'
+    cfg = config(st, tenant, str(path))
+    for age in (30, 20):
+        seed(st, sensor, age)
+    sample(path, 850)
+    policy(st, tenant, cfg, 'automatic')
+    retention.tick(st, cfg)
+    advance_feedback(st, tenant)
+    sample(path, 1800, total=2000)
+    retention.tick(st, cfg)
+    assert retention.get_settings(st, tenant, cfg)['status'] == 'disk_changed'
     assert st.scalar('SELECT count(*) FROM events') == 1
 
 

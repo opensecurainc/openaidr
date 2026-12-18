@@ -162,11 +162,11 @@ def _drop(st, tenant, day, conn, record=None):
     # Hosted upstream releases expose partition DDL through a reviewed helper
     # rather than granting schema ownership to the application role.
     if st.scalar("SELECT to_regprocedure('retire_telemetry_day(uuid,date,uuid)') IS NOT NULL", conn=conn):
-        if record:
-            record(tenant, day)
         previous = st.scalar('SELECT last_deleted_day FROM tenant_telemetry_retention WHERE tenant_id=$1', tenant, conn=conn)
         removed = st.scalar('SELECT retire_telemetry_day($1,$2,$3)', tenant, day, new_id(), conn=conn)
         if removed:
+            if record:
+                record(tenant, day)
             st.execute('UPDATE tenant_telemetry_retention SET last_deleted_day=GREATEST(last_deleted_day,$2::date,$3::date) WHERE tenant_id=$1',
                        tenant, previous, day, conn=conn)
         return removed
@@ -203,11 +203,21 @@ def _drop(st, tenant, day, conn, record=None):
                 OR f.next_evaluation_at IS NOT NULL OR COALESCE(f.settings_version,0)<>COALESCE(settings.version,0)
                 OR EXISTS(SELECT 1 FROM session_input_dirty WHERE registration_id=r.id)
                 OR NOT EXISTS(SELECT 1 FROM session_snapshots WHERE id=f.snapshot_id)))
-        OR EXISTS(SELECT 1 FROM events waiting WHERE waiting.tenant_id=$1
-            AND (waiting.risk->>'status'='pending' OR (waiting.received_at>=clock_timestamp()-interval '24 hours'
-                AND (waiting.risk IS NULL OR waiting.risk->>'status'='error')))
-            AND EXISTS(SELECT 1 FROM events old WHERE old.tenant_id=$1 AND old.storage_day=$2
-                AND old.session_id=waiting.session_id))''', tenant, day, conn=conn)
+        OR EXISTS(
+            -- Use the pending-risk and received-time indexes independently.
+            -- Probe the candidate day's session index once per waiting session.
+            WITH waiting_sessions AS (
+                SELECT session_id FROM events WHERE tenant_id=$1 AND session_id IS NOT NULL
+                    AND risk->>'status'='pending'
+                UNION
+                SELECT session_id FROM events WHERE tenant_id=$1 AND session_id IS NOT NULL
+                    AND received_at>=statement_timestamp()-interval '24 hours'
+                    AND (risk IS NULL OR risk->>'status'='error')
+            )
+            SELECT 1 FROM waiting_sessions w CROSS JOIN LATERAL (
+                SELECT 1 FROM events old WHERE old.tenant_id=$1 AND old.storage_day=$2
+                    AND old.session_id=w.session_id LIMIT 1
+            ) old_context)''', tenant, day, conn=conn)
     if pending:
         return False
     if record:
@@ -295,6 +305,7 @@ def _tick(st, cfg, record=None, *, drain_empty=False):
             if before is not None:
                 record(tenant, before.date() - timedelta(days=1))
         _cleanup_evidence(st, tenant)
+        day = None
         try:
             with st.transaction() as raw:
                 conn = _Budget(raw)
@@ -342,4 +353,12 @@ def _tick(st, cfg, record=None, *, drain_empty=False):
             # Roll back all DDL and bookkeeping together before recording delay.
             with st.transaction() as conn:
                 st.execute("SET LOCAL statement_timeout='1s'; SET LOCAL lock_timeout='100ms'", conn=conn)
+                if day is not None:
+                    # Resume after the attempted day, then wrap to revisit it.
+                    # A policy save or another committed pass owns the newer cursor.
+                    changed = st.execute('''UPDATE tenant_telemetry_retention SET scan_after_day=$2
+                        WHERE tenant_id=$1 AND version=$3 AND checked_at IS NOT DISTINCT FROM $4''',
+                        tenant, day, row['version'], row['checked_at'], conn=conn)
+                    if not changed:
+                        continue
                 _status(st, tenant, 'busy', conn)
