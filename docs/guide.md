@@ -367,6 +367,23 @@ Set `OPENAIDR_DB_STATEMENT_TIMEOUT_MS` to a positive number of milliseconds
 to change this limit. Shorter database limits take precedence. Migrations
 use a separate session with the database's own time limit.
 
+### PostgreSQL diagnostics
+
+For a database dedicated to one workspace, bind the server to that tenant
+and set `OPENAIDR_DATABASE_DIAGNOSTICS=true`. Restart the server. IT Admins
+can check **Administration > Server Health > PostgreSQL diagnostics**.
+Do not enable diagnostics on a shared database. Query totals require
+`pg_stat_statements`. Active queries, sampled callers and table scans work
+without that extension. Callers are sampled, so brief activity can be missed.
+
+Live samples cover five minutes and reset on restart. For history across
+restarts, set `OPENAIDR_DATABASE_WORKLOAD_HISTORY_PATH` to a writable,
+private SQLite file dedicated to this server. It stores up to seven days
+of completed five-minute intervals with query IDs, counters and cancellation
+sources. It omits SQL text and parameter values. The dashboard flags sustained
+changes over consecutive intervals. Statistics resets, gaps in collection
+and a change of database can interrupt comparisons.
+
 ## Build the app
 
 Build on the target operating system. Install Python 3.11+, Node.js 22+, pnpm
