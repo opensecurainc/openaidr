@@ -1,6 +1,10 @@
 """Dormant complete-job persistence, separate from authority and transport."""
 
 from contextlib import nullcontext
+from dataclasses import dataclass
+from functools import lru_cache
+from hashlib import sha256
+from weakref import ref
 import json
 from typing import Any
 
@@ -26,15 +30,60 @@ def bound_request(row, connection):
     """Check the persisted binding after resolving its origin's current key."""
     wire = _contracts()
     _connection(row["tenant_id"], connection)
+    return _decode(wire, row, connection.tenant_id, connection.origin)
+
+
+def _decode(wire, row, tenant, origin):
     request = json.loads(row["request"])
-    if (row["api_tenant_id"] != connection.tenant_id or row["origin"] != connection.origin
+    raw = row["request"].encode()
+    if (row["api_tenant_id"] != tenant or row["origin"] != origin
             or request.get("request_id") != row["attempt_id"]
-            or wire.canonical(request).decode() != row["request"]
-            or wire.digest(request) != row["request_sha256"]):
+            or wire.canonical(request) != raw
+            or sha256(raw).hexdigest() != row["request_sha256"]):
         raise ValueError("Investigation submission binding mismatch")
     wire.InvestigationCreate.model_validate(request)
     # Replays preserve omitted optional fields and the exact canonical input.
-    return json.loads(wire.canonical(request))
+    return request
+
+
+@dataclass(frozen=True)
+class PollBinding:
+    digest: str
+    deadline: float
+    rate: str | None
+    maximum: str | None
+    sources: tuple[str, ...]
+
+
+def _load(st, tenant, attempt_id, origin, digest, *, conn=None):
+    row = st.one("""SELECT attempt_id,api_tenant_id,origin,request_sha256,request
+        FROM session_investigation_submissions
+        WHERE tenant_id=$1 AND attempt_id=$2 AND request_sha256=$3""", tenant, attempt_id, digest, conn=conn)
+    return _decode(_contracts(), row, tenant, origin)
+
+
+def _binding(request, digest):
+    return PollBinding(digest, _contracts().stamp(request["deadline_at"]), request.get("expected_rate_version"),
+                       request.get("max_credits"),
+                       tuple(item["session_id"] for item in (request.get("history") or {}).get("sessions", [])))
+
+
+@lru_cache(maxsize=16)
+def _cached_binding(store_ref, tenant, attempt_id, origin, digest):
+    # Retain only validated metadata. The stored request and its hash are immutable.
+    request = _load(store_ref(), tenant, attempt_id, origin, digest)
+    return _binding(request, digest)
+
+
+def poll_binding(st, row, connection):
+    _connection(row["tenant_id"], connection)
+    if row["api_tenant_id"] != connection.tenant_id or row["origin"] != connection.origin:
+        raise ValueError("Investigation submission binding mismatch")
+    return _cached_binding(ref(st), row["tenant_id"], row["attempt_id"], row["origin"], row["request_sha256"])
+
+
+def load_request(st, row):
+    return _load(st, row["tenant_id"], row["attempt_id"], row["origin"], row["request_sha256"])
 
 
 def save(st, tenant, attempt_id, connection, request, *, conn):
@@ -48,12 +97,22 @@ def save(st, tenant, attempt_id, connection, request, *, conn):
     if conn is None:
         raise ValueError("Investigation admission requires a caller transaction")
     raw = wire.canonical(request)
+    request = validate_input(wire, attempt_id, raw)
+    return _save_validated(st, tenant, attempt_id, connection, request, raw, conn=conn)
+
+
+def validate_input(wire, attempt_id, raw):
     if len(raw) > wire.MAX_INPUT:
         raise ValueError("Investigation input exceeds the byte limit")
     request = json.loads(raw)
     wire.InvestigationCreate.model_validate(request)
     if request["request_id"] != attempt_id:
         raise ValueError("Investigation request identity mismatch")
+    return request
+
+
+def _save_validated(st, tenant, attempt_id, connection, request, raw, *, conn):
+    wire = _contracts()
     attempt = st.one("""SELECT a.*,j.protocol_version FROM session_investigation_attempts a
         JOIN session_investigation_jobs j ON j.id=a.job_id AND j.tenant_id=a.tenant_id
         WHERE a.id=$1 AND a.tenant_id=$2""", attempt_id, tenant, conn=conn)
@@ -68,20 +127,22 @@ def save(st, tenant, attempt_id, connection, request, *, conn):
                 or microcredits(request["max_credits"]) != attempt["reserved_credits_microcredits"]
                 or request.get("expected_rate_version") != attempt["credit_rate_version"]):
             raise ValueError("Investigation request differs from captured admission")
-    digest = wire.digest(request)
+    digest = sha256(raw).hexdigest()
+    text = raw.decode()
     st.execute("""INSERT INTO session_investigation_submissions
         (attempt_id,tenant_id,origin,api_tenant_id,request,request_sha256,create_started_at)
         VALUES($1,$2,$3,$2,$4,$5,NULL) ON CONFLICT DO NOTHING""",
-        attempt_id, tenant, connection.origin, raw.decode(), digest, conn=conn)
+        attempt_id, tenant, connection.origin, text, digest, conn=conn)
     row = st.one("""SELECT * FROM session_investigation_submissions
         WHERE attempt_id=$1 AND tenant_id=$2 FOR UPDATE""", attempt_id, tenant, conn=conn)
-    bound_request(row, connection)
-    if row["request_sha256"] != digest:
+    if row["origin"] != connection.origin or row["api_tenant_id"] != connection.tenant_id:
+        raise ValueError("Investigation submission binding mismatch")
+    if row["request_sha256"] != digest or row["request"] != text:
         raise ValueError("Investigation request identity was reused with different content")
     return row
 
 
-def record(st, tenant, attempt_id, connection, response, *, conn=None):
+def record(st, tenant, attempt_id, connection, response, *, conn=None, binding=None):
     """Atomically mirror observed status and authoritative customer billing.
 
     Return a validated response for separate authority/publication checks, or
@@ -105,11 +166,18 @@ def record(st, tenant, attempt_id, connection, response, *, conn=None):
     except (ValueError, TypeError, RecursionError):
         parsed = None
     with nullcontext(conn) if conn is not None else st.transaction() as conn:
-        row = st.one("""SELECT * FROM session_investigation_submissions
-            WHERE attempt_id=$1 AND tenant_id=$2 FOR UPDATE""", attempt_id, tenant, conn=conn)
-        request = bound_request(row, connection)
+        row = st.one("""SELECT remote_id,remote_status,origin,api_tenant_id,request_sha256
+            FROM session_investigation_submissions WHERE attempt_id=$1 AND tenant_id=$2 FOR UPDATE""",
+            attempt_id, tenant, conn=conn)
+        if row["origin"] != connection.origin or row["api_tenant_id"] != connection.tenant_id:
+            raise ValueError("Investigation submission binding mismatch")
+        if binding is None:
+            request = _load(st, tenant, attempt_id, connection.origin, row["request_sha256"], conn=conn)
+            binding = _binding(request, row["request_sha256"])
+        if binding.digest != row["request_sha256"]:
+            raise ValueError("Investigation submission binding mismatch")
         if (row["remote_id"] not in (None, attempt_id)
-                or wire.stamp(remote["deadline_at"]) != wire.stamp(request["deadline_at"])):
+                or wire.stamp(remote["deadline_at"]) != binding.deadline):
             raise ValueError("Investigation response binding mismatch")
         if row["remote_status"] in wire.TERMINAL:
             # Concurrent polls may arrive after a terminal observation. They
@@ -120,11 +188,11 @@ def record(st, tenant, attempt_id, connection, response, *, conn=None):
                 raise ValueError("Investigation terminal status changed")
         elif row["remote_status"] == "running" and remote["status"] == "queued":
             return None
-        expected = request.get("expected_rate_version")
+        expected = binding.rate
         if (remote["billing"]["state"] != "disabled" and expected is not None
                 and remote["billing"]["rate_version"] != expected):
             raise ValueError("Investigation receipt rate differs from captured admission")
-        maximum = request.get("max_credits") if remote["billing"]["state"] != "disabled" else None
+        maximum = binding.maximum if remote["billing"]["state"] != "disabled" else None
         service_billing.record(st, tenant, connection, remote["billing"], request_id=attempt_id,
                                service="investigations", conn=conn, max_credits=maximum)
         st.execute("""UPDATE session_investigation_submissions SET remote_id=$2,remote_status=$3,

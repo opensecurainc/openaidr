@@ -765,6 +765,18 @@
         "src/openaidr/server/session_investigator.py",
         "tests/test_investigation_storage.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "f3eb9f44b5001f4311fefbb606b24865651f7ac2",
+      "source_base_commit": "0f058f7917acf1633418fd96482300d35270e337",
+      "target_base_commit": "8a68b2c866887eb0e03f90126d8fa431ef2d6896",
+      "paths": [
+        "src/openaidr/server/investigation_evidence.py",
+        "src/openaidr/server/investigation_recovery.py",
+        "src/openaidr/server/investigation_submissions.py",
+        "tests/test_investigation_capture.py"
+      ]
     }
   ]
 }
