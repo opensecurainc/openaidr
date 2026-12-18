@@ -33,8 +33,8 @@ def report(st, tenant, data, actor):
             WHERE tenant_id=$1 AND id=$2 FOR SHARE""", tenant, session_id, conn=conn)
         session_id = session["id"]
         candidate = new_id()
-        case = st.one("""INSERT INTO risk_cases(id,tenant_id,kind,subject_key,identity_kind,product,opened_at)
-            VALUES($1,$2,'sessions',$3,'unknown',$4,clock_timestamp())
+        case = st.one("""INSERT INTO risk_cases(id,tenant_id,kind,subject_key,identity_kind,identity_pending,product,opened_at)
+            VALUES($1,$2,'sessions',$3,'unknown',true,$4,clock_timestamp())
             ON CONFLICT(tenant_id,kind,subject_key) WHERE outcome='review'
             DO UPDATE SET updated_at=risk_cases.updated_at RETURNING id,archived_at,version""",
             candidate, tenant, session["registration_id"] or session_id, session["product"], conn=conn)

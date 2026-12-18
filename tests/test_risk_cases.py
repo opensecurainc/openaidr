@@ -189,6 +189,8 @@ def test_missed_incident_reuses_open_case_and_preserves_routing_and_verdict_hist
 def test_missed_incident_concurrent_reports_share_case_and_later_jobs_attach(system):
     configure(system)
     value = captured(system)
+    system.db.execute("UPDATE events SET body=jsonb_set(body,'{host,hostname}',$2) WHERE session_id=$1",
+                      value.id, Jsonb("sample-host"))
     with ThreadPoolExecutor(4) as pool:
         results = list(pool.map(lambda n: missed(system, value.id, f"Report {n}"), range(4)))
     ids = {result["case"]["id"] for result in results}
@@ -196,8 +198,28 @@ def test_missed_incident_concurrent_reports_share_case_and_later_jobs_attach(sys
     assert system.db.scalar("SELECT count(*) FROM risk_case_missed_reports") == 4
     # A normal admitted investigation later uses the report's existing case.
     job = finalize(system, value)["routing"]["job_id"]
-    assert system.db.scalar("SELECT case_id FROM risk_case_jobs WHERE job_id=$1 AND kind='sessions'", job) == ids.pop()
+    case_id = ids.pop()
+    assert system.db.scalar("SELECT case_id FROM risk_case_jobs WHERE job_id=$1 AND kind='sessions'", job) == case_id
     assert system.db.scalar("SELECT count(*) FROM risk_cases WHERE kind='sessions'") == 1
+    current = cases(system, "/" + case_id)["case"]
+    assert (current["identity_kind"], current["reported_user"], current["hostname"]) == (
+        "os_user", "reported-user", "sample-host")
+    assert cases(system, "?q=sample-host")["groups"]["sessions"]["total"] == 1
+
+    # Only the first investigation replaces the empty identity. A different
+    # reported user on later evidence must still make the case unattributed.
+    later = deepcopy(value.events[0])
+    later["id"] = new_id()
+    later["evidence"]["observation_id"] = later["id"]
+    later["evidence"]["logical_id"] = new_id()
+    system.db.ingest_batch(value.sensor, [later])
+    system.db.execute("UPDATE events SET body=jsonb_set(body,'{host,user}',$2),risk=$3 WHERE id=$1",
+                      later["id"], Jsonb("another-user"), Jsonb({"status": "scored", "score": 99}))
+    next_job = finalize(system, value)["routing"]["job_id"]
+    assert next_job != job
+    assert system.db.scalar("SELECT case_id FROM risk_case_jobs WHERE job_id=$1 AND kind='sessions'", next_job) == case_id
+    current = cases(system, "/" + case_id)["case"]
+    assert (current["identity_kind"], current["reported_user"]) == ("mixed", "")
 
 
 def test_missed_incident_managed_session_uses_registration_subject(system):
