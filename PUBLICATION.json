@@ -777,6 +777,15 @@
         "src/openaidr/server/investigation_submissions.py",
         "tests/test_investigation_capture.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "fa9fb1753f8c6d524ed512921c9c40980622170e",
+      "source_base_commit": "520397ccb640a4ba60d003c09c2e1a3fcee7e4b5",
+      "target_base_commit": "43a77263f0b3d53826796fa89a81f66fa17d572f",
+      "paths": [
+        "apps/dashboard/tests/design.spec.ts"
+      ]
     }
   ]
 }
