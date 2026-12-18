@@ -59,12 +59,13 @@ def test_skill_history_dates_gaps_retention_and_access(inventory):
     assert client.get(endpoint).json() == {"days": expected}
     st.execute("""INSERT INTO skill_daily_summary (tenant_id,day,scanned,need_action,recorded_at)
         SELECT $1, $2::date - age, 4, 3, ($2::date - age)::timestamp AT TIME ZONE 'UTC'
-        FROM unnest(ARRAY[2,29,30,400,401]) AS age""", tenant, today)
+        FROM unnest(ARRAY[2,29,30,399,400,401]) AS age""", tenant, today)
     skill_history.tick(st, tenant)
     for offset in (2, 29):
         expected[-1 - offset].update(scanned=4, need_action=3)
     expected[-1].update(scanned=0, need_action=0)
     assert st.scalar("SELECT min(day) FROM skill_daily_summary WHERE tenant_id=$1", tenant) == today - timedelta(days=400)
+    assert st.scalar("SELECT count(*) FROM skill_daily_summary WHERE tenant_id=$1", tenant) == 6
     for role in ("it_admin", "security_analyst", "security_leadership"):
         st.execute("UPDATE tenant_users SET roles=$2 WHERE tenant_id=$1", tenant, [role])
         reply = client.get(endpoint)

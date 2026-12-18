@@ -8,6 +8,7 @@ log = logging.getLogger(__name__)
 
 
 def tick(st, tenant=""):
+    """Record today and remove observations more than 400 UTC days old."""
     tenants = st.many("SELECT id FROM tenants WHERE $1::uuid IS NULL OR id=$1::uuid", tenant or None)
     for row in tenants:
         try:
