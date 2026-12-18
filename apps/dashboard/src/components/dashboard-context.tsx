@@ -107,9 +107,13 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
     if (!user || !sessionRenewal) return;
     let active: AbortController | null = null;
     let lastRenewed = 0;
+    let missed = false;
+    let stopped = false;
     const interval = 15 * 60 * 1000;
     function renew() {
-      if (document.hidden || active || Date.now() - lastRenewed < interval) return;
+      // A check that arrives during a renewal runs when it finishes, so the cadence does not slip a full interval.
+      if (active) { missed = true; return; }
+      if (document.hidden || Date.now() - lastRenewed < interval) return;
       const controller = new AbortController();
       const startedAt = Date.now();
       active = controller;
@@ -118,6 +122,7 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
         .catch((error) => {
           if (controller.signal.aborted) return;
           if (error instanceof APIError && [401, 403].includes(error.status)) {
+            stopped = true;
             identityGeneration.current++;
             resourceCache.clear();
             setUser(null);
@@ -125,12 +130,16 @@ export function DashboardProvider({ children }: { children: React.ReactNode }) {
             router.replace("/login");
           }
         })
-        .finally(() => { active = null; });
+        .finally(() => {
+          active = null;
+          if (missed && !stopped) { missed = false; renew(); }
+        });
     }
     const timer = setInterval(renew, interval);
     document.addEventListener("visibilitychange", renew);
     renew();
     return () => {
+      stopped = true;
       clearInterval(timer);
       document.removeEventListener("visibilitychange", renew);
       active?.abort();

@@ -810,6 +810,30 @@ for (const width of [1440, 390]) {
   });
 }
 
+test("a visibility check during a failed session renewal is retried once", async ({ page }) => {
+  const state = await inventoryApi(page);
+  state.renewal = true;
+  let finish!: () => void;
+  const held = new Promise<void>((resolve) => { finish = resolve; });
+  let calls = 0;
+  await page.route("**/api/v1/auth/renew", async (route) => {
+    if (++calls === 1) {
+      await held;
+      return route.fulfill({ status: 503, json: { error: { message: "temporarily unavailable" } } });
+    }
+    return route.fulfill({ status: 204 });
+  });
+  await page.goto("/ai-inventory");
+  await expect.poll(() => calls).toBe(1);
+  await page.evaluate(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(calls).toBe(1);
+  finish();
+  await expect.poll(() => calls, { timeout: 4000 }).toBe(2);
+});
+
 test("pending decisions cannot leak across an expired session or continue a bulk write", async ({ page }) => {
   const state = await inventoryApi(page);
   state.items.find(app => app.id === "opencode")!.assessment!.risk!.score = 40;

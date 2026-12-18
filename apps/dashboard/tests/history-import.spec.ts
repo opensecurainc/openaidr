@@ -271,7 +271,7 @@ test("unexpected responses show errors without breaking Settings", async ({ page
     .toContainText("The server returned an invalid history import setting.");
   await expect(page.getByRole("region", { name: "History import progress", exact: true }).getByRole("alert"))
     .toContainText("The server returned invalid history import progress.");
-  await expect(page.getByRole("region", { name: "Telemetry retention", exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Raw data retention", exact: true })).toBeVisible();
 });
 
 test("progress explains when no sensor reports history", async ({ page }) => {
