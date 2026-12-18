@@ -180,7 +180,9 @@ test("case pages are limited to Security Analysts", async ({ page }) => {
   await expect(page.getByText(titles[0])).toHaveCount(0);
   expect(caseReads).toEqual([]);
   await page.unroute("**/api/v1/auth/me", restricted);
+  const detail = page.waitForRequest("**/api/v1/risk-cases/sessions-0**");
   await page.goto("/security-cases/sessions-0");
+  expect((await detail).headers()["x-openaidr-page"]).toBe("/security-cases/:id");
   await expect(casePage(page).getByRole("heading", { name: titles[0], exact: true })).toBeVisible();
 });
 
@@ -391,6 +393,9 @@ test("Security Cases filters session queues, searches, pages, and refreshes", as
   // Old /user-risk bookmarks redirect to the new route and keep their query string.
   await page.goto("/user-risk?view=findings");
   await expect(page).toHaveURL(/\/security-cases\?view=findings$/);
+  await expect(page.getByRole("heading", { name: "Findings by reported user" })).toBeVisible();
+  await page.getByRole("link", { name: "Back to Security Cases" }).click();
+  await expect(page.getByRole("link", { name: "Findings by user" })).toHaveAttribute("href", "/security-cases?view=findings");
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Security Cases");
   await expect(page.getByText("Review flagged agent activity, investigations, and analyst decisions.")).toBeVisible();
   // Findings are not cases; the full open findings list stays reachable from here.

@@ -92,6 +92,25 @@ async function mockUserInvestigation(page: Page) {
   return requests;
 }
 
+test("a user-risk bookmark still links from user totals to the correct device findings", async ({ page }) => {
+  await mockUserInvestigation(page);
+  const sensor = sensorFor("alice");
+  await page.route("**/api/v1/user-risk?group=identity", route => route.fulfill({ json: {
+    total_findings: 1, items: [{
+      user: "alice", kind: "os_user", sensor_id: sensor, hosts: ["alice-laptop"], users: ["alice"], accounts: [],
+      total: 1, openTotal: 1, open: { critical: 1, high: 0, medium: 0, low: 0, info: 0 },
+    }],
+  } }));
+  await page.goto("/user-risk?view=findings");
+  const link = page.getByRole("link", { name: /View 1 critical findings for .*alice/ });
+  await expect(link).toHaveAttribute("href",
+    `/security-cases/findings?account=&username=alice&sensor_id=${sensor}&severity=critical&status=active`);
+  const findings = page.waitForRequest("**/api/v1/findings?**");
+  await link.click();
+  expect((await findings).headers()["x-openaidr-page"]).toBe("/security-cases/findings");
+  await expect(page.getByRole("button", { name: "Upload to jev.example", exact: true })).toBeVisible();
+});
+
 test("finding details reject a partial response or an unrelated finding and allow a retry", async ({ page }) => {
   await mockUserInvestigation(page);
   const id = investigationId(1);

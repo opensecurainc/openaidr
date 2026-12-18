@@ -699,6 +699,7 @@ export function UserRiskPage() {
   if (!user) return <LoadingState label="Checking access…" />;
   return (
     <div className="space-y-4">
+      <Button asChild variant="outline" size="sm"><Link href={SECURITY_CASES_PATH}><ArrowLeft />Back to Security Cases</Link></Button>
       <PageNotice title="Findings grouped by reported identity" collapsible>
         <p>
           Findings are grouped by the account the agent reported being logged in

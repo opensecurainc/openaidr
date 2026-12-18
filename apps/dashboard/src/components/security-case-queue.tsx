@@ -1,6 +1,7 @@
 "use client";
 
-import { SECURITY_FINDINGS_PATH } from "@/lib/navigation";
+import { SECURITY_CASES_PATH, SECURITY_FINDINGS_PATH } from "@/lib/navigation";
+import { UserRiskPage } from "@/components/security-pages";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Fragment, useEffect, useRef, useState } from "react";
@@ -88,10 +89,14 @@ function QueueChildren({ path, title, revision, severity, open }: { path: string
 }
 
 export function SecurityCaseQueue() {
+  const url = useSearchParams();
+  return url.get("view") === "findings" ? <UserRiskPage /> : <CaseQueue url={url} />;
+}
+
+function CaseQueue({ url }: { url: ReturnType<typeof useSearchParams> }) {
   const { user } = useDashboard();
   const router = useRouter();
   const pathname = usePathname();
-  const url = useSearchParams();
   // Queue position lives in the URL so returning from a case page restores it.
   const [queue, setQueue] = useState<Queue>(() => queues.find((item) => item === url.get("queue")) ?? "attention");
   const [search, setSearch] = useState(() => url.get("q") ?? "");
@@ -173,6 +178,7 @@ export function SecurityCaseQueue() {
       {queue === "closed" && <Button variant="outline" size="responsive" aria-pressed={archived} onClick={() => { setArchived(!archived); setOffset(0); setExpanded(null); }}>{archived ? "Show closed cases" : "Archived cases"}</Button>}
       {(queue === "attention" || queue === "investigating") && Boolean(page?.total) && <Button variant="outline" size="responsive" disabled={saving || resource.loading} onClick={() => void archiveIncomplete()}><Archive />Archive incomplete</Button>}
       <Button asChild variant="outline" size="responsive"><Link href={`${SECURITY_FINDINGS_PATH}?status=active`}>All findings</Link></Button>
+      <Button asChild variant="outline" size="responsive"><Link href={`${SECURITY_CASES_PATH}?view=findings`}>Findings by user</Link></Button>
       <Button ref={refreshButton} variant="ghost" size="icon" aria-label="Refresh cases" disabled={resource.loading || saving} onClick={reload}><RefreshCw /></Button>
     </div>
     {unsupported && <PageNotice title="Unsupported backend">Security Cases requires GET /risk-cases/queue. Deploy the queue API (B4), then refresh this page. {data ? "Previously loaded counts are stale." : "Case counts are unavailable."}</PageNotice>}

@@ -444,6 +444,7 @@ export async function apiResponse(
   if (typeof window !== "undefined") {
     const page = window.location.pathname.replace(/^\/sessions\/[^/]+$/, "/sessions/:id")
       .replace(/^\/detections\/reports\/[^/]+$/, "/detections/reports/:id")
+      .replace(/^\/security-cases\/(?!findings$)[^/]+$/, "/security-cases/:id")
       .replace(/^\/gateways\/(instances|requests)\/[^/]+$/, "/gateways/$1/:id");
     headers.set("X-OpenAIDR-Page", page.slice(0, 200));
     if (sourceCard) headers.set("X-OpenAIDR-Card", sourceCard);

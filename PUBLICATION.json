@@ -1331,6 +1331,7 @@
         "apps/dashboard/src/lib/use-resource.ts",
         "apps/dashboard/tests/app-inventory.spec.ts",
         "apps/dashboard/tests/benchmark-removal.spec.ts",
+        "apps/dashboard/tests/dashboard-mcp.spec.ts",
         "apps/dashboard/tests/demo-fixture.ts",
         "apps/dashboard/tests/demo.spec.ts",
         "apps/dashboard/tests/design.spec.ts",

@@ -95,7 +95,7 @@ test("proposal review preserves the exact policy and uses its immutable digest",
   expect(posted).toBeUndefined();
   await noOverflow(page);
   await page.getByRole("button", { name: "Approve and apply once" }).click();
-  await expect(page.getByRole("status")).toHaveText("This proposal is applied.");
+  await expect(page.getByRole("status").filter({ hasText: "This proposal is applied." })).toHaveText("This proposal is applied.");
   expect(posted).toEqual({ decision: "approve", digest: proposal.digest });
   await expect(page.getByRole("button", { name: "Approve and apply once" })).toHaveCount(0);
 });
