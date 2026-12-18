@@ -109,7 +109,7 @@ def cache_key(config):
         return None
 
 
-def historical_quote(catalog):
+def historical_quote(catalog, *, estimate_before=0):
     """Snapshot the local catalog for a consistent batch of per-request quotes."""
     checked, revision, legacy = catalog.checked, catalog.revision, catalog.legacy
     rates = dict(catalog.other_models)
@@ -128,7 +128,10 @@ def historical_quote(catalog):
         prices = current.get(price_id)
         price_date = legacy["checked"] if offline else checked
         if revision and not offline:
-            record = rates_at(rows, history, price_id, when, revision)
+            # The desktop may compare older requests to its first direct
+            # snapshot. Never bridge gaps between dated observations or use
+            # a model added later. Workspace delivery uses the request time.
+            record = rates_at(rows, history, price_id, max(when, estimate_before), revision)
             if record is None or tier == "unknown_original":
                 return None, None
             price_date, prices, _ = record
@@ -163,7 +166,9 @@ def configure(db, config, tables):
     db.execute("DROP VIEW IF EXISTS temp.display_price_inputs")
     if not (catalog.rows or catalog.other_models) or "usage_tokens" not in tables:
         return False
-    quote = historical_quote(catalog)
+    initial = catalog.initial_fallback
+    quote = historical_quote(catalog, estimate_before=initial)
+    db.create_function("initial_price_time", 0, lambda: initial, deterministic=True)
     db.create_function("display_price", 10, lambda *args: quote(*args)[0], deterministic=True)
     has_inputs = "usage_price_inputs" in tables
     has_receipts = "usage_recovered" in tables
@@ -214,12 +219,12 @@ def configure(db, config, tables):
 def groups(db, since, until, bucket, params, slot, hourly):
     rows = db.execute(f"""
         WITH quotes AS MATERIALIZED (
-            SELECT {bucket} AS bucket,model,effort,application,compacted{slot},
+            SELECT {bucket} AS bucket,model,effort,application,compacted{slot},happened_at,
                 display_price(model,application,happened_at,tier,cached,incoming,outgoing,written,retention,hour_writes) AS cost
             FROM display_price_inputs u WHERE happened_at>=? AND happened_at<? {'AND compacted=0' if hourly else ''}
         )
         SELECT bucket,model,effort,application,compacted,{('hour_bucket,' if slot else '')}
-            count(cost) AS estimated_calls,sum(cost) AS cost_usd
+            count(cost) AS estimated_calls,sum(happened_at < initial_price_time()) AS pre_catalog_calls,sum(cost) AS cost_usd
         FROM quotes WHERE cost IS NOT NULL GROUP BY bucket,model,effort,application,compacted{',hour_bucket' if slot else ''}
     """, (*params, since, until))
     return [dict(row, calls=0, priced_calls=row["estimated_calls"], tokens=0,

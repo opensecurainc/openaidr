@@ -1766,6 +1766,67 @@ def test_sensor_uses_pinned_litellm_prices_only_on_mirror_401(tmp_path, monkeypa
         telemetry.close()
 
 
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_initial_litellm_snapshot_estimates_earlier_usage_only_on_device(tmp_path, monkeypatch, upgrade):
+    from openaidr.sensor import model_pricing, usage_estimates
+
+    cfg = config(tmp_path)
+    now = datetime.now(timezone.utc)
+    when, start = now - timedelta(days=4), now - timedelta(hours=2)
+    exact = "gpt-6.3-astra"
+    neon = "gemini/gemini-4-neon"
+    rate = dict(mode="chat", litellm_provider="openai", input_cost_per_token=.001,
+                cache_read_input_token_cost=.0001, output_cost_per_token=.002)
+    prices = {exact: rate, neon: dict(rate, litellm_provider="gemini")}
+    commit = {"sha": "a" * 40, "commit": {"committer": {"date": start.isoformat()}}}
+    replies = iter([httpx.Response(401), httpx.Response(200, json=[commit]), httpx.Response(200, json=prices)])
+    monkeypatch.setattr(model_pricing.network_proxy, "transport_options",
+                        lambda *_: {"transport": httpx.MockTransport(lambda _: next(replies))})
+    queue = ExportQueue(Path(cfg["data_dir"]) / "telemetry.sqlite3", usage_scope=usage.identity(cfg))
+    cache = model_pricing.Catalog(cfg)
+    reader = usage.UsageReader()
+    try:
+        # Input is inclusive of cache reads only for the Codex request.
+        def request(agent, model, **extra):
+            attrs = dict(model=model, input_token_count=1000 if agent == "codex" else 100, cached_token_count=900,
+                         output_token_count=200, cache_write_token_count=0, **extra)
+            return usage_import.event(agent, model + str(extra), when, attrs, "medium", cache)
+
+        calls = [request("codex", exact), request("opencode", exact),
+                 request("antigravity", "gemini-4-neon-high"), request("antigravity", "gemini-4-neon-low"),
+                 request("opencode", "gemini-4-neon-high"), request("codex", exact, service_tier="custom"),
+                 request("codex", exact, cost_usd=0), request("codex", exact, cost_usd=1.25)]
+        with queue.db:
+            usage.record_calls(queue.db, usage.identity(cfg), calls)
+        assert usage.overview(cfg, 30, reader)["summary"]["priced_calls"] == 2
+        cache.refresh()
+        if upgrade:
+            old_cache = json.loads(cache.path.read_bytes())
+            old_cache.pop("initial_fallback", None)
+            cache.path.write_text(json.dumps(old_cache))
+        report = usage.overview(cfg, 30, reader)
+        summary = report["summary"]
+        assert (summary["calls"], summary["priced_calls"], summary["estimated_calls"]) == (8, 6, 4)
+        assert summary["pre_catalog_calls"] == 4
+        assert summary["cost_usd"] == pytest.approx(1.25 + 4 * .59)
+        assert sum(v.get("pre_catalog_calls", 0) for v in report["series"]) == 4
+        for field in ("breakdown", "by_model", "by_reasoning_effort"):
+            assert sum(v.get("pre_catalog_calls", 0) for v in report[field]) == 4
+        # Workspace delivery and the stored ledger require historically valid quotes.
+        offline = model_pricing.Catalog(cfg)
+        assert offline.quote(exact, "", (100, 900, 0, 200), {}, when) is NotImplemented
+        assert usage_estimates.historical_quote(offline)(
+            "gemini-4-neon-low", "antigravity", when.timestamp(), "", 900, 100, 200, 0, "", 0) == (None, None)
+        assert queue.db.execute("SELECT count(cost_usd) FROM usage_calls").fetchone()[0] == 2
+        with queue.db:
+            usage._compact(queue.db, now.timestamp(), 50)
+        assert read(cfg)["summary"] == pytest.approx(summary)
+        assert queue.db.execute("SELECT sum(priced_calls) FROM usage_rollups").fetchone()[0] == 2
+    finally:
+        reader.close()
+        queue.close()
+
+
 def test_litellm_fallback_preserves_pre_mirror_display_estimates(tmp_path, monkeypatch):
     from openaidr.sensor import model_pricing
 
@@ -1823,10 +1884,19 @@ def test_litellm_refresh_keeps_unchanged_rates_between_commits(tmp_path, clock, 
     clock.current += timedelta(hours=23)
     revision = "b" * 40
     feed["changing"] = dict(row, input_cost_per_token=.003)
+    feed["added"] = row
     catalog.refresh()
     quote = usage_estimates.historical_quote(model_pricing.Catalog(cfg))
     for model in ("stable", "other"):
         assert quote(model, "codex", between.timestamp(), "default", 0, 1, 0, 0, "", 0)[0] == .001
+    # The first download remains the comparison point across refreshes. A later
+    # change, newly listed model or incomplete pricing inputs cannot fill gaps.
+    first = catalog.initial_fallback
+    display = usage_estimates.historical_quote(catalog, estimate_before=first)
+    assert display("changing", "codex", first - 1, "default", 0, 1, 0, 0, "", 0) == (.001, first)
+    assert display("changing", "codex", first - 1, "unknown_original", 0, 1, 0, 0, "", 0) == (None, None)
+    assert display("changing", "codex", between.timestamp(), "default", 0, 1, 0, 0, "", 0) == (None, None)
+    assert display("added", "codex", first - 1, "default", 0, 1, 0, 0, "", 0) == (None, None)
     assert catalog.quote("changing", "", (1, 0, 0, 0), {}, between) is NotImplemented
     assert float(catalog.quote("changing", "", (1, 0, 0, 0), {}, clock.current)) == .003
 

@@ -106,6 +106,7 @@ class Catalog:
         self.history = {}
         self.other_history = {}
         self.legacy = None
+        self.initial_fallback = 0
         self.etag = ""
         self.checked = 0
         self.missing = set()
@@ -140,6 +141,15 @@ class Catalog:
                     legacy["rates"] = {k: token_rates(v) for k, v in legacy["rates"].items()}
                 self.history = self._restore_history(cached.get("history", {}), published)
                 self.other_history = self._restore_history(cached.get("other_history", {}), published)
+                initial = cached.get("initial_fallback", 0)
+                if "initial_fallback" not in cached and not (etag or legacy or self.history or self.other_history):
+                    # Older direct downloads have one file date for the entire
+                    # initial snapshot and no mirror ETag.
+                    dates = {start for start, _ in rows.values()} | set(effective.values())
+                    if len(dates) == 1:
+                        initial = dates.pop()
+                if type(initial) in (float, int) and 0 < initial <= published and not legacy:
+                    self.initial_fallback = initial
                 self.legacy = legacy
                 self.published, self.revision, self.other_effective = published, revision, effective
                 self.etag = etag
@@ -214,6 +224,7 @@ class Catalog:
             raise
         history, other_history = previous.history, previous.other_history
         legacy = previous.legacy
+        initial = previous.initial_fallback
         if snapshot is None:
             rows, others = previous.rows, previous.other_models
             revision, effective, published = previous.revision, previous.other_effective, previous.published
@@ -223,6 +234,11 @@ class Catalog:
             revision, effective = snapshot.revision, snapshot.other_effective
             if fallback_start is None:
                 legacy = None
+                initial = 0
+            elif not previous.rows:
+                # The direct file dates its last edit, not each model's price.
+                # Keep the first snapshot as a display-only comparison point.
+                initial = fallback_start
             elif previous.rows and not previous.revision:
                 # Old offline caches have no dated intervals. Keep their display
                 # estimates separate from the new, versioned price evidence.
@@ -244,7 +260,7 @@ class Catalog:
         notice = Path(__file__).with_name("litellm-LICENSE.txt").read_text(encoding="utf-8")
         cached = dict(license=notice, checked=now, etag=etag, models=rows, other_models=others,
                       upstream_commit=revision, other_effective=effective, published_at=published,
-                      history=history, other_history=other_history)
+                      history=history, other_history=other_history, initial_fallback=initial)
         if legacy and now - 31 * DAY < legacy["until"]:
             cached["legacy"] = legacy
         with configuration_lock(self.path):
@@ -258,6 +274,7 @@ class Catalog:
                 self.revision, self.other_effective, self.published = committed.revision, committed.other_effective, committed.published
                 self.history, self.other_history = committed.history, committed.other_history
                 self.legacy = committed.legacy
+                self.initial_fallback = committed.initial_fallback
 
     def run(self, stop, paused):
         while not stop.is_set():

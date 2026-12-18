@@ -1,6 +1,6 @@
 import { agentIcon } from '../../../packages/ui/agent-icons/index.js';
 
-type Counts = {tokens:number; calls:number; priced_calls:number; estimated_calls?:number; cost_usd:number|null;
+type Counts = {tokens:number; calls:number; priced_calls:number; estimated_calls?:number; pre_catalog_calls?:number; cost_usd:number|null;
   cached_input_tokens?:number; uncached_input_tokens?:number; output_tokens?:number; unclassified_tokens?:number};
 type Row = Counts & {name:string};
 type Breakdown = Counts & {application:string; model:string; reasoning_effort:string};
@@ -375,9 +375,10 @@ export function initUsage(request:(action:string, params?:Record<string,unknown>
       if (recovery.unreconciled_records) recoveryNotes.push('Some older history could not be updated.');
       if (recovery.pending_files) recoveryNotes.push('Waiting for history files to finish writing.');
     }
-    const {calls, priced_calls:priced, estimated_calls:estimated = 0} = data.summary;
+    const {calls, priced_calls:priced, estimated_calls:estimated = 0, pre_catalog_calls:earlier = 0} = data.summary;
     const coverage = [
-      estimated ? `${estimated.toLocaleString('en-US')} ${estimated === 1 ? 'call' : 'calls'} estimated from cached rates.` : '',
+      earlier ? `${earlier.toLocaleString('en-US')} of ${estimated.toLocaleString('en-US')} estimates use the first cached rates.`
+        : estimated ? `${estimated.toLocaleString('en-US')} ${estimated === 1 ? 'call' : 'calls'} estimated from cached rates.` : '',
       priced < calls ? `Cost covers ${priced.toLocaleString('en-US')} of ${calls.toLocaleString('en-US')} calls.` : '',
       tokens && data.summary.unclassified_tokens ? `${tokenLabel(data.summary.unclassified_tokens)} tokens without a cached and uncached split are not charted.` : '',
     ].filter(Boolean).join(' ');
@@ -385,6 +386,7 @@ export function initUsage(request:(action:string, params?:Record<string,unknown>
     node('coverage').hidden = !coverage;
     const pricingNotes = [
       estimated ? 'Cached model rates estimate calls without a recorded cost. Older pricing caches may assume standard service. Older input totals can include cache writes at the input rate.' : '',
+      earlier ? 'Earlier calls use the first cached rates. Historical prices may differ.' : '',
       costCoverage(data.summary),
       data.breakdown?.some(row => row.application === 'unknown')
         ? 'Unattributed usage has no recorded app identity. Older sensor versions did not retain it.' : '',

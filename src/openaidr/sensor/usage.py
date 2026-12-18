@@ -482,8 +482,10 @@ def overview(config, days, reader=None):
                 for field in ("calls", "priced_calls", "tokens", "cached_input_tokens",
                               "uncached_input_tokens", "output_tokens", "unclassified_tokens"):
                     target[field] += row[field]
-                if isinstance(row, dict) and row.get("estimated_calls"):
-                    target["estimated_calls"] = target.get("estimated_calls", 0) + row["estimated_calls"]
+                if isinstance(row, dict):
+                    for field in ("estimated_calls", "pre_catalog_calls"):
+                        if row.get(field):
+                            target[field] = target.get(field, 0) + row[field]
                 if row["cost_usd"] is not None:
                     target["cost_usd"] = (target["cost_usd"] or 0) + row["cost_usd"]
         incomplete = not history or history["started_at"] > since.timestamp() or (

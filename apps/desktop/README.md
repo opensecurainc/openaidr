@@ -248,7 +248,11 @@ does the sensor ask `api.github.com` for the latest commit to LiteLLM's price fi
 If the revision changed, it downloads the file at that commit from
 `raw.githubusercontent.com`. New or changed rates apply from the commit time.
 Rates that match the previous snapshot keep their earlier start dates.
-Earlier calls can still use retained estimates.
+If the first catalog comes from the direct download, Usage can also estimate
+older calls at that first snapshot's rates. It labels these estimates separately.
+They show the API equivalent at the first available prices, which may differ
+from the historical prices. They never change the local ledger, workspace
+reports, or a reported cost. Models added later cannot fill the earlier window.
 The next scheduled check starts with the OpenAIDR mirror again.
 
 All requests use the configured proxy settings and carry no workspace or device
@@ -263,7 +267,8 @@ and service tier. If the catalog lacks an applicable rate, the sensor tries
 the bundled quote for that exact model and tier. Usage preserves recorded costs,
 including zero. For a call without a recorded cost, the display can estimate
 its API equivalent from the cached rate for the exact model when the call falls
-within that rate’s effective period and retains its pricing inputs. The device caches previous observed rates
+within that rate’s effective period or qualifies for the first-snapshot estimate
+above. Both require the request's original pricing inputs. The device caches previous observed rates
 for its 30-day reporting window, evicts the oldest intervals if the cache reaches its size limit, and leaves gaps between observations unpriced when it has no applicable bundled quote. The input length of each request determines any
 long-context rate. A recorded request using the default tier uses standard pricing. Older calls with incomplete pricing evidence can stay unpriced.
 Until the first successful mirror download, devices that have an old offline
