@@ -134,7 +134,7 @@ function EndpointEvidencePage() {
             className={key === "session" ? "font-mono text-sm font-normal" : undefined} onChange={event => setDraft({ ...draft, [key]: event.target.value })} />
         </div>)}
         <div className="min-w-0 space-y-2"><Label htmlFor="filter-date">Date ({zoneLabel})</Label><Input id="filter-date" aria-label="Date" type="date" min="0001-01-01" max="9999-12-30" value={draft.date} onChange={event => setDraft({ ...draft, date: event.target.value })} /></div>
-        <div className="min-w-0 space-y-2"><Label htmlFor="filter-kind">Activity type</Label><Select value={draft.kind} onValueChange={kind => setDraft({ ...draft, kind })}><SelectTrigger id="filter-kind" aria-label="Activity type" className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="all">All activity types</SelectItem>{EVIDENCE_KINDS.map(([value, label]) => <SelectItem key={value} value={value}>{label}</SelectItem>)}</SelectContent></Select></div>
+        <div className="grid min-w-0 gap-2"><Label htmlFor="filter-kind">Activity type</Label><Select value={draft.kind} onValueChange={kind => setDraft({ ...draft, kind })}><SelectTrigger id="filter-kind" aria-label="Activity type" className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="all">All activity types</SelectItem>{EVIDENCE_KINDS.map(([value, label]) => <SelectItem key={value} value={value}>{label}</SelectItem>)}</SelectContent></Select></div>
         <Button type="submit" disabled={!applied}><Search size={14} />Search</Button>
       </form>
       <div className="mb-3 flex flex-wrap items-center justify-between gap-3">

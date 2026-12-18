@@ -595,6 +595,18 @@
         "src/openaidr/server/permissions.py",
         "tests/test_intelligence_examples.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "d95db8e2e3dca585f6c9ac5901bdd22c2b76a747",
+      "source_base_commit": "6b3aa3d1d872f358973b8c20149f338551f32efa",
+      "target_base_commit": "ace29bfb63bb1f75c0bdc598bda74874acb3a4fa",
+      "paths": [
+        "apps/dashboard/src/app/(console)/evidence/page.tsx",
+        "apps/dashboard/tests/evidence.spec.ts",
+        "src/openaidr/server/risk_activity.py",
+        "tests/test_store.py"
+      ]
     }
   ]
 }

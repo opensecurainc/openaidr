@@ -5,7 +5,7 @@ from datetime import datetime, time, timedelta, timezone
 import logging
 from zoneinfo import ZoneInfo
 
-from psycopg.errors import LockNotAvailable, QueryCanceled
+from psycopg.errors import LockNotAvailable, QueryCanceled, SerializationFailure
 from starlette.concurrency import run_in_threadpool
 
 from .httpx import require
@@ -154,19 +154,24 @@ def refresh_one(st, tenant_id=None):
     with st.transaction() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         conn.execute("SET LOCAL statement_timeout='30s'; SET LOCAL lock_timeout='100ms'")
-        removed = st.execute("""WITH expired AS (
-            SELECT tenant_id,time_zone FROM risk_activity_snapshots
-            WHERE last_requested_at<=now()-$2*interval '1 second'
-                AND ($1::uuid IS NULL OR tenant_id=$1)
-            ORDER BY last_requested_at,tenant_id,time_zone LIMIT 1 FOR UPDATE SKIP LOCKED
-        ) DELETE FROM risk_activity_snapshots s USING expired e
-            WHERE s.tenant_id=e.tenant_id AND s.time_zone=e.time_zone""", tenant_id, RETENTION_SECONDS, conn=conn)
-        jobs = st.many("""SELECT a.tenant_id,a.time_zone FROM risk_activity_snapshots a
-            JOIN tenants t ON t.id=a.tenant_id AND t.status='active'
-            WHERE a.refresh_after<=now() AND a.last_requested_at>now()-$2*interval '1 second'
-                AND ($1::uuid IS NULL OR a.tenant_id=$1)
-            ORDER BY a.refresh_after,a.tenant_id,a.time_zone LIMIT 1 FOR UPDATE OF a SKIP LOCKED""",
-            tenant_id, IDLE_SECONDS, conn=conn)
+        try:
+            removed = st.execute("""WITH expired AS (
+                SELECT tenant_id,time_zone FROM risk_activity_snapshots
+                WHERE last_requested_at<=now()-$2*interval '1 second'
+                    AND ($1::uuid IS NULL OR tenant_id=$1)
+                ORDER BY last_requested_at,tenant_id,time_zone LIMIT 1 FOR UPDATE SKIP LOCKED
+            ) DELETE FROM risk_activity_snapshots s USING expired e
+                WHERE s.tenant_id=e.tenant_id AND s.time_zone=e.time_zone""", tenant_id, RETENTION_SECONDS, conn=conn)
+            jobs = st.many("""SELECT a.tenant_id,a.time_zone FROM risk_activity_snapshots a
+                JOIN tenants t ON t.id=a.tenant_id AND t.status='active'
+                WHERE a.refresh_after<=now() AND a.last_requested_at>now()-$2*interval '1 second'
+                    AND ($1::uuid IS NULL OR a.tenant_id=$1)
+                ORDER BY a.refresh_after,a.tenant_id,a.time_zone LIMIT 1 FOR UPDATE OF a SKIP LOCKED""",
+                tenant_id, IDLE_SECONDS, conn=conn)
+        except SerializationFailure:
+            # SKIP LOCKED can see a row updated and unlocked since our snapshot.
+            conn.rollback()
+            return False
         if not jobs:
             return bool(removed)
         tenant, zone_name = jobs[0]["tenant_id"], jobs[0]["time_zone"]
