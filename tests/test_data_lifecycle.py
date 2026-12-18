@@ -123,6 +123,55 @@ def test_investigation_scope_cascades(db, configured):
         assert db.scalar(f'SELECT count(*) FROM {table} WHERE tenant_id=$1', cfg.tenant_id) == 0
 
 
+def test_reused_results_expand_preview_and_reject_stale_confirmation(db, configured):
+    cfg, register = configured
+    original = investigation(db, cfg.tenant_id, age=1)
+    _, stale = submission(db, cfg, 'investigations', [original['job']])
+    previous = original
+    copies = [original]
+    for _ in range(2):
+        copy = investigation(db, cfg.tenant_id, age=1)
+        db.execute("UPDATE session_investigation_attempts SET source_attempt_id=$2,state='released' WHERE id=$1",
+                   copy['attempt'], previous['attempt'])
+        copies.append(copy)
+        previous = copy
+    with pytest.raises(APIError):
+        life.request(db, cfg, cfg.tenant_id, stale, {})
+    assert register.requests(cfg.tenant_id) == []
+    for selected in copies:
+        preview, payload = submission(db, cfg, 'investigations', [selected['job']])
+        assert set(preview['plan']['investigations']) == {copy['job'] for copy in copies}
+        assert set(preview['plan']['snapshots']) == {copy['snapshot'] for copy in copies}
+    # Confirm from the last copy, which has no dependents of its own.
+    life.request(db, cfg, cfg.tenant_id, payload, {})
+    for table in ('session_investigation_jobs', 'session_investigation_attempts', 'risk_cases'):
+        assert db.scalar(f'SELECT count(*) FROM {table} WHERE tenant_id=$1', cfg.tenant_id) == 0
+
+
+def test_imported_history_expiry_preserves_watermarks_and_accounting(db, configured):
+    from retention_fixtures import seed
+    cfg, _ = configured
+    tid = cfg.tenant_id
+    device = sensor(db, tid)[0]
+    event, _ = seed(db, device, 40)
+    db.execute("UPDATE events SET body=body || '{\"evidence\":{\"origin\":\"history\"}}'::jsonb WHERE id=$1", event)
+    db.execute("""INSERT INTO history_import_streams(tenant_id,device_key,product,stream_id,sequence,part,complete)
+        VALUES($1,'device','codex-cli','stream',10,0,true)""", tid)
+    db.execute("""INSERT INTO history_scoring_calls(tenant_id,event_id,request_id,origin,state,admitted_microcredits)
+        VALUES($1,$2,$3,'https://api.example.test','dispatched',1000)""", tid, event, new_id())
+    with pytest.raises(ValueError, match='expired raw data remains'):
+        life.replay(db, cfg, restore=True)
+    db.execute("INSERT INTO detect_history_cursors(tenant_id,last_received_at,last_event_id) VALUES($1,$2,$3)", tid, now(), new_id())
+    # An already dispatched request still blocks erasure even after detection.
+    with pytest.raises(ValueError, match='expired raw data remains'):
+        life.replay(db, cfg, restore=True)
+    db.execute("UPDATE history_scoring_calls SET state='scored',completed_at=clock_timestamp() WHERE tenant_id=$1", tid)
+    assert life.replay(db, cfg, restore=True)['state'] == 'clean'
+    assert db.scalar('SELECT count(*) FROM events WHERE id=$1', event) == 0
+    assert db.scalar('SELECT sequence FROM history_import_streams WHERE tenant_id=$1', tid) == 10
+    assert db.scalar('SELECT state FROM history_scoring_calls WHERE tenant_id=$1', tid) == 'scored'
+
+
 def test_policy_written_to_external_authority(db, configured):
     cfg, register = configured
     telemetry_retention.save_settings(db, cfg.tenant_id, {'mode': '7', 'version': 1}, {}, cfg)

@@ -3,11 +3,13 @@
 from contextlib import contextmanager
 from datetime import timezone
 
-from psycopg.errors import QueryCanceled, SerializationFailure
+from psycopg.errors import QueryCanceled, SerializationFailure, UniqueViolation
 
 from . import detection_history, investigation_submissions as submissions
+from . import investigation_reuse
 from . import session_aggregation as aggregation, session_investigator as inv
 from .model import public
+from .store import Conflict
 
 MAX_ITEMS, MAX_SESSIONS, MAX_POLICIES = 100000, 10000, 10000
 
@@ -16,11 +18,12 @@ def _utc(value):
     return public(value.astimezone(timezone.utc)) if value is not None else None
 
 
-def _bounded(wire, request):
-    inv._need(len(wire.canonical(request)) <= wire.MAX_INPUT, "invalid_request")
+def _bounded(c, wire, value, *, adjustment=0):
+    c["input_bytes"] = c.get("input_bytes", 0) + len(wire.canonical(value)) + adjustment
+    inv._need_evidence(c["input_bytes"] <= wire.MAX_BATCHED_INPUT, "evidence_size_limit")
 
 
-def _snapshot(st, c, wire, snapshot, request, items):
+def _snapshot(st, c, wire, snapshot, items):
     inv._need(0 <= snapshot["item_count"] <= MAX_ITEMS, "invalid_request")
     after = 0
     while True:
@@ -30,21 +33,22 @@ def _snapshot(st, c, wire, snapshot, request, items):
             snapshot["id"], after, conn=c["conn"])
         if not metadata:
             break
-        inv._need(all(row["byte_size"] <= wire.MAX_INPUT for row in metadata), "invalid_request")
+        inv._need_evidence(all(row["byte_size"] <= wire.MAX_BATCHED_INPUT for row in metadata), "evidence_size_limit")
         keys = next(aggregation._page_groups(metadata))
         page = st.many("""SELECT ordinal,kind,source_id,body FROM session_snapshot_items
             WHERE snapshot_id=$1 AND ordinal=ANY($2::bigint[]) ORDER BY ordinal""",
             snapshot["id"], keys, conn=c["conn"])
         inv._need([row["ordinal"] for row in page] == list(range(after + 1, after + len(keys) + 1)),
                   "incomplete_coverage")
-        items.extend(aggregation._outgoing(item) for item in public(page))
+        page = [aggregation._outgoing(item) for item in public(page)]
+        _bounded(c, wire, page, adjustment=-2 + bool(items))
+        items.extend(page)
         inv._need(len(items) <= MAX_ITEMS, "invalid_request")
-        _bounded(wire, request)
         after = page[-1]["ordinal"]
     inv._need(len(items) == snapshot["item_count"], "incomplete_coverage")
 
 
-def _live(st, c, wire, source, request, session):
+def _live(st, c, wire, source, session):
     start, end = detection_history.bounds(c["job"])
     after, order = None, []
     while True:
@@ -55,19 +59,21 @@ def _live(st, c, wire, source, request, session):
             c["job"]["tenant_id"], source["id"], start, end, after, conn=c["conn"])
         if not metadata:
             break
-        inv._need(all(row["byte_size"] <= wire.MAX_INPUT for row in metadata), "invalid_request")
+        inv._need_evidence(all(row["byte_size"] <= wire.MAX_BATCHED_INPUT for row in metadata), "evidence_size_limit")
         keys = next(aggregation._page_groups(metadata))
         page = st.many("""SELECT id,body,evidence_stream,evidence_sequence,evidence_part,time
             FROM events WHERE tenant_id=$1 AND session_id=$2 AND id=ANY($3::uuid[]) ORDER BY id""",
             c["job"]["tenant_id"], source["id"], keys, conn=c["conn"])
         inv._need([row["id"] for row in page] == keys, "incomplete_coverage")
+        captured = []
         for row in page:
             order.append(tuple((row[key] is None, row[key]) for key in
                                ("evidence_stream", "evidence_sequence", "evidence_part", "time", "id")))
-            session["items"].append(dict(ordinal=len(order), kind="observation", source_id=row["id"],
+            captured.append(dict(ordinal=len(order), kind="observation", source_id=row["id"],
                                          body=aggregation._capture(public(row["body"]))))
+        _bounded(c, wire, captured, adjustment=-2 + bool(session["items"]))
+        session["items"].extend(captured)
         inv._need(len(order) <= MAX_ITEMS, "invalid_request")
-        _bounded(wire, request)
         after = page[-1]["id"]
     session["items"] = [item for _, item in sorted(zip(order, session["items"]))]
     for index, item in enumerate(session["items"], 1):
@@ -79,13 +85,15 @@ def _live(st, c, wire, source, request, session):
         if isinstance(values, list):
             gaps.update(gap for gap in values if isinstance(gap, str))
     session["coverage"]["gaps"] = sorted(gaps)
+    _bounded(c, wire, session["coverage"]["gaps"], adjustment=-2)
 
 
-def _history(st, c, wire, request):
+def _history(st, c, wire, request, target_items_bytes):
     if not c["job"]["owner_user_id"]:
         return
     start, end = detection_history.bounds(c["job"])
     history = dict(start_at=_utc(start), end_at=_utc(end), complete=True, sessions=[])
+    _bounded(c, wire, history, adjustment=-4)  # Replaces the original JSON null.
     request["history"] = history
     for ident, source in c["sources"].items():
         inv._checkpoint(c)
@@ -102,16 +110,16 @@ def _history(st, c, wire, request):
             snapshot_id=snapshots[0]["id"] if snapshots else None,
             coverage=snapshots[0]["coverage"] if snapshots else dict(status="unknown", gaps=[]), items=[])
         history["sessions"].append(session)
-        _bounded(wire, request)
+        _bounded(c, wire, session, adjustment=int(len(history["sessions"]) > 1))
         if session["snapshot_id"] == request["target"]["snapshot_id"]:
             # A sealed snapshot appears identically in the target and history.
             session["items"] = request["target"]["items"]
-            _bounded(wire, request)
+            c["input_bytes"] += target_items_bytes
+            inv._need_evidence(c["input_bytes"] <= wire.MAX_BATCHED_INPUT, "evidence_size_limit")
         elif snapshots:
-            _snapshot(st, c, wire, snapshots[0], request, session["items"])
+            _snapshot(st, c, wire, snapshots[0], session["items"])
         else:
-            _live(st, c, wire, source, request, session)
-        _bounded(wire, request)
+            _live(st, c, wire, source, session)
 
 
 @contextmanager
@@ -188,16 +196,21 @@ def _prepare(st, claim, connection, wire):
             expected_rate_version=attempt["credit_rate_version"], company_policies=[], history=None,
             target=dict(snapshot_id=snapshot["id"], revision=snapshot["revision"],
                         item_count=snapshot["item_count"], coverage=snapshot["coverage"], items=[]))
-        _snapshot(st, c, wire, snapshot, request, request["target"]["items"])
+        _bounded(c, wire, request)
+        before_target = c["input_bytes"]
+        _snapshot(st, c, wire, snapshot, request["target"]["items"])
+        target_items_bytes = c["input_bytes"] - before_target
         request["company_policies"] = [{key: value for key, value in policy.items() if key != "source"}
             for policy in inv._company_policies(st, job, conn)]
         inv._need(len(request["company_policies"]) <= MAX_POLICIES, "invalid_request")
-        _bounded(wire, request)
-        _history(st, c, wire, request)
+        _bounded(c, wire, request["company_policies"], adjustment=-2)
+        _history(st, c, wire, request, target_items_bytes)
         inv._checkpoint(c)
         raw = wire.canonical(request)
-        request = submissions.validate_input(wire, attempt["id"], raw)
-        target_bytes = sum(len(wire.canonical(item)) for item in request["target"]["items"])
+        inv._need_evidence(len(raw) <= wire.MAX_BATCHED_INPUT, "evidence_size_limit")
+        submissions.validate_input(wire, attempt["id"], request, raw)
+        digest = investigation_reuse.fingerprint(job, request, wire)
+        target_bytes = target_items_bytes - max(0, len(request["target"]["items"]) - 1)
 
     # Use a fresh snapshot to see revocations and replacements that committed
     # during capture. Keep the checked authority locked through durable admission.
@@ -226,8 +239,10 @@ def _prepare(st, claim, connection, wire):
                     if not active or any(active[key] != prior[key] for key in
                                          ("id", "tenant_id", "sensor_id", "owner_user_id", "registration_id")):
                         raise SerializationFailure("history authorization changed during capture")
+            if investigation_reuse.resolve(st, current, connection, digest):
+                return None
             row = submissions._save_validated(st, claim["tenant_id"], attempt["id"], connection,
-                                              request, raw, conn=conn)
+                                              request, raw, conn=conn, dedup_sha256=digest)
             st.execute("""UPDATE session_investigation_attempts SET target_item_count=$2,target_byte_count=$3
                 WHERE id=$1""", attempt["id"], len(request["target"]["items"]), target_bytes, conn=conn)
             inv._need(aggregation._dispatch_attempt(st, attempt, conn, current["now"]), "claim_expired")
@@ -250,6 +265,9 @@ def prepare(st, claim, connection):
             raise inv.InvestigationStopped("claim_expired") from None
         except QueryCanceled:
             raise inv.InvestigationStopped("internal_error") from None
-        except SerializationFailure:
+        except (SerializationFailure, Conflict) as error:
+            if isinstance(error, Conflict) and (not isinstance(error.__cause__, UniqueViolation)
+                    or error.__cause__.diag.constraint_name != "investigation_submission_input"):
+                raise
             if retry == 2:
                 raise inv.InvestigationStopped("capture_conflict") from None

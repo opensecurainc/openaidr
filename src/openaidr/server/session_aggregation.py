@@ -2388,7 +2388,9 @@ def _complete_attempt(st, job, attempt, outcome, result, conn, now):
 
         report = terminal_report(st, job, attempt, "incomplete_coverage", conn)
     st.execute(
-        """UPDATE session_investigation_attempts SET state=$2,completed_at=$3,result=$4,report=COALESCE(report,$5) WHERE id=$1""",
+        """UPDATE session_investigation_attempts SET state=$2,completed_at=$3,
+            result=jsonb_strip_nulls(jsonb_build_object('input_upload',result->'input_upload')) || $4,
+            report=COALESCE(report,$5) WHERE id=$1""",
         attempt["id"],
         "failed" if outcome == "failed" else "completed",
         now,

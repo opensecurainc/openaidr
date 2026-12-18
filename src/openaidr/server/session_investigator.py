@@ -29,6 +29,7 @@ RULE_ID = "codex-session-detection"
 # Both retained reports and the complete-job contract use this public format.
 # Execution protocol remains a separate persisted identity, never an SDK choice.
 REPORT_VERSION = 4
+SUPPORTED_MODELS = frozenset(("gpt-6.1-sol",))
 
 try:
     _report = import_module("openaidr_api_client.contracts.service_investigation_runtime")
@@ -43,6 +44,21 @@ GAPS = _report.GAPS
 InvestigationStopped, canonical_json = _report.InvestigationStopped, _report.canonical_json
 _digest, _need, _uuid = _report._digest, _report._need, _report._uuid
 valid_result, valid_read_arguments = _report.valid_result, _report.valid_read_arguments
+
+EVIDENCE_STOP_CODES = frozenset(("evidence_size_limit", "evidence_storage_limit", "evidence_batching_unavailable"))
+
+
+class EvidenceUploadStopped(InvestigationStopped):
+    """Tenant upload failures extend the retained SDK's execution stop reasons."""
+
+    def __init__(self, code):
+        self.code = code if code in EVIDENCE_STOP_CODES else "internal_error"
+        RuntimeError.__init__(self, self.code)
+
+
+def _need_evidence(value, code):
+    if not value:
+        raise EvidenceUploadStopped(code)
 
 
 def _legacy_runtime():
@@ -466,7 +482,6 @@ def next_step(st, claim):
 
 
 def _quote(model, tokens):
-    SUPPORTED_MODELS = _legacy_runtime().SUPPORTED_MODELS
     # Shared service accounting also prices Luna; investigator admission still
     # requires SUPPORTED_MODELS independently of the pricing helper.
     _need(model in SUPPORTED_MODELS or model == "gpt-6-luna", "model_unavailable")
@@ -1486,7 +1501,7 @@ def _anchor(st, c, finding):
             row["body"].get("id")
             if row["kind"] == "observation"
             else row["body"].get("event_id")
-            if row["kind"] == "assessment"
+            if row["kind"] in ("assessment", "event_assessment")
             else None
         )
         if event_id:
@@ -1581,11 +1596,25 @@ def terminal_report(st, job, attempt, reason, conn):
     """A bounded, evidence-scoped report for a run that could not finish."""
     snapshot = st.one("SELECT * FROM session_snapshots WHERE id=$1", job["snapshot_id"], conn=conn)
     unavailable = job.get("protocol_version") == 4 and reason in ("result_expired", "result_unavailable")
+    heading = {
+        "claim_expired": ("Investigation timed out",
+            "The investigation reached its runtime limit before it returned a verdict."),
+        "evidence_size_limit": ("Investigation incomplete: evidence size limit",
+            "The complete evidence exceeds the service input limit. No evidence was filtered. Review the service limits before investigating again."),
+        "evidence_batching_unavailable": ("Investigation incomplete: evidence upload unavailable",
+            "This session needs evidence batching, but the selected service does not support it. Update the service before investigating again. No evidence was filtered."),
+        "evidence_storage_limit": ("Investigation incomplete: evidence storage limit",
+            "The compressed evidence exceeds the service storage allowance. No evidence was filtered. Increase the service storage allowance before investigating again."),
+    }.get(reason)
+    action = (
+        "Review Base runtime per attempt in Detection Rules before requesting a new investigation."
+        if reason == "claim_expired" else "Review the interruption and evidence gaps before investigating again."
+    )
     return {
         "schema_version": REPORT_VERSION, "status": "inconclusive", "outcome": "inconclusive", "verdict": None,
-        "title": "Completed result unavailable" if unavailable else "Investigation incomplete",
+        "title": heading[0] if heading else "Completed result unavailable" if unavailable else "Investigation incomplete",
         "conclusion": "The service completed the investigation, but its result is unavailable." if unavailable else "The investigation stopped before it could classify this activity.",
-        "summary": "The completed result could not be retrieved. Its recorded charge is unchanged." if unavailable else "The investigation stopped before it could determine what happened. Review the interruption and collect any missing evidence before investigating again.",
+        "summary": heading[1] if heading else "The completed result could not be retrieved. Its recorded charge is unchanged." if unavailable else "The investigation stopped before it could determine what happened. Review the interruption and collect any missing evidence before investigating again.",
         "confidence": "low", "reason": reason, "findings": [], "finding_ids": [],
         "timeline": [], "evidence": [], "action_outcomes": [],
         "authorization": {"assessment": "Not established by this incomplete investigation.",
@@ -1593,7 +1622,7 @@ def terminal_report(st, job, attempt, reason, conn):
                           "evidence_indices": []},
         "impact": {"observed": "This incomplete investigation establishes no additional impact.",
                    "potential": "Potential impact remains undetermined."},
-        "recommendations": [{"priority": "normal", "action": "Review the interruption and evidence gaps before investigating again.",
+        "recommendations": [{"priority": "normal", "action": action,
                              "rationale": "An incomplete investigation cannot establish that activity was safe."}],
         "alternative_explanations": [], "limitations": [("Completed result unavailable: " if unavailable else "Investigation stopped: ") + reason],
         "gaps": snapshot["coverage"].get("gaps", []), "coverage": {"status": "incomplete"},
@@ -1643,6 +1672,9 @@ def _publish_validated(st, c, coverage, result):
     ):
         result["status"] = "inconclusive"
         result["verdict"] = None
+        if result.get("exercise_context", {}).get("assessment") == "expected_test":
+            result["exercise_context"].update(assessment="possible_test",
+                missing_evidence=["Complete evidence coverage is required before confirming an expected test."])
     facts = {
         item["logical_id"]: _action_facts(st, c, item["logical_id"])
         for finding in result["findings"]
@@ -1779,7 +1811,8 @@ def stop_attempt(st, claim, code, *, retryable=False, unsent=False, conn=None):
         complete = job.get("protocol_version") == 4
         if complete:
             _need(job["tenant_id"] == claim.get("tenant_id"), "scope_unavailable")
-        codes = (_report.STOP_CODES | {"result_expired", "result_unavailable"}) if complete else _legacy_runtime().STOP_CODES
+        codes = (_report.STOP_CODES | {"result_expired", "result_unavailable"}
+                 | EVIDENCE_STOP_CODES) if complete else _legacy_runtime().STOP_CODES
         code = code if code in codes else "internal_error"
         attempt = aggregation._attempt(
             st, job["id"], _uuid(claim["claim_token"]), _uuid(claim["attempt_id"]), conn
@@ -1806,8 +1839,9 @@ def stop_attempt(st, claim, code, *, retryable=False, unsent=False, conn=None):
                 )
                 report = terminal_report(st, job, attempt, code, conn)
                 st.execute(
-                    """UPDATE session_investigation_attempts SET state=$2,completed_at=$3,report=$4,result=$5,
-                              released_unsent=$6 WHERE id=$1""",
+                    """UPDATE session_investigation_attempts SET state=$2,completed_at=$3,report=$4,
+                        result=jsonb_strip_nulls(jsonb_build_object('input_upload',result->'input_upload')) || $5,
+                        released_unsent=$6 WHERE id=$1""",
                     attempt["id"],
                     "released" if unused else "uncertain",
                     now,

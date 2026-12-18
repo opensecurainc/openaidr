@@ -1192,6 +1192,28 @@
         "tests/test_detection_eligibility.py",
         "tests/test_session_aggregation.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "720e9df523b5db91f6e56921151b2ea4b3b79b28",
+      "source_base_commit": "f358db8c2694380157a300b2a15e71c486fa97af",
+      "target_base_commit": "9333c8e613f22a9a7d0424f393ac111f6d8beb73",
+      "paths": [
+        "src/openaidr/server/customer_views.py",
+        "src/openaidr/server/data_lifecycle.py",
+        "src/openaidr/server/investigation_controller.py",
+        "src/openaidr/server/investigation_evidence.py",
+        "src/openaidr/server/investigation_recovery.py",
+        "src/openaidr/server/investigation_reuse.py",
+        "src/openaidr/server/investigation_submissions.py",
+        "src/openaidr/server/migrations/0166_investigation_reuse.sql",
+        "src/openaidr/server/migrations/0185_findings_investigation_attempt.sql",
+        "src/openaidr/server/risk_cases.py",
+        "src/openaidr/server/session_aggregation.py",
+        "src/openaidr/server/session_investigator.py",
+        "src/openaidr/server/session_operator.py",
+        "tests/test_data_lifecycle.py"
+      ]
     }
   ]
 }
