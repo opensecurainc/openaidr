@@ -1022,6 +1022,22 @@
         "tests/test_gateways.py",
         "tests/test_inline_context.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "140bf173312217966e9890387db399b4610ba38a",
+      "source_base_commit": "cac391708bb08113e2c30e60add4f0e06f21873b",
+      "target_base_commit": "4ef22cb54658d7b429bfcfc58011ac44f6c8fdd7",
+      "paths": [
+        "dependencies/api-runtime/manifest.json",
+        "dependencies/api-runtime/openaidr_common-2026.12.18+63ea89a-py3-none-any.whl",
+        "packages/common/src/openaidr_common/event.py",
+        "src/openaidr/core/event.py",
+        "tests/test_event.py"
+      ],
+      "removed_paths": [
+        "dependencies/api-runtime/openaidr_common-2026.12.18+6a4215e-py3-none-any.whl"
+      ]
     }
   ]
 }

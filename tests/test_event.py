@@ -58,6 +58,9 @@ def test_optional_evidence_contract():
     }
     event["evidence"] = evidence
     assert validate_event(event) == ""
+    for origin in ("live", "history", "recovered"):
+        event["evidence"] = dict(evidence, origin=origin, gaps=["history_limit", "sensor_downtime"])
+        assert validate_event(event) == ""
     for key, values in {
         "version": [True, 1.0, "1", 2, None],
         "logical_id": ["", "x" * 129, "contains spaces", "é", 2],
@@ -66,6 +69,7 @@ def test_optional_evidence_contract():
         "sequence": [True, -1, 1.0, "1", 1 << 63],
         "part": [False, -1],
         "gaps": [None, "skipped_history", ["unknown"], [[]], ["skipped_history"] * 33],
+        "origin": [None, "", "replay", "History", ["history"]],
     }.items():
         for value in values:
             event["evidence"] = dict(evidence, **{key: value})
