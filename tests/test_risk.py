@@ -585,7 +585,7 @@ def test_material_assessments_of_agent_activity_create_detections(kind, activity
     assert finding["severity"] == "critical"
     assert finding["title"] == f"Secret exfiltration risk in a {activity}"
     assert finding["summary"] == (
-        f"The Jev model assessed this {activity} as secret exfiltration at "
+        f"Guardrail assessed this {activity} as secret exfiltration at "
         "critical severity (80/100, severity confidence 0.8, category "
         "confidence 0.9)."
     )
@@ -615,5 +615,5 @@ def test_advisory_assessments_never_create_detections(kind, assessment):
 
 def test_detection_rule_is_registered_for_the_detection_kinds():
     rule = next(rule for rule in RULES if rule["id"] == DETECTION_RULE_ID)
-    assert rule["name"] == "Jev risk detection"
+    assert rule["name"] == "Guardrail risk detection"
     assert set(ACTIVITY_LABELS) <= set(KINDS)

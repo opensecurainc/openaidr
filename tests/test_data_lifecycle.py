@@ -112,6 +112,27 @@ def test_restore_current_policy_and_blocked_raw(db, configured):
         life.replay(db, cfg, restore=True)
 
 
+def test_case_erasure_removes_analyst_report_and_audit_copy_without_recycling_number(db, configured):
+    from openaidr.server.risk_case_missed import report
+
+    cfg, _ = configured
+    tid = cfg.tenant_id
+    sid = sensor(db, tid)[0]["id"]
+    agent, session = new_id(), new_id()
+    db.execute("INSERT INTO agents(id,tenant_id,sensor_id,product) VALUES($1,$2,$3,'codex-cli')", agent, tid, sid)
+    db.execute("""INSERT INTO agent_sessions(id,tenant_id,agent_id,sensor_id,external_id,product,started_at,last_event_at)
+        VALUES($1,$2,$3,$4,$5,'codex-cli',now(),now())""", session, tid, agent, sid, session)
+    actor = {"id": new_id(), "name": "Analyst"}
+    case = report(db, tid, {"session_id": session, "description": "first case"}, actor)["case"]
+    assert db.scalar("SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND target_id=$2", tid, case["id"]) == 1
+    _, payload = submission(db, cfg, "cases", [case["id"]])
+    life.request(db, cfg, tid, payload, {})
+    assert not db.scalar("SELECT count(*) FROM risk_case_missed_reports WHERE tenant_id=$1", tid)
+    assert not db.scalar("SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND target_id=$2", tid, case["id"])
+    fresh = report(db, tid, {"session_id": session, "description": "new report"}, actor)["case"]
+    assert fresh["number"] > case["number"]
+
+
 def test_investigation_scope_cascades(db, configured):
     cfg, _ = configured
     data = investigation(db, cfg.tenant_id, age=1)

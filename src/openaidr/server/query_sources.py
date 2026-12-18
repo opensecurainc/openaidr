@@ -24,7 +24,10 @@ MAX_CANCELLATION_SOURCES = 128
 # headers are hints, never authentication or authorization inputs.
 PAGES = {
     "/activity": "Live Activity",
-    "/": "Overview", "/user-risk": "Risky Sessions/Users", "/user-risk/findings": "User findings",
+    "/": "Overview", "/security-alerts": "Security Cases", "/security-alerts/findings": "User findings",
+    "/security-cases": "Security Cases", "/security-cases/findings": "User findings",
+    "/security-cases/:id": "Security case",
+    "/user-risk": "Security Cases", "/user-risk/findings": "User findings",
     "/security-posture": "Security Posture", "/ai-inventory": "AI Inventory",
     "/ai-inventory/preview": "AI Inventory preview",
     "/ai-supply-chain": "AI Supply Chain Inventory", "/ai-skills": "AI Skills Inventory",

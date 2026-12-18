@@ -1238,6 +1238,36 @@
         "tests/test_data_lifecycle.py",
         "tests/test_ordinary_session_detection.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "687b9a7c9b1975a3785ddb2323fbd7b7779a3ab8",
+      "source_base_commit": "49fc606613b4ecc326fba01017aa49b30816df29",
+      "target_base_commit": "667679b8036aaa430a095d10c2e0e5d952bb9737",
+      "paths": [
+        "src/openaidr/server/app.py",
+        "src/openaidr/server/case_activity.py",
+        "src/openaidr/server/case_brief.py",
+        "src/openaidr/server/case_queue.py",
+        "src/openaidr/server/dashboard_mcp_tools.py",
+        "src/openaidr/server/data_lifecycle.py",
+        "src/openaidr/server/migrations/0164_archive_incomplete_cases.sql",
+        "src/openaidr/server/migrations/0167_case_review_routing.sql",
+        "src/openaidr/server/migrations/0169_risk_case_numbers.sql",
+        "src/openaidr/server/migrations/0170_risk_case_fp_reason.sql",
+        "src/openaidr/server/migrations/0171_risk_case_missed_reports.sql",
+        "src/openaidr/server/permissions.py",
+        "src/openaidr/server/query_sources.py",
+        "src/openaidr/server/risk_case_missed.py",
+        "src/openaidr/server/risk_case_numbers.py",
+        "src/openaidr/server/risk_case_verdicts.py",
+        "src/openaidr/server/risk_cases.py",
+        "src/openaidr/server/risk_review.py",
+        "tests/test_dashboard_roles.py",
+        "tests/test_data_lifecycle.py",
+        "tests/test_risk.py",
+        "tests/test_risk_cases.py"
+      ]
     }
   ]
 }

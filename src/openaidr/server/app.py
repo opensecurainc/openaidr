@@ -994,7 +994,7 @@ class Service:
             if path in ("knowledge/documents", "knowledge/sources") or path.startswith("knowledge/mcp") or path.endswith("/notes")
             else 64 << 10
             if path.startswith(
-                ("findings/", "response/actions", "response/policy/rules")
+                ("findings/", "risk-cases/", "response/actions", "response/policy/rules")
             )
             else 32 << 10
             if path == "endpoint-alerts"
@@ -1057,6 +1057,23 @@ class Service:
                 from .session_activity_summaries import attach
 
                 attach(self, tenant, result, customer=self.customer)
+            elif path == "risk-cases/queue" and method == "GET":
+                from . import case_queue
+
+                result = case_queue.listing(st, tenant, q)
+            elif path in ("risk-cases/review", "risk-cases/exercise-run") and method == "GET":
+                from . import risk_review
+
+                result = (risk_review.overview if path.endswith("/review") else risk_review.run_cases)(st, tenant, q)
+            elif path == "risk-cases/archive-incomplete" and method == "POST":
+                result = risk_cases.archive_incomplete(st, tenant, data, actor)
+            elif path == "risk-cases/missed" and method == "GET":
+                # Lets the dashboard confirm reporting support without a failing request.
+                result = {"available": True}
+            elif path == "risk-cases/missed" and method == "POST":
+                from . import risk_case_missed
+
+                result = risk_case_missed.report(st, tenant, data, actor)
             elif len(parts) == 2 and method in ("GET", "PATCH"):
                 result = (risk_cases.detail(st, tenant, ident, q.get("offset", "0")) if method == "GET"
                           else risk_cases.update(st, tenant, ident, data, actor))
@@ -1154,7 +1171,19 @@ class Service:
                 visited = f"/gateways/{kind}/{resource_id}"
                 template = f"/gateways/{kind}/:id"
                 details.update(resource_type="gateway" if kind == "instances" else "gateway_request", resource_id=resource_id)
+            case = re.fullmatch(
+                r"/security-cases/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
+                visited,
+            )
+            if case:
+                case_id = case[1].lower()
+                if not st.scalar("SELECT EXISTS(SELECT 1 FROM risk_cases WHERE tenant_id=$1 AND id=$2)", tenant, case_id):
+                    raise APIError(404, "record unavailable")
+                visited = "/security-cases/" + case_id
+                template = "/security-cases/:id"
+                details.update(resource_type="risk_case", resource_id=case_id)
             require(template in PAGES and (template != "/sessions/:id" or session)
+                    and (template != "/security-cases/:id" or case)
                     and (template != "/detections/reports/:id" or report)
                     and (template not in ("/gateways/instances/:id", "/gateways/requests/:id") or gateway), "invalid dashboard path")
             details["page"] = PAGES[template]
