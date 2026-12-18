@@ -1038,6 +1038,26 @@
       "removed_paths": [
         "dependencies/api-runtime/openaidr_common-2026.12.18+6a4215e-py3-none-any.whl"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "63d0da2b76f2a232a880be9f8ae1920137edae0c",
+      "source_base_commit": "cac391708bb08113e2c30e60add4f0e06f21873b",
+      "target_base_commit": "ade6be14628d98a61a69dbacdc3459cf5e9c63b3",
+      "paths": [
+        "src/openaidr/server/data_lifecycle.py",
+        "src/openaidr/server/migrations/0173_history_import.sql",
+        "src/openaidr/server/migrations/0174_history_import_admission.sql",
+        "src/openaidr/server/migrations/0175_history_limit_evidence_order.sql",
+        "src/openaidr/server/migrations/0176_history_detection.sql",
+        "src/openaidr/server/migrations/0178_history_import_progress.sql",
+        "src/openaidr/server/migrations/0179_history_scoring.sql",
+        "src/openaidr/server/migrations/0180_history_scorer.sql",
+        "src/openaidr/server/migrations/0184_downtime_recovery_storage.sql",
+        "src/openaidr/server/migrations/0186_sensor_downtime_evidence_order.sql",
+        "src/openaidr/server/migrations/0187_downtime_recovery_setting.sql",
+        "tests/test_store.py"
+      ]
     }
   ]
 }
