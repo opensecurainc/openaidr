@@ -22,6 +22,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout, TooManyRequests
 from openaidr.core.event import validate_evidence
+from openaidr.core.redact import redact_string
 from . import _sql as sql
 from .config import PLATFORM_AVAILABLE
 from .model import finish, SEVERITIES
@@ -1260,6 +1261,10 @@ class Store(PlatformStore):
             RegistrationRejected, lock_sensor_sessions, validate_event_registration,
         )
 
+        from .evidence_masking import mask_event
+
+        # Older sensors can send credentials the current rules recognize.
+        events = [mask_event(event) for event in events]
         self.execute("SELECT ensure_telemetry_partitions($1)", sensor["tenant_id"], conn=conn)
         lock_sensor_sessions(self, sensor, conn)
         result = {"accepted": 0, "duplicates": 0}
@@ -1916,8 +1921,8 @@ class Store(PlatformStore):
                 f["rule_id"],
                 f["category"],
                 f["severity"],
-                f["title"],
-                f.get("summary", ""),
+                redact_string(f["title"])[0],
+                redact_string(f.get("summary", ""))[0],
                 f.get("agent_id"),
                 f.get("session_id"),
                 f["sensor_id"],
@@ -2549,6 +2554,10 @@ class Store(PlatformStore):
                     collect_times(item)
 
         collect_times(payload)
+        # Retries match on the payload as received; the stored copy is masked.
+        from .evidence_masking import mask_export
+
+        stored = mask_export(signal, payload)
         with nullcontext(conn) if conn is not None else self.transaction() as conn:
             self.execute("SELECT ensure_telemetry_partitions($1)", sensor["tenant_id"], conn=conn)
             self.execute(
@@ -2571,12 +2580,13 @@ class Store(PlatformStore):
                 str(uuid.UUID(str(batch_id))), conn=conn,
             )
             if retained:
-                if retained[0]["payload_sha256"] != hashlib.sha256(ingest_evidence.encode(payload)).hexdigest():
+                if retained[0]["payload_sha256"] not in {
+                        hashlib.sha256(ingest_evidence.encode(value)).hexdigest() for value in (payload, stored)}:
                     raise Conflict("batch id was already used for a different payload")
                 return False
             if reason:
                 ingest_evidence.retain(self, sensor, "otlp-" + signal, str(uuid.UUID(str(batch_id))),
-                                       payload, reason, conn=conn)
+                                       stored, reason, conn=conn)
                 return True
             try:
                 with conn.transaction():
@@ -2592,21 +2602,21 @@ class Store(PlatformStore):
                         sorted(services),
                         min(times) if times else None,
                         max(times) if times else None,
-                        Jsonb(payload),
+                        Jsonb(stored),
                         conn=conn,
                     )
                     # Events derive from the export inside the same transaction, so
                     # an export and its events commit together. A translation bug
                     # keeps the export and leaves it pending for the backfill.
                     self._translate_export(
-                        conn, inserted[0]["id"], sensor, signal, payload,
+                        conn, inserted[0]["id"], sensor, signal, stored,
                         inserted[0]["received_at"],
                     )
             except (psycopg.DataError, psycopg.errors.ProgramLimitExceeded):
                 # The whole export is the OTLP retry unit. Keep its canonical
                 # payload durable without inventing a modified successful export.
                 ingest_evidence.retain(self, sensor, "otlp-" + signal, str(uuid.UUID(str(batch_id))),
-                                       payload, "database_data_error", conn=conn)
+                                       stored, "database_data_error", conn=conn)
             return True
 
     def _translate_export(self, conn, export_id, sensor, signal, payload, received):

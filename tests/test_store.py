@@ -665,6 +665,9 @@ def test_session_evidence_http_uses_tenant_auth_and_ingest_validation(db):
     payload = {"body": "message", "received_at": "customer timestamp", "username": "alice",
                "tenant_id": "customer tenant", "token_hash": "captured value"}
     event["tool"] = {"name": "webhook", "input": {"nested": [payload]}, "output": payload}
+    stored_tool = copy.deepcopy(event["tool"])
+    for value in (stored_tool["input"]["nested"][0], stored_tool["output"]):
+        value["token_hash"] = "[REDACTED]"  # Credential-named fields are masked on arrival.
     malformed = copy.deepcopy(event)
     malformed["id"] = new_id()
     malformed["evidence"]["sequence"] = True
@@ -690,8 +693,8 @@ def test_session_evidence_http_uses_tenant_auth_and_ingest_validation(db):
         data = reply.json()
         items = data.get("items", [data])
         captured = next(item for item in items if item["id"] == event["id"])
-        assert captured["tool"] == event["tool"]
-    assert db.get_event(t["id"], event["id"])["body"]["tool"] == event["tool"]
+        assert captured["tool"] == stored_tool
+    assert db.get_event(t["id"], event["id"])["body"]["tool"] == stored_tool
     result = client.get(path, params={"limit": 1})
     assert result.status_code == 200, result.text
     assert len(result.json()["items"]) == 1

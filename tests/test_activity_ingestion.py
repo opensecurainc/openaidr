@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import json
 
 import psycopg
 
@@ -75,6 +76,43 @@ def test_mixed_batch_retains_unsupported_evidence_and_retries_without_duplicates
     db.execute("UPDATE sensors SET disabled=true WHERE id=$1", device["id"])
     assert client.post(PATH, content=raw, headers=headers).status_code == 403
     assert db.scalar("SELECT count(*) FROM retained_ingest_evidence") == len(bad)
+
+
+def test_backend_masks_credentials_an_older_sensor_sent(activity):
+    db, device, _, _ = activity
+    secret = "synthetic-arrival-secret-41c9"
+    sent = event(kind="command", command={"text": "deploy password=" + secret, "cwd": "/srv/app"},
+                 tool={"name": "Bash", "call_id": "call-7", "input": {"api_key": secret, "sessionId": "kept-id"}})
+    rejected = event(session={"id": 123}, tool={"name": "Bash", "output": "password=" + secret})
+    # Content the field masker cannot read is masked broadly, never kept as sent.
+    malformed = event(kind="command", command={"text": 5}, tool={"name": "Bash", "output": "password=" + secret})
+    result = post(activity, [sent, rejected, malformed]).json()
+    assert result["accepted"] == 1 and [item["index"] for item in result["rejected"]] == [1, 2]
+    unreadable = evidence.read(db, device["tenant_id"], result["rejected"][1]["retained_id"])["payload"]
+    assert secret.encode() not in unreadable and malformed["id"].encode() in unreadable
+    body = db.get_event(device["tenant_id"], sent["id"])["body"]
+    assert secret not in json.dumps(body) and body["redacted"] is True
+    assert body["tool"]["input"] == {"api_key": "[REDACTED:assignment]", "sessionId": "kept-id"}
+    assert (body["id"], body["session"], body["tool"]["call_id"], body["command"]["cwd"]) == (
+        sent["id"], sent["session"], "call-7", "/srv/app")
+    assert secret not in db.scalar("SELECT command_text FROM events WHERE id=$1", sent["id"])
+    retained = evidence.read(db, device["tenant_id"], result["rejected"][0]["retained_id"])["payload"]
+    assert secret.encode() not in retained and b"session" in retained
+    retry = post(activity, [sent, rejected, malformed]).json()
+    assert retry["duplicates"] == 1 and retry["rejected"] == result["rejected"]
+
+
+def test_rejected_batch_masks_unexpected_fields_and_deep_records(activity):
+    db, device, client, headers = activity
+    secret = "synthetic-invalid-batch-381"
+    for raw in (evidence.encode({"events": {"sessionKey": secret}}),
+                b'{"events":[{"raw":' + b'[' * 550 + b'{"password":"' + secret.encode() + b'"}' + b']' * 550 + b'}]}'):
+        result = client.post(PATH, content=raw, headers=headers)
+        assert result.status_code == 200
+        rejected = result.json()["rejected"][0]
+        retained = evidence.read(db, device["tenant_id"], rejected["retained_id"])
+        assert secret.encode() not in retained["payload"]
+        assert client.post(PATH, content=raw, headers=headers).json() == result.json()
 
 
 def test_invalid_wire_bytes_and_batch_shapes_are_retained_before_acknowledgment(activity):

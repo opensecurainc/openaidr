@@ -431,7 +431,9 @@ def test_logs_export_becomes_events_and_findings_linked_to_the_export(backend):
     client.cookies.set(CONSOLE_COOKIE, st.create_session(user["id"], tenant))
     batch = new_id()
     headers = {"Authorization": "Bearer " + token, "X-OpenAIDR-Batch-Id": batch}
-    payload = tool_export("conv-42", ["ls -la", "rm -rf /srv/data"])
+    # An older sensor can send a credential the current rules recognize.
+    secret = "synthetic-otlp-secret-5d1e"
+    payload = tool_export("conv-42", ["ls -la", "rm -rf /srv/data password=" + secret])
     result = client.post("/otlp/v1/logs", json=payload, headers=headers)
     assert result.status_code == 200, result.text
     export = st.one(
@@ -448,7 +450,9 @@ def test_logs_export_becomes_events_and_findings_linked_to_the_export(backend):
         ("command", 2),
     ]
     assert {row["export_id"] for row in rows} == {export["id"]}
-    assert rows[1]["command_text"] == "rm -rf /srv/data"
+    assert rows[1]["command_text"].startswith("rm -rf /srv/data password=[REDACTED")
+    assert secret not in st.scalar("SELECT payload::text FROM telemetry_exports WHERE id=$1", export["id"])
+    assert secret not in st.scalar("SELECT string_agg(body::text,'') FROM events WHERE tenant_id=$1", tenant)
     assert rows[0]["id"] == event_id(export["id"], 1)
     assert rows[0]["session_id"] and rows[0]["agent_id"]
 
@@ -492,6 +496,7 @@ def test_logs_export_becomes_events_and_findings_linked_to_the_export(backend):
     assert engine.tick() >= 1
     findings = client.get("/api/v1/findings").json()["items"]
     assert [f["rule_id"] for f in findings] == ["destructive-command"]
+    assert secret not in json.dumps(findings)
     detail = client.get(f"/api/v1/findings/{findings[0]['id']}")
     assert detail.status_code == 200, detail.text
     evidence = detail.json()["events"]

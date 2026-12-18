@@ -36,7 +36,7 @@ def _snapshot(st, c, wire, snapshot, request, items):
             snapshot["id"], keys, conn=c["conn"])
         inv._need([row["ordinal"] for row in page] == list(range(after + 1, after + len(keys) + 1)),
                   "incomplete_coverage")
-        items.extend(public(page))
+        items.extend(aggregation._outgoing(item) for item in public(page))
         inv._need(len(items) <= MAX_ITEMS, "invalid_request")
         _bounded(wire, request)
         after = page[-1]["ordinal"]
