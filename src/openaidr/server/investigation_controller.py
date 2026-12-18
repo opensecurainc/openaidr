@@ -62,7 +62,10 @@ class Investigator:
                       AND (b.closed_at IS NULL OR r.state IS NULL OR r.state IN ('pending','reserved')
                            OR b.remote_status IS NULL OR b.remote_status NOT IN ('completed','failed','cancelled'))
                       AND (b.checked_at IS NULL OR b.checked_at<=clock_timestamp()-
-                           CASE WHEN b.closed_at IS NULL THEN $3 ELSE $4 END*interval '1 second')
+                           CASE WHEN b.closed_at IS NULL THEN $3
+                                WHEN b.cancel_requested AND b.remote_status IS NULL
+                                     AND a.deadline_at<=clock_timestamp()-interval '1 hour' THEN greatest($4,3600)
+                                ELSE $4 END*interval '1 second')
                     ORDER BY b.checked_at NULLS FIRST,b.attempt_id LIMIT 1 FOR UPDATE OF b SKIP LOCKED""",
                     self.tenant, active, self.poll_seconds, self.reconciliation_seconds, conn=conn)
                 if rows:
