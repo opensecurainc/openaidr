@@ -1806,12 +1806,14 @@ def stop_attempt(st, claim, code, *, retryable=False, unsent=False, conn=None):
                 )
                 report = terminal_report(st, job, attempt, code, conn)
                 st.execute(
-                    """UPDATE session_investigation_attempts SET state=$2,completed_at=$3,report=$4,result=$5 WHERE id=$1""",
+                    """UPDATE session_investigation_attempts SET state=$2,completed_at=$3,report=$4,result=$5,
+                              released_unsent=$6 WHERE id=$1""",
                     attempt["id"],
                     "released" if unused else "uncertain",
                     now,
                     Jsonb(report),
                     Jsonb({"reason": code}),
+                    complete and unsent,
                     conn=conn,
                 )
                 st.execute(

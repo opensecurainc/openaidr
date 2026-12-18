@@ -9,12 +9,10 @@ from .store import new_id
 
 _RECEIPTS = """FROM session_investigation_attempts a JOIN session_investigation_jobs j ON j.id=a.job_id AND j.tenant_id=a.tenant_id
     LEFT JOIN service_credit_receipts r ON r.tenant_id=a.tenant_id AND r.request_id=a.id
-      AND r.api_tenant_id=a.tenant_id AND r.service='investigations' AND r.origin=a.admission_origin
-    LEFT JOIN session_investigation_submissions b ON b.attempt_id=a.id AND b.tenant_id=a.tenant_id"""
+      AND r.api_tenant_id=a.tenant_id AND r.service='investigations' AND r.origin=a.admission_origin"""
 # A released attempt holds nothing only when no paid request can exist: it was
 # never dispatched, or its submission stopped before any create request left.
-_UNSENT = """a.state='released' AND (a.dispatched_at IS NULL
-      OR b.attempt_id IS NOT NULL AND b.create_started_at IS NULL AND b.remote_id IS NULL)"""
+_UNSENT = "a.state='released' AND (a.dispatched_at IS NULL OR a.released_unsent)"
 _UNKNOWN = f"""a.reserved_credits_microcredits IS NULL
       AND r.state IS DISTINCT FROM 'disabled' AND r.state IS DISTINCT FROM 'released'
       AND r.state IS DISTINCT FROM 'settled'

@@ -21,3 +21,8 @@ CREATE TRIGGER investigation_create_started_guard BEFORE UPDATE OF create_starte
     ON session_investigation_submissions FOR EACH ROW
     WHEN (OLD.create_started_at IS NOT NULL AND NEW.create_started_at IS DISTINCT FROM OLD.create_started_at)
     EXECUTE FUNCTION preserve_investigation_create_started();
+
+-- Raw retention erases the closed submission. Keep proof of a pre-send release
+-- with the attempt, alongside its immutable admission and dispatch timestamps.
+ALTER TABLE session_investigation_attempts ADD COLUMN released_unsent boolean NOT NULL DEFAULT false
+    CHECK (NOT released_unsent OR state='released');

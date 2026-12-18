@@ -277,7 +277,8 @@ def test_poll_backoff_is_limited_to_expired_cancelled_submissions_with_no_status
 
 
 @pytest.mark.parametrize("sent", [False, True])
-def test_stopped_submission_releases_only_provably_unsent_work(db, sent):
+def test_stopped_submission_releases_only_provably_unsent_work(db, sent, monkeypatch):
+    from openaidr.server import investigation_admission as admission, raw_retention
     from openaidr.server import investigation_recovery as recovery
     from openaidr.server.config import Config
     from openaidr.server.investigation_controller import Investigator
@@ -315,6 +316,13 @@ def test_stopped_submission_releases_only_provably_unsent_work(db, sent):
     else:
         assert due is None
         assert recovery.reconcile(db, config, tid, ident) is False
+
+    before = db.scalar("SELECT clock_timestamp()+interval '1 day'")
+    monkeypatch.setattr(raw_retention, "cutoff", lambda *args: before)
+    assert raw_retention.cleanup(db, tid) > 0
+    assert not db.scalar("SELECT count(*) FROM session_investigation_submissions WHERE attempt_id=$1", ident)
+    assert db.scalar(f"SELECT {admission._UNSENT} {admission._RECEIPTS} WHERE a.id=$1", ident) is (not sent)
+    assert db.scalar("SELECT reserved_credits_microcredits FROM session_investigation_attempts WHERE id=$1", ident) == 1000
 
 
 def test_old_submission_writers_default_to_possibly_sent(db):
