@@ -133,7 +133,7 @@ export default function AppHealthPage() {
         range={resourceRange}
         onRangeChange={setResourceRange}
       />}
-      {haveDevices && <SensorDowntimePanel devices={devices} sensorId={sensorId} />}
+      {devices.length > 0 && <SensorDowntimePanel devices={devices} sensorId={sensorId} />}
       <div className="mb-4 grid items-stretch gap-4 xl:grid-cols-[2.1fr_1fr]">
         {data ? <>
           <ActivityPanel data={data} stale={Boolean(error)} />

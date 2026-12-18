@@ -974,6 +974,12 @@ test("the device page lists the selected sensor's downtime periods and fits a ph
   await page.getByRole("combobox", { name: "Sensor for resource usage" }).click();
   await page.getByRole("option", { name: "Quiet build host" }).click();
   await expect(downtime.getByText("No downtime reported", { exact: true })).toBeVisible();
+  const search = page.getByRole("textbox", { name: "Search devices" });
+  await search.fill("no matching sensor");
+  await expect(downtime).toHaveCount(0);
+  await search.fill("");
+  await expect(downtime).toContainText("Quiet build host");
+  await expect(downtime.getByText("No downtime reported", { exact: true })).toBeVisible();
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
