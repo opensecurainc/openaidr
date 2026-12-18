@@ -1489,7 +1489,7 @@ test("restricted visits send no audit report and failures do not block allowed n
   await expect.poll(() => visits).toEqual([{ path: "/ai-inventory" }]);
 });
 
-test("audit categories filter and paginate visits with readable targets on desktop and mobile", async ({ page }, info) => {
+test("audit categories filter sign-ins and paginate visits with readable targets on desktop and mobile", async ({ page }, info) => {
   await mockApi(page);
   const actions = responses.audit as { items: Record<string, unknown>[]; next_cursor: string };
   const visit = {
@@ -1497,12 +1497,19 @@ test("audit categories filter and paginate visits with readable targets on deskt
     action: "dashboard.page.view", target_type: "dashboard_page", target_id: "/administration/sensors",
     details: { page: "App Health", source: "browser" },
   };
+  const signIns = [
+    { id: "sign-in-1", at: stamp(), actor: { id: user.id, name: user.name }, action: "auth.login",
+      target_type: "user", target_id: user.id, details: { method: "password", email: "owner@example.com" } },
+    { id: "sign-in-2", at: stamp(), actor: { id: "", name: "unknown@example.com" }, action: "auth.login_failed",
+      target_type: "user", target_id: "", details: { method: "password", reason: "unknown_account", email: "unknown@example.com" } },
+  ];
   const categories: string[] = [];
   await page.route("**/api/v1/audit?**", (route) => {
     const query = new URL(route.request().url()).searchParams;
     const category = query.get("category")!;
     categories.push(category);
     if (category === "actions") return route.fulfill({ json: actions });
+    if (category === "sign_ins") return route.fulfill({ json: { items: signIns, next_cursor: "" } });
     if (category === "all") return route.fulfill({ json: { items: [visit, ...actions.items], next_cursor: "" } });
     return route.fulfill({ json: query.has("cursor")
       ? { items: [{ ...visit, id: "visit-2", target_id: "/audit-logs", details: { page: "Audit Logs", source: "browser" } }], next_cursor: "" }
@@ -1512,11 +1519,12 @@ test("audit categories filter and paginate visits with readable targets on deskt
     await page.setViewportSize({ width, height: width === 390 ? 844 : 1080 });
     await page.goto("/audit-logs");
     const filter = page.getByRole("group", { name: "Audit category", exact: true });
-    const applicationActions = filter.getByRole("radio", { name: "Application actions", exact: true });
+    const applicationActions = filter.getByRole("radio", { name: "Actions", exact: true });
+    const signInAttempts = filter.getByRole("radio", { name: "Sign-ins", exact: true });
     const pageVisits = filter.getByRole("radio", { name: "Page visits", exact: true });
     const allActivity = filter.getByRole("radio", { name: "All activity", exact: true });
     await expect(applicationActions).toBeChecked();
-    for (const radio of [applicationActions, pageVisits, allActivity]) await expect(radio).toBeVisible();
+    for (const radio of [applicationActions, signInAttempts, pageVisits, allActivity]) await expect(radio).toBeVisible();
     for (const label of await filter.locator("label").all()) {
       expect(await label.evaluate((node) => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight)).toBe(true);
     }
@@ -1534,7 +1542,7 @@ test("audit categories filter and paginate visits with readable targets on deskt
     await expect(page.locator("main tbody")).toContainText("/audit-logs");
     await fits(page);
     await page.screenshot({ path: info.outputPath(`audit-page-visits-${width}.png`), fullPage: true, animations: "disabled" });
-    const description = page.getByText(/^Recorded application actions and page visits, newest first\./);
+    const description = page.getByText(/^Recorded application actions, sign-in attempts and page visits, newest first\./);
     const descriptionLines = await description.evaluate((node) =>
       node.getBoundingClientRect().height / parseFloat(getComputedStyle(node).lineHeight),
     );
@@ -1561,12 +1569,21 @@ test("audit categories filter and paginate visits with readable targets on deskt
     await expect(page.locator("main tbody tr")).toHaveCount(1);
     await expect(page.getByRole("button", { name: "Load more", exact: true })).toBeVisible();
     await page.keyboard.press("ArrowLeft");
+    await expect(signInAttempts).toBeChecked();
+    await expect(signInAttempts).toBeFocused();
+    await expect(page.locator("main tbody tr")).toHaveCount(2);
+    await expect(page.locator("main tbody tr").nth(0)).toContainText("Sign-in");
+    await expect(page.locator("main tbody tr").nth(1)).toContainText("Failed sign-in");
+    await expect(page.locator("main tbody tr").nth(1)).toContainText("unknown@example.com");
+    await fits(page);
+    await page.screenshot({ path: info.outputPath(`audit-sign-ins-${width}.png`), fullPage: true, animations: "disabled" });
+    await page.keyboard.press("ArrowLeft");
     await expect(applicationActions).toBeChecked();
     await expect(applicationActions).toBeFocused();
     await expect(page.locator("main tbody")).toContainText("policy.updated");
     await expect(page.locator("main tbody")).not.toContainText("Page visit");
   }
-  expect(new Set(categories)).toEqual(new Set(["actions", "page_views", "all"]));
+  expect(new Set(categories)).toEqual(new Set(["actions", "sign_ins", "page_views", "all"]));
 });
 
 test("refreshing and failed requests preserve loaded administrative and security records", async ({

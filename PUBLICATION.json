@@ -483,6 +483,30 @@
         "apps/desktop/src/usage.ts",
         "apps/desktop/tests/enrollment.spec.ts"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "1c809fe765d86bc092e5d7e77efcc09504cc423f",
+      "source_base_commit": "d429448e8e38c7c7851e12f6b681378c0fb1a4f7",
+      "target_base_commit": "2e12e1c3bd91befbb3404f3da223023386a949db",
+      "paths": [
+        "apps/dashboard/src/components/admin-pages.tsx",
+        "apps/dashboard/src/components/security-pages.tsx",
+        "apps/dashboard/tests/design.spec.ts",
+        "apps/dashboard/tests/user-invitations.spec.ts",
+        "docs/data-handling.md",
+        "src/openaidr/server/app.py",
+        "src/openaidr/server/cli.py",
+        "src/openaidr/server/dashboard_mcp_auth.py",
+        "src/openaidr/server/login_audit.py",
+        "src/openaidr/server/permissions.py",
+        "src/openaidr/server/store.py",
+        "tests/test_access_records.py",
+        "tests/test_dashboard_mcp.py",
+        "tests/test_login_audit.py",
+        "tests/test_server_e2e.py",
+        "tests/test_server_http.py"
+      ]
     }
   ]
 }

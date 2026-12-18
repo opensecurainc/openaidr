@@ -96,6 +96,9 @@ def main(argv=None):
     user_create.add_argument("--email", required=True)
     user_create.add_argument("--name", required=True)
     user_create.add_argument("--password-stdin", action="store_true", required=True)
+    user_create.add_argument(
+        "--approved-by", default="", help="name of the person who approved this access (recorded in the audit log)"
+    )
     user_create.add_argument("--database-url")
     user_create.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
@@ -242,12 +245,14 @@ def main(argv=None):
                 print(json.dumps(result))
                 return 1 if result["not_ready"] else 0
             elif args.command == "tenant" and args.tenant_command == "user":
+                from .permissions import approver_name
+
                 password = sys.stdin.read().rstrip("\r\n")
                 hashed = hash_password(password)
                 st.migrate()
                 try:
                     user = st.create_tenant_owner(
-                        cfg.tenant_id, args.email, args.name, hashed
+                        cfg.tenant_id, args.email, args.name, hashed, approver_name(args.approved_by)
                     )
                 except Conflict:
                     raise ValueError(

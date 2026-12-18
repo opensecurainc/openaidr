@@ -209,6 +209,9 @@ class Service:
         from openaidr_api_client.client import Connection
 
         self.cfg, self.st, self.customer = cfg, st, customer
+        from .login_audit import LoginAudit
+
+        self.login_audit = LoginAudit(st)
         self.browser_origins = {
             admin: cfg.browser_origin(admin) for admin in (False, True)
         }
@@ -281,6 +284,13 @@ class Service:
         return request.cookies.get(
             auth.cookie_name(admin=admin, secure=self.cfg.secure_cookie(admin))
         )
+
+    def invite_approval(self, invite_id):
+        try:
+            return self.st.invite_approval(invite_id)
+        except Exception:
+            log.exception("invitation approval lookup failed")
+            return {"invite_id": str(invite_id)}
 
     def audit(self, tenant, actor, action, target, ident, details=None):
         try:
@@ -532,29 +542,44 @@ class Service:
                 "invite.accept",
                 "user",
                 user["id"],
-                {"email": user["email"], "roles": assigned_roles(user)},
+                {"email": user["email"], "name": user["name"], "roles": assigned_roles(user),
+                 **self.invite_approval(inv["id"])},
             )
             return self.cookie(response({"user": self.user_view(user, tenant)}), token)
         if route != "login":
             raise APIError(404, "no such route")
         data = body(request, 64 << 10)
+        email = data.get("email", "")
         try:
-            user = st.get_user_by_email(
-                data.get("email", "")
-            )
+            user = st.get_user_by_email(email)
         except store.NotFound:
+            self.login_audit.failed(request, self.cfg.tenant_id, "password", "unknown_account", email=email)
             raise APIError(401, "invalid email or password") from None
-        require(
-            auth.check_password(user["password_hash"], data.get("password", "")),
-            "invalid email or password",
-            401,
-        )
-        require(user["status"] == "active", "account disabled", 403)
+        # A user of another tenant is unknown to this tenant backend's audit log.
+        known = not self.cfg.tenant_id or user["tenant_id"] == self.cfg.tenant_id
+
+        def denied(reason):
+            if known:
+                self.login_audit.failed(request, user["tenant_id"], "password", reason, account=user)
+            else:
+                self.login_audit.failed(request, self.cfg.tenant_id, "password", "unknown_account", email=email)
+
+        if not auth.check_password(user["password_hash"], data.get("password", "")):
+            denied("invalid_password")
+            raise APIError(401, "invalid email or password")
+        if user["status"] != "active":
+            denied("account_disabled")
+            raise APIError(403, "account disabled")
+        if not known:
+            denied("unknown_account")
         self.ensure_tenant(user["tenant_id"])
         tenant = st.get_tenant_brief(user["tenant_id"])
-        require(tenant["status"] == "active", "tenant is " + tenant["status"], 403)
+        if tenant["status"] != "active":
+            denied("tenant_inactive")
+            raise APIError(403, "tenant is " + tenant["status"])
         token = st.create_session(user["id"], user["tenant_id"])
         st.touch_login(user["id"])
+        self.login_audit.succeeded(request, tenant["id"], "password", user)
         return self.cookie(response({"user": self.user_view(user, tenant)}), token)
 
     @staticmethod
@@ -1800,7 +1825,7 @@ class Service:
                 return response(metrics)
             if path == "audit":
                 category = q.get("category", "all")
-                require(category in ("all", "actions", "page_views"), "invalid audit category")
+                require(category in ("all", "actions", "sign_ins", "page_views"), "invalid audit category")
                 return response(listing(st.list_audit(tenant, page(q), category=category), "audit"))
             if path == "events/live":
                 filters = {
@@ -2004,13 +2029,24 @@ class Service:
         ):
             uuid_param(ident)
             invite = path.startswith("users/")
-            (st.delete_invite if invite else st.revoke_enrollment_token)(tenant, ident)
+            details = None
+            if invite:
+                withdrawn = st.delete_invite(tenant, ident)
+                details = {
+                    "email": withdrawn["email"], "roles": withdrawn["roles"],
+                    "approved_by": {"type": withdrawn["created_by_type"], "id": withdrawn["created_by_id"]},
+                    "approved_at": withdrawn["created_at"].isoformat(),
+                    "accepted": withdrawn["accepted_at"] is not None,
+                }
+            else:
+                st.revoke_enrollment_token(tenant, ident)
             self.audit(
                 tenant,
                 actor,
                 "invite.delete" if invite else "enrollment_token.revoke",
                 "invite" if invite else "enrollment_token",
                 ident,
+                details,
             )
             return Response(status_code=204)
         if len(parts) == 2 and parts[0] == "users" and method in ("PATCH", "DELETE"):
@@ -2026,11 +2062,15 @@ class Service:
                 require(user["status"] == "active", "account disabled", 403)
                 require(has_role(user, "it_admin"), "requires role it_admin", 403)
                 target = st.get_user(tenant, ident, conn=conn)
+                # Compare stored ids: the path accepts any uuid spelling.
+                own = target["id"] == user["id"]
                 roles = None
                 if method == "DELETE":
-                    require(ident != user["id"], "cannot delete your own account", 409)
+                    require(not own, "cannot delete your own account", 409)
                 else:
                     require(set(data).issubset({"roles", "role", "status"}), "unexpected user fields")
+                    require(data.get("status") != "disabled" or not own,
+                            "cannot disable your own account", 409)
                     if "roles" in data or "role" in data:
                         roles = requested_roles(data)
                     require("status" not in data or data["status"] in ("active", "disabled"),
@@ -2054,14 +2094,21 @@ class Service:
                         tenant, ident, status=data.get("status", ""), roles=roles, conn=conn,
                     )
                 )
+            before = assigned_roles(target)
+            after = [] if method == "DELETE" else assigned_roles(result)
             self.audit(
                 tenant,
                 actor,
                 "user.delete" if method == "DELETE" else "user.update",
                 "user",
                 ident,
-                {**data, "roles_before": assigned_roles(target),
-                 "roles_after": [] if method == "DELETE" else assigned_roles(result)},
+                # The account row is gone after deletion: keep who it was.
+                {**data, "email": target["email"], "name": target["name"],
+                 "roles_before": before, "roles_after": after,
+                 "roles_added": [role for role in after if role not in before],
+                 "roles_removed": [role for role in before if role not in after],
+                 "status_before": target["status"],
+                 "status_after": "deleted" if method == "DELETE" else result["status"]},
             )
             return Response(status_code=204) if method == "DELETE" else response(public_record(result, "user"))
         if len(parts) == 2 and parts[0] == "sensors" and method in ("PATCH", "DELETE"):

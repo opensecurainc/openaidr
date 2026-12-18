@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 from contextlib import nullcontext
+from datetime import datetime, timezone
 from unittest.mock import Mock
 from urllib.parse import urlsplit
 
@@ -240,6 +241,10 @@ def test_configured_origin_and_native_mutations_succeed(backend, origin):
 
 def test_same_origin_delete_with_session_succeeds(client, backend):
     ident = "01000000-0000-7000-8000-000000000001"
+    backend.delete_invite.return_value = {
+        "email": "invitee@example.com", "roles": ["it_admin"], "created_by_type": "user",
+        "created_by_id": "user", "created_at": datetime.now(timezone.utc), "accepted_at": None,
+    }
     client.cookies.set(auth.CONSOLE_COOKIE, "session")
     result = client.delete(
         "/api/v1/users/invites/" + ident,
@@ -657,7 +662,7 @@ def test_password_hash_never_exposed(backend, origin):
     backend.get_admin_session.return_value = backend.get_admin_by_email.return_value
     backend.list_admins.return_value = [backend.get_admin_by_email.return_value]
     backend.create_admin.return_value = backend.get_admin_by_email.return_value
-    account = {"id": new_id(), "name": "User", "role": "viewer", "status": "active", "tenant_id": new_id(),
+    account = {"id": new_id(), "email": "user@example.com", "name": "User", "role": "viewer", "status": "active", "tenant_id": new_id(),
                "password_hash": "private", "token_hash": "private"}
     backend.list_users.return_value = [account]
     backend.get_user.return_value = account

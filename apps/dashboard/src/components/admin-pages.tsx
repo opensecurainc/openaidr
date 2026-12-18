@@ -8,6 +8,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } 
 import Link from "next/link";
 import {
   ArrowUpRight,
+  Ban,
   Check,
   Copy,
   KeyRound,
@@ -15,7 +16,9 @@ import {
   Pencil,
   RefreshCw,
   Terminal,
+  UserCheck,
   Users,
+  UserX,
 } from "lucide-react";
 import { useDashboard } from "@/components/dashboard-context";
 import { DatabaseHealthPanel } from "@/components/database-health";
@@ -256,11 +259,26 @@ export function UsersPage() {
                         : "No sign-in recorded"}
                     </TableCell>
                     <TableCell className="text-right">
-                      {hasRole(user, "it_admin") && <EditRolesDialog
-                        target={item}
-                        retainAdmin={item.status === "active" && item.roles.includes("it_admin") && (resource.data?.items ?? []).filter((account) => account.status === "active" && account.roles.includes("it_admin")).length === 1}
-                        onSaved={resource.reload}
-                      />}
+                      {hasRole(user, "it_admin") && (
+                        <div className="flex flex-wrap justify-end gap-1">
+                          <EditRolesDialog
+                            target={item}
+                            retainAdmin={item.status === "active" && item.roles.includes("it_admin") && (resource.data?.items ?? []).filter((account) => account.status === "active" && account.roles.includes("it_admin")).length === 1}
+                            onSaved={resource.reload}
+                          />
+                          {/* IT Admins manage other accounts only; the server refuses self changes. */}
+                          {item.id !== user?.id && (
+                            <>
+                              <AccountActionDialog
+                                target={item}
+                                action={item.status === "disabled" ? "enable" : "disable"}
+                                onSaved={resource.reload}
+                              />
+                              <AccountActionDialog target={item} action="remove" onSaved={resource.reload} />
+                            </>
+                          )}
+                        </div>
+                      )}
                     </TableCell>
                   </TableRow>
                 ))}
@@ -270,7 +288,7 @@ export function UsersPage() {
         )}
       </PageSection>
       <PageNotice title="Role permissions" collapsible>
-        <p>Users can have multiple roles. Access combines across their assigned roles. IT Admins can add or remove role tags for users in this tenant.</p>
+        <p>Users can have multiple roles. Access combines across their assigned roles. IT Admins can add or remove role tags for users in this tenant, and can disable, enable, or remove other users' accounts.</p>
         <dl className="divide-y">
           {ROLES.map((item) => (
             <div
@@ -347,6 +365,83 @@ function EditRolesDialog({ target, retainAdmin, onSaved }: {
             <Button type="submit" disabled={busy || !selectedRoles.length || unchanged}>{busy ? "Saving…" : "Save roles"}</Button>
           </DialogFooter>
         </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+const ACCOUNT_ACTIONS = {
+  disable: {
+    label: "Disable", icon: Ban, title: "Disable account", confirm: "Disable account", busy: "Disabling…",
+    detail: "They lose access on their next request and can't sign in until an IT Admin enables the account. Their roles are kept.",
+  },
+  enable: {
+    label: "Enable", icon: UserCheck, title: "Enable account", confirm: "Enable account", busy: "Enabling…",
+    detail: "They can sign in again with their current roles.",
+  },
+  remove: {
+    label: "Remove", icon: UserX, title: "Remove user", confirm: "Remove user", busy: "Removing…",
+    detail: "This deletes the account. They lose access on their next request, and pending invitations for this email are withdrawn. It can't be undone: to give them access again, send a new invitation. Their past actions stay in the audit log.",
+  },
+} as const;
+
+function AccountActionDialog({ target, action, onSaved }: {
+  target: TenantUser;
+  action: keyof typeof ACCOUNT_ACTIONS;
+  onSaved: () => void;
+}) {
+  const text = ACCOUNT_ACTIONS[action];
+  const Icon = text.icon;
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
+  const [error, setError] = useState("");
+  function changeOpen(value: boolean) {
+    if (submitting.current) return;
+    setOpen(value);
+    setError("");
+  }
+  async function confirm() {
+    if (submitting.current) return;
+    submitting.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      await api(`users/${target.id}`, action === "remove"
+        ? { method: "DELETE" }
+        : { method: "PATCH", body: JSON.stringify({ status: action === "enable" ? "active" : "disabled" }) });
+      onSaved();
+      setOpen(false);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : `Unable to ${text.label.toLowerCase()} the account.`);
+    } finally {
+      submitting.current = false;
+      setBusy(false);
+    }
+  }
+  const name = target.name || target.email;
+  return (
+    <Dialog open={open} onOpenChange={changeOpen}>
+      <DialogTrigger asChild>
+        <Button variant="ghost" size="xs" aria-label={`${text.label} ${name}`}><Icon />{text.label}</Button>
+      </DialogTrigger>
+      <DialogContent
+        className="max-h-[calc(100dvh-2rem)] overflow-y-auto"
+        onInteractOutside={(event) => { if (busy) event.preventDefault(); }}
+        onEscapeKeyDown={(event) => { if (busy) event.preventDefault(); }}
+      >
+        <DialogHeader>
+          <DialogTitle>{text.title}</DialogTitle>
+          <DialogDescription className="break-words">{name}{target.name && ` · ${target.email}`}</DialogDescription>
+        </DialogHeader>
+        <p className="text-sm">{text.detail}</p>
+        <ErrorMessage message={error} />
+        <DialogFooter>
+          <Button type="button" variant="outline" disabled={busy} onClick={() => changeOpen(false)}>Cancel</Button>
+          <Button type="button" variant={action === "enable" ? "default" : "destructive"} disabled={busy} onClick={() => void confirm()}>
+            {busy ? text.busy : text.confirm}
+          </Button>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );

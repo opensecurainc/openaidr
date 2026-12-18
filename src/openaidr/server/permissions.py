@@ -32,6 +32,14 @@ def assigned_roles(user):
     return [role for role in ROLES if role in value]
 
 
+def approver_name(value):
+    """An operator-supplied approver name for access audit records."""
+    value = (value or "").strip()
+    if len(value) > 200 or not value.isprintable():
+        raise ValueError("--approved-by must be a printable name of at most 200 characters")
+    return value
+
+
 def requested_roles(data):
     require(not ("roles" in data and "role" in data), "provide roles only")
     if "roles" in data:
