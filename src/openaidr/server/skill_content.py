@@ -16,6 +16,8 @@ class ContentBuffer:
         self.lock = threading.RLock()
         self.items = {}
         self.profile = None
+        self.idle_schedule = None
+        self.next_schedule = 0
 
     def prune(self):
         with self.lock:

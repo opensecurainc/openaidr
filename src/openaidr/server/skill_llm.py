@@ -4,7 +4,7 @@ import json
 import hashlib
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 
@@ -23,6 +23,7 @@ else:
     MODEL = None
 LEGACY_PROTOCOL = "skills-assess-v1"
 PILOT_SIZE = 5
+EMPTY_SCHEDULE_RETRY_SECONDS = 60
 MAX_REQUEST_BYTES = 1 << 20
 MAX_OUTPUT_TOKENS = 8192
 ACTIVE = """EXISTS (SELECT 1 FROM skill_installations i
@@ -77,12 +78,86 @@ SETTLED_SKILL = """NOT EXISTS(SELECT 1 FROM service_call_intents i
     AND (i.outcome IS NULL OR r.state IS NULL OR r.state NOT IN ('settled','released','disabled')))"""
 
 
-def schedule(st, tenant, profile, *, limit=10000, conn=None):
-    # A hash/profile is attempted at most once. Failed scans require deliberate
-    # future retry support; toggling a mode must never silently spend again.
-    st.execute("""INSERT INTO skill_llm_jobs(id,tenant_id,sha256,profile)
+@contextmanager
+def queue_transaction(st, tenant):
+    with st.transaction() as conn:
+        # Use the inventory admission lock before settings and bundle locks.
+        st.execute("SELECT pg_advisory_xact_lock(hashtextextended($1,88))", tenant, conn=conn)
+        yield conn
+
+
+def safe_to_scan(*, customer):
+    from .skill_scanning import HELD_SCAN
+
+    # Check every profile, including jobs retained after inventory cleanup.
+    usage_hold = "" if customer else """OR EXISTS (SELECT FROM model_usage u WHERE u.tenant_id=j.tenant_id
+        AND u.skill_scan_id=j.id AND (u.completed_at IS NULL OR u.cost_usd IS NULL))"""
+    return f"""b.status<>'running' AND (b.lease_until IS NULL OR b.lease_until<=clock_timestamp())
+        AND NOT {HELD_SCAN} AND NOT EXISTS (
+            SELECT FROM skill_llm_jobs j WHERE j.tenant_id=b.tenant_id AND j.sha256=b.sha256 AND
+            (j.status='running' OR j.status='pending' AND j.lease_id IS NOT NULL
+             OR j.lease_until>clock_timestamp() OR NOT {SETTLED_SKILL} {usage_hold}
+             OR EXISTS (SELECT FROM service_call_intents i WHERE i.tenant_id=j.tenant_id
+                 AND i.scope_id=j.lease_id AND i.service='skill_assessment' AND i.outcome='completed'
+                 AND NOT COALESCE((j.report->>'complete')::boolean,false))))"""
+
+
+def rescan_candidates(customer):
+    return f"""FROM skill_bundles b WHERE b.tenant_id=$1 AND (b.manifest->>'complete')::boolean
+        AND {ACTIVE} AND {safe_to_scan(customer=customer)} AND NOT EXISTS (
+            SELECT FROM skill_llm_jobs j WHERE j.tenant_id=$1 AND j.rescan AND (j.status='pending' OR
+                j.status='running' AND j.lease_until>clock_timestamp()))"""
+
+
+def rescan_count(st, tenant, *, customer):
+    return st.scalar("SELECT count(*) " + rescan_candidates(customer), tenant)
+
+
+def rescan(st, tenant, cfg, buffer, data, actor, *, customer):
+    require(set(data) == {"action", "count"} and type(data["count"]) is int and data["count"] >= 0,
+            "Confirm the number of skills to rescan.")
+    with buffer.lock:
+        current = read(st, tenant, cfg, buffer, customer=customer)
+        require(current["worker_available"], "Update or start the skill scanner before enabling model analysis.", 409)
+        require(current["key_configured"], "Configure the tenant Intelligence service connection first.", 409)
+        with queue_transaction(st, tenant) as conn:
+            # Read the committed accounting state again after waiting for bundle writers.
+            locked = st.many("SELECT b.sha256 " + rescan_candidates(customer) + " ORDER BY b.sha256 FOR UPDATE OF b",
+                             tenant, conn=conn)
+            hashes = [row["sha256"] for row in locked]
+            eligible = "SELECT b.sha256 " + rescan_candidates(customer) + " AND b.sha256=ANY($2::text[])"
+            hashes = [row["sha256"] for row in st.many(eligible, tenant, hashes, conn=conn)]
+            require(len(hashes) <= data["count"], "The eligible skill count changed. Confirm the rescan again.", 409)
+            st.execute("INSERT INTO tenant_skill_llm_settings(tenant_id) VALUES($1) ON CONFLICT DO NOTHING",
+                       tenant, conn=conn)
+            settings = st.one("SELECT budget_usd FROM tenant_skill_llm_settings WHERE tenant_id=$1 FOR UPDATE",
+                              tenant, conn=conn)
+            require(customer or settings["budget_usd"] > 0, "Service analysis is unavailable with the current resource limit.", 409)
+            st.execute("UPDATE tenant_skill_llm_settings SET mode='automatic',updated_at=now() WHERE tenant_id=$1 AND mode<>'automatic'",
+                       tenant, conn=conn)
+            queued = st.many("""INSERT INTO skill_llm_jobs(id,tenant_id,sha256,profile,rescan)
+                SELECT gen_random_uuid(),$1,sha,$3,true FROM unnest($2::text[]) sha
+                ON CONFLICT (tenant_id,sha256,profile) WHERE status IN ('pending','running') DO UPDATE
+                    SET rescan=true WHERE skill_llm_jobs.status='pending' AND skill_llm_jobs.lease_id IS NULL
+                RETURNING sha256""", tenant, hashes, buffer.llm_profile, conn=conn)
+            st.execute("""UPDATE skill_bundles SET attempts=0,
+                rescan_report_status=COALESCE(rescan_report_status,CASE WHEN report IS NOT NULL THEN
+                    CASE WHEN status='complete' AND (report->>'complete')::boolean AND (completed_at<now()-interval '1 day'
+                        AND NOT COALESCE((report->>'llm_cache')::boolean,false)
+                        OR (report->>'intel_expires_at')::timestamptz<=now()) THEN 'stale' ELSE status END END)
+                WHERE tenant_id=$1 AND sha256=ANY($2::text[])""", tenant, [j["sha256"] for j in queued], conn=conn)
+            st.execute("""INSERT INTO audit_log(id,tenant_id,actor_type,actor_id,actor_name,action,target_type,target_id,details)
+                VALUES(gen_random_uuid(),$1,$2,$3,$4,'skill_scanning.llm.rescan','skill_scanning',$5,$6)""",
+                tenant, actor.get("type", "system"), actor.get("id", ""), actor.get("name", ""), str(tenant),
+                Jsonb({"mode": "automatic", "queued": len(queued)}), conn=conn)
+    return read(st, tenant, cfg, buffer, customer=customer)
+
+
+def schedule(st, tenant, profile, *, limit=10000, customer=False, conn):
+    # Ordinary scheduling never retries an attempted hash/profile.
+    return st.execute("""INSERT INTO skill_llm_jobs(id,tenant_id,sha256,profile)
         SELECT gen_random_uuid(),b.tenant_id,b.sha256,$2 FROM skill_bundles b
-        WHERE b.tenant_id=$1 AND (b.manifest->>'complete')::boolean AND """ + ACTIVE + """
+        WHERE b.tenant_id=$1 AND (b.manifest->>'complete')::boolean AND """ + ACTIVE + " AND " + safe_to_scan(customer=customer) + """
         AND NOT EXISTS(SELECT 1 FROM skill_llm_jobs j WHERE j.tenant_id=b.tenant_id AND j.sha256=b.sha256
             AND (j.profile=$2 OR j.profile=ANY($4::text[]) AND j.status='complete'
                 AND COALESCE((j.report->>'complete')::boolean,false)))
@@ -91,6 +166,8 @@ def schedule(st, tenant, profile, *, limit=10000, conn=None):
 
 
 def save(st, tenant, cfg, buffer, data, actor, *, customer=False):
+    if isinstance(data, dict) and data.get("action") == "rescan":
+        return rescan(st, tenant, cfg, buffer, data, actor, customer=customer)
     if customer:
         from .service_skill_settings import save as customer_save
         return customer_save(st, tenant, cfg, buffer, data, actor)
@@ -101,7 +178,7 @@ def save(st, tenant, cfg, buffer, data, actor, *, customer=False):
         current = read(st, tenant, cfg, buffer)
         require(current["worker_available"], "Update or start the skill scanner before enabling model analysis.", 409)
         require(current["key_configured"], "Configure the tenant Intelligence service connection first.", 409)
-    with st.transaction() as conn:
+    with queue_transaction(st, tenant) as conn:
         st.execute("INSERT INTO tenant_skill_llm_settings(tenant_id) VALUES($1) ON CONFLICT DO NOTHING", tenant, conn=conn)
         previous = st.one("SELECT mode,budget_usd FROM tenant_skill_llm_settings WHERE tenant_id=$1 FOR UPDATE", tenant, conn=conn)
         try:
@@ -113,7 +190,7 @@ def save(st, tenant, cfg, buffer, data, actor, *, customer=False):
             require(budget > 0, "Service analysis is unavailable with the current resource limit.", 409)
         st.execute("UPDATE tenant_skill_llm_settings SET mode=$2,budget_usd=$3,budget_blocked=false,updated_at=now() WHERE tenant_id=$1", tenant, mode, budget, conn=conn)
         if mode == "off" or (mode == "pilot" and previous["mode"] != "pilot"):
-            st.execute("DELETE FROM skill_llm_jobs WHERE tenant_id=$1 AND status='pending'", tenant, conn=conn)
+            st.execute("DELETE FROM skill_llm_jobs WHERE tenant_id=$1 AND status='pending' AND lease_id IS NULL AND lease_until IS NULL", tenant, conn=conn)
         if mode == "pilot":
             # An active pilot is idempotent; a second click cannot expand it.
             pending = st.scalar("SELECT count(*) FROM skill_llm_jobs WHERE tenant_id=$1 AND status IN ('pending','running')", tenant, conn=conn)
@@ -126,7 +203,7 @@ def save(st, tenant, cfg, buffer, data, actor, *, customer=False):
     return read(st, tenant, cfg, buffer)
 
 
-def prepare(st, tenant, profile, static_profile, *, customer=False):
+def prepare(st, tenant, profile, static_profile, *, customer=False, buffer=None):
     if customer:
         from .service_skill_settings import expire
         expire(st, tenant, profile)
@@ -149,8 +226,10 @@ def prepare(st, tenant, profile, static_profile, *, customer=False):
                     binding, Jsonb({**row["report"], "complete": False}) if row["report"] else None, conn=conn)
     else:
         st.execute("""UPDATE skill_llm_jobs SET status='failed',completed_at=now()
-            WHERE tenant_id=$1 AND status='running' AND lease_until<=now()""", tenant)
-        st.execute("DELETE FROM skill_llm_jobs WHERE tenant_id=$1 AND status='pending' AND profile<>$2", tenant, profile)
+            WHERE tenant_id=$1 AND status='running' AND lease_until<=now()
+            AND NOT EXISTS (SELECT FROM service_call_intents i WHERE i.tenant_id=$1
+                AND i.scope_id=skill_llm_jobs.lease_id AND i.service='skill_assessment')""", tenant)
+        st.execute("DELETE FROM skill_llm_jobs WHERE tenant_id=$1 AND status='pending' AND lease_id IS NULL AND lease_until IS NULL AND profile<>$2", tenant, profile)
     # Restore durable results when an identical bundle returns after inventory
     # cleanup. Preserve the original assessment time, including partial results.
     eligible = """(j.profile=$2 OR j.profile=ANY($5::text[]) AND j.status='complete'
@@ -161,23 +240,36 @@ def prepare(st, tenant, profile, static_profile, *, customer=False):
             AND """ + eligible + """ AND j.report->>'mode'='llm' AND j.status IN ('complete','failed')
             ORDER BY j.tenant_id,j.sha256,(j.profile=$2) DESC,j.completed_at DESC) j
         WHERE b.tenant_id=$1 AND j.tenant_id=b.tenant_id AND j.sha256=b.sha256
-        AND (b.lease_until IS NULL OR b.lease_until<=now())
+        AND (b.lease_until IS NULL OR b.lease_until<=now()) AND b.rescan_report_status IS NULL
+        AND NOT EXISTS (SELECT FROM skill_llm_jobs newer WHERE newer.tenant_id=b.tenant_id AND newer.sha256=b.sha256
+            AND newer.rescan AND (newer.status IN ('pending','running') OR
+                newer.profile=ANY($5::text[]) AND newer.created_at>j.created_at))
         AND (b.scanner_profile<>$3 OR NOT COALESCE((b.report->>'llm_cache')::boolean,false))
-        AND ($4::text[] IS NULL OR b.sha256=ANY($4::text[]))"""
-    if customer:
-        from .skill_scanning import HELD_SCAN
-        with st.transaction() as conn:
-            rows = st.many("""SELECT b.sha256 FROM skill_bundles b JOIN skill_llm_jobs j
-                ON j.tenant_id=b.tenant_id AND j.sha256=b.sha256 WHERE b.tenant_id=$1 AND j.profile=ANY($2::text[])
-                AND j.report->>'mode'='llm' AND j.status IN ('complete','failed')
+        AND b.sha256=ANY($4::text[])"""
+    from .skill_scanning import HELD_SCAN
+    profiles = compatible_profiles(profile) if customer else [profile]
+    with st.transaction() as conn:
+        rows = st.many("""SELECT b.sha256 FROM skill_bundles b WHERE b.tenant_id=$1 AND EXISTS (
+                SELECT FROM skill_llm_jobs j
+                WHERE j.tenant_id=b.tenant_id AND j.sha256=b.sha256 AND j.profile=ANY($2::text[])
+                AND j.report->>'mode'='llm' AND j.status IN ('complete','failed'))
                 AND (b.lease_until IS NULL OR b.lease_until<=clock_timestamp())
-                ORDER BY b.sha256 FOR UPDATE OF b""", tenant, compatible_profiles(profile), conn=conn)
-            st.execute(restore + f" AND NOT {HELD_SCAN}",
-                       tenant, profile, static_profile, [row["sha256"] for row in rows], compatible_profiles(profile), conn=conn)
-    else:
-        st.execute(restore, tenant, profile, static_profile, None, [profile])
-    if st.scalar("SELECT COALESCE((SELECT mode FROM tenant_skill_llm_settings WHERE tenant_id=$1),'off')", tenant) == "automatic":
-        schedule(st, tenant, profile)
+                ORDER BY b.sha256 FOR UPDATE OF b""", tenant, profiles, conn=conn)
+        st.execute(restore + f" AND NOT {HELD_SCAN}",
+                   tenant, profile, static_profile, [row["sha256"] for row in rows], profiles, conn=conn)
+    # Skip only automatic discovery. Lease recovery and cached results above
+    # still run on every worker claim.
+    key = (tenant, profile, customer)
+    if buffer is not None and buffer.idle_schedule == key and time.monotonic() < buffer.next_schedule:
+        return
+    with queue_transaction(st, tenant) as conn:
+        if not st.scalar("SELECT EXISTS(SELECT FROM tenant_skill_llm_settings WHERE tenant_id=$1 AND mode='automatic')",
+                         tenant, conn=conn):
+            return
+        queued = schedule(st, tenant, profile, customer=customer, conn=conn)
+    if buffer is not None:
+        buffer.idle_schedule = key if queued == 0 else None
+        buffer.next_schedule = time.monotonic() + EMPTY_SCHEDULE_RETRY_SECONDS
 
 
 def pending(st, tenant, sha, *, conn=None, customer=False, profile=None):
@@ -189,10 +281,10 @@ def pending(st, tenant, sha, *, conn=None, customer=False, profile=None):
         AND ($4::text IS NULL OR j.profile=$4))""", tenant, sha, customer, profile, conn=conn))
 
 
-def attach(st, tenant, job, profile, *, customer=False):
+def attach(st, tenant, job, profile, *, customer=False, conn=None):
     rows = st.many("""UPDATE skill_llm_jobs j SET status='running',lease_id=$4,lease_until=now()+interval '660 seconds'
         FROM tenant_skill_llm_settings s WHERE j.tenant_id=$1 AND j.sha256=$2 AND j.profile=$3
-        AND s.tenant_id=j.tenant_id AND s.mode<>'off' AND ($5 OR NOT s.budget_blocked) AND j.status='pending' RETURNING j.id""", tenant, job["sha256"], profile, job["lease_id"], customer)
+        AND s.tenant_id=j.tenant_id AND s.mode<>'off' AND ($5 OR NOT s.budget_blocked) AND j.status='pending' RETURNING j.id""", tenant, job["sha256"], profile, job["lease_id"], customer, conn=conn)
     if rows:
         job["llm"] = True
 
@@ -208,12 +300,14 @@ def completed(st, tenant, sha, lease, report, *, conn):
                 AND r.api_tenant_id=i.api_tenant_id AND r.service=i.service
             WHERE i.tenant_id=$1 AND i.scope_id=$2 AND i.service='skill_assessment'
                 AND i.outcome='completed' AND r.state IN ('settled','disabled'))""", tenant, lease, conn=conn)
-    rows = st.many("""UPDATE skill_llm_jobs SET status=$4,report=$5,completed_at=now()
-        WHERE tenant_id=$1 AND sha256=$2 AND lease_id=$3 AND status='running' RETURNING id""", tenant, sha, lease,
+    rows = st.many("""UPDATE skill_llm_jobs SET status=$4,report=$5,completed_at=now(),lease_until=NULL
+        WHERE tenant_id=$1 AND sha256=$2 AND lease_id=$3 AND status='running' RETURNING id,rescan""", tenant, sha, lease,
                "complete" if succeeded else "failed",
                Jsonb(report) if report else None, conn=conn)
     if rows and report and report["mode"] == "llm":
         report["llm_cache"] = True
+        if rows[0]["rescan"]:
+            return rows[0]["id"]
 
 
 def model_connection(cfg, tenant, st=None):

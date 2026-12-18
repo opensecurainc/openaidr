@@ -202,6 +202,8 @@ def _receive(st, sensor, data, buffer, cid, sha, size, observed_at, content, *, 
             observed_at,
             conn=conn,
         )
+    if not existing or staged is not None:
+        buffer.idle_schedule = None
     if staged is not None:
         buffer.items[key] = staged
     return {
@@ -222,19 +224,20 @@ def claim(st, tenant, profile, buffer, *, llm_profile=None, model_binding=None,
         if llm_profile is not None:
             require(isinstance(llm_profile, str) and 0 < len(llm_profile) <= 256, "invalid LLM profile")
             buffer.llm_profile, buffer.llm_seen, buffer.llm_protocol = llm_profile, time.monotonic(), worker_protocol
-            skill_llm.prepare(st, tenant, llm_profile, profile, customer=customer)
-        result = _claim(st, tenant, profile, buffer, model_binding=model_binding, worker_protocol=worker_protocol)
+            skill_llm.prepare(st, tenant, llm_profile, profile, customer=customer, buffer=buffer)
+        result = _claim(st, tenant, profile, buffer, model_binding=model_binding, worker_protocol=worker_protocol,
+                        llm_profile=llm_profile, customer=customer)
         if result["job"] is not None:
-            if llm_profile:
-                skill_llm.attach(st, tenant, result["job"], llm_profile, customer=customer)
             # Transfer the only queued copy to the worker. A lost response or
             # crashed scan needs another sensor upload after its lease expires.
             result["job"]["files"] = buffer.items.pop((tenant, result["job"]["sha256"]))[2]
         return result
 
 
-def _claim(st, tenant, profile, buffer, *, model_binding=None, worker_protocol=skill_llm.LEGACY_PROTOCOL):
+def _claim(st, tenant, profile, buffer, *, model_binding=None, worker_protocol=skill_llm.LEGACY_PROTOCOL,
+           llm_profile=None, customer=False):
     hashes = [sha for owner, sha in buffer.items if owner == tenant]
+    safe_paid = skill_llm.safe_to_scan(customer=customer)
     with st.transaction() as conn:
         abandoned = st.many("""SELECT sha256 FROM skill_bundles
             WHERE tenant_id=$1 AND status='running' AND worker_protocol='skills-service-v1'
@@ -260,10 +263,17 @@ def _claim(st, tenant, profile, buffer, *, model_binding=None, worker_protocol=s
             WHERE b.tenant_id=$1 AND b.sha256=ANY($2::text[]) AND NOT {HELD_SCAN}""",
             tenant, [item["sha256"] for item in expired], conn=conn)
         rows = st.many(
-            f"""SELECT b.* FROM skill_bundles b WHERE b.tenant_id=$1 AND b.sha256=ANY($3::text[])
+            f"""SELECT b.*,j.id AS rescan_id FROM skill_bundles b
+            LEFT JOIN skill_llm_jobs j ON j.tenant_id=b.tenant_id AND j.sha256=b.sha256
+                AND j.rescan AND j.status='pending'
+            LEFT JOIN tenant_skill_llm_settings s ON s.tenant_id=b.tenant_id
+            WHERE b.tenant_id=$1 AND b.sha256=ANY($3::text[])
+            AND (j.id IS NULL OR j.profile=$4 AND s.mode<>'off' AND ($5 OR NOT s.budget_blocked))
+            AND ({safe_paid} OR NOT EXISTS (SELECT FROM skill_llm_jobs p WHERE p.tenant_id=b.tenant_id
+                AND p.sha256=b.sha256 AND p.status='pending' AND p.profile=$4))
             AND NOT {HELD_SCAN}
             AND (b.lease_until IS NULL OR b.lease_until < now())
-            AND (b.scanner_profile<>$2 OR b.status='queued' OR b.status='running'
+            AND (j.id IS NOT NULL OR b.scanner_profile<>$2 OR b.status='queued' OR b.status='running'
                  OR b.status='failed' AND b.attempts<3 AND b.retry_after<=now()
                  OR b.status='complete' AND (
                      b.completed_at < now()-interval '1 day' AND NOT COALESCE((b.report->>'llm_cache')::boolean,false)
@@ -274,7 +284,7 @@ def _claim(st, tenant, profile, buffer, *, model_binding=None, worker_protocol=s
             ORDER BY b.updated_at,b.sha256 LIMIT 1 FOR UPDATE OF b SKIP LOCKED""",
             tenant,
             profile,
-            hashes,
+            hashes, llm_profile, customer,
             conn=conn,
         )
         if not rows:
@@ -283,6 +293,10 @@ def _claim(st, tenant, profile, buffer, *, model_binding=None, worker_protocol=s
         if st.scalar(f"SELECT {HELD_SCAN} FROM skill_bundles b WHERE b.tenant_id=$1 AND b.sha256=$2",
                      tenant, row["sha256"], conn=conn):
             return {"job": None}
+        if llm_profile and skill_llm.pending(st, tenant, row["sha256"], conn=conn, customer=customer, profile=llm_profile):
+            if not st.scalar(f"SELECT {safe_paid} FROM skill_bundles b WHERE b.tenant_id=$1 AND b.sha256=$2",
+                             tenant, row["sha256"], conn=conn):
+                return {"job": None}
         lease = str(uuid.uuid4())
         attempts = (
             row["attempts"] + 1
@@ -299,6 +313,11 @@ def _claim(st, tenant, profile, buffer, *, model_binding=None, worker_protocol=s
             )
             buffer.items.pop((tenant, row["sha256"]), None)
             return {"job": None}
+        job = {"sha256": row["sha256"], "lease_id": lease, "manifest": row["manifest"]}
+        if llm_profile:
+            skill_llm.attach(st, tenant, job, llm_profile, customer=customer, conn=conn)
+        if row["rescan_id"] and not job.get("llm"):
+            return {"job": None}
         st.execute(
             """UPDATE skill_bundles SET status='running',scanner_profile=$3,lease_id=$4,
             lease_until=$5,attempts=$6,model_connection_binding=$7,worker_protocol=$8,error='',updated_at=now() WHERE tenant_id=$1 AND sha256=$2""",
@@ -312,13 +331,7 @@ def _claim(st, tenant, profile, buffer, *, model_binding=None, worker_protocol=s
             worker_protocol,
             conn=conn,
         )
-        return {
-            "job": {
-                "sha256": row["sha256"],
-                "lease_id": lease,
-                "manifest": row["manifest"],
-            }
-        }
+        return {"job": job}
 
 
 def complete(st, tenant, data, *, worker_protocol=skill_llm.LEGACY_PROTOCOL, model_binding=None):
@@ -364,9 +377,10 @@ def complete(st, tenant, data, *, worker_protocol=skill_llm.LEGACY_PROTOCOL, mod
         )
         if report:
             report["complete"] = report["complete"] and row["manifest"]["complete"]
-        skill_llm.completed(st, tenant, sha, lease, report, conn=conn)
+        rescan_id = skill_llm.completed(st, tenant, sha, lease, report, conn=conn)
         st.execute(
             """UPDATE skill_bundles SET status=$3,report=COALESCE($4,report),error=$5,lease_until=NULL,
+            rescan_report_status=CASE WHEN $4::jsonb IS NULL THEN rescan_report_status END,
             completed_at=CASE WHEN $3='complete' THEN now() ELSE completed_at END,updated_at=now(),
             retry_after=now()+interval '5 minutes' WHERE tenant_id=$1 AND sha256=$2""",
             tenant,
@@ -376,6 +390,9 @@ def complete(st, tenant, data, *, worker_protocol=skill_llm.LEGACY_PROTOCOL, mod
             messages.get(error, ""),
             conn=conn,
         )
+        if rescan_id and worker_protocol != skill_llm.LEGACY_PROTOCOL:
+            st.execute("""UPDATE skill_labels SET refresh_id=$3,attempts=0,next_attempt_at=clock_timestamp()
+                WHERE tenant_id=$1 AND sha256=$2""", tenant, sha, rescan_id, conn=conn)
     return {"accepted": True}
 
 
@@ -471,7 +488,7 @@ def _base(per_bundle=False, *, count_users=False):
     # once per bundle; narrower readers extract them only for the copies they keep.
     fact = (lambda name: "b." + name) if per_bundle else FACTS.__getitem__
     facts = """facts AS MATERIALIZED (
-        SELECT b.tenant_id,b.sha256,b.content_bytes,b.completed_at,b.status,(b.manifest->>'complete')::boolean AS bundle_complete,
+        SELECT b.tenant_id,b.sha256,b.content_bytes,b.completed_at,b.status,b.rescan_report_status,(b.manifest->>'complete')::boolean AS bundle_complete,
             r.complete AS report_complete,r.llm_cache,r.intel_expires_at,r.needs_attention,r.score,
             COALESCE(jsonb_array_length(r.issues),0) AS matches,
             CASE WHEN jsonb_typeof(r.coverage->'percent')='number'
@@ -517,11 +534,11 @@ def _base(per_bundle=False, *, count_users=False):
         {bundle_details},
         CASE WHEN b.sha256 IS NOT NULL AND {fact("bundle_complete")} THEN b.sha256 ELSE c.id::text END AS skill_id,
         CASE WHEN b.sha256 IS NULL THEN 'pending'
-             WHEN b.status='complete' AND (NOT {fact("report_complete")} OR r.status<>'ok') THEN 'partial'
-             WHEN b.status='complete' AND (
+             WHEN COALESCE(b.rescan_report_status,b.status) IN ('complete','stale') AND (NOT {fact("report_complete")} OR r.status<>'ok') THEN 'partial'
+             WHEN b.rescan_report_status IS NULL AND b.status='complete' AND (
                  b.completed_at < now()-interval '1 day' AND NOT COALESCE({fact("llm_cache")},false)
                  OR {fact("intel_expires_at")}<=now()) THEN 'stale'
-             ELSE b.status END AS scan_status,
+             ELSE COALESCE(b.rescan_report_status,b.status) END AS scan_status,
         COALESCE({fact("needs_attention")},false) AS needs_attention,{fact("score")} AS score{list_facts}
     FROM inventory_components c JOIN inventory_roots r ON r.id=c.root_id AND r.tenant_id=c.tenant_id
     JOIN sensors s ON s.id=c.sensor_id AND s.tenant_id=c.tenant_id

@@ -1140,6 +1140,9 @@ class Service:
         if path == "inventory/skills/llm" and method in ("GET", "PUT"):
             from . import customer_views, skill_llm
 
+            if method == "GET" and q.get("action") == "rescan":
+                authorize(user, "PUT", path)
+                return JSONResponse({"count": skill_llm.rescan_count(st, tenant, customer=self.customer)}, headers={"Cache-Control": "no-store"})
             result = (skill_llm.read(st, tenant, self.cfg, self.skill_content, customer=self.customer) if method == "GET"
                       else skill_llm.save(st, tenant, self.cfg, self.skill_content, data, actor, customer=self.customer))
             reply = response(customer_views.skill_settings(result))
