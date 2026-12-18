@@ -44,9 +44,9 @@ def refresh(st):
             previous = conn.execute("SELECT * FROM agent_price_catalog WHERE singleton FOR UPDATE").fetchone()
             if previous["generation"] == base["generation"] and (current, snapshot.revision) != (previous["etag"], previous["revision"]):
                 history = {}
-                if previous["revision"] and snapshot.published_at >= previous["published_at"]:
+                if previous["revision"]:
                     history = close_intervals(previous["history"], previous["rates"], previous["published_at"].timestamp(),
-                                              previous["revision"], snapshot.rows)
+                                              previous["revision"], snapshot.rows, snapshot.published_at.timestamp())
                 conn.execute(
                     """UPDATE agent_price_catalog SET generation=generation+1,revision=%s,published_at=%s,etag=%s,rates=%s,
                        license=%s,history=%s WHERE singleton""",

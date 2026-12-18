@@ -81,8 +81,18 @@ def token_cost(rates, tier, counts, attrs, *, hour_writes=0):
     return cost
 
 
-def close_intervals(history, rows, published, revision, updated):
+def close_intervals(history, rows, published, revision, updated, updated_at):
     """Retain previously witnessed rates, stopping before any unobserved gap."""
+    if updated_at < published:
+        # A rollback replaces the current rates, but does not invalidate
+        # observations that predate the restored catalog.
+        retained = {}
+        for name, intervals in history.items():
+            cutoff = updated[name][0] if name in updated else updated_at + .000001
+            for start, end, rates, source in intervals:
+                if start < cutoff:
+                    retained.setdefault(name, []).append((start, min(end, cutoff), rates, source))
+        return retained
     result = dict(history)
     for name, (start, rates) in rows.items():
         replacement = updated.get(name)

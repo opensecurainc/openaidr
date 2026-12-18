@@ -845,7 +845,8 @@ def test_price_projection_pins_current_snapshot_and_uses_witnessed_history(dashb
 
     old = feed("a", now - timedelta(hours=5), now - timedelta(hours=3), .01)
     new = feed("b", now - timedelta(hours=1), now, .02)
-    responses = iter([old, new])
+    prior = feed("d", now - timedelta(hours=8), now - timedelta(hours=6), .005)
+    responses = iter([prior, old, new])
     from test_telemetry_dashboard import concurrent_catalog_rollback
     client_factory = httpx.Client
     def serve(_):
@@ -853,6 +854,7 @@ def test_price_projection_pins_current_snapshot_and_uses_witnessed_history(dashb
         return httpx.Response(200, json=feed, headers={"etag": feed["upstream_commit"]})
     monkeypatch.setattr(pricing.httpx, "Client", lambda **kw: client_factory(
         transport=httpx.MockTransport(serve), **kw))
+    pricing.refresh(st)
     stale, _ = pricing.refresh(st)
     with st.transaction() as publisher:
         publisher.execute("SELECT revision FROM agent_price_catalog WHERE singleton FOR UPDATE")
@@ -872,6 +874,11 @@ def test_price_projection_pins_current_snapshot_and_uses_witnessed_history(dashb
     monkeypatch.setattr(pricing.httpx, "Client", lambda **kw: client_factory(transport=rollback, **kw))
     restored, _ = pricing.refresh(st)
     assert restored.revision == old["upstream_commit"] and restored.generation > stale.generation
+    # Moving back to "old" must keep earlier witnessed prices and their gaps.
+    historical = restored.rates_at(model, now - timedelta(hours=7))
+    assert historical is not None and historical[2] == prior["upstream_commit"]
+    assert restored.rates_at(model, now - timedelta(hours=5, minutes=30)) is None
+    assert len(restored.history[model]) == 1
     attrs.update({"os.user": "restored", "request_id": "restored"})
     st.ingest_telemetry(device, "logs", new_id(), cost_payload("codex", now, [("codex.api_request", attrs)]), 1)
     process_pending(st)
