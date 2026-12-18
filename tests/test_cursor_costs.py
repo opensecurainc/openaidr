@@ -71,6 +71,9 @@ def test_cost_claim_order_scope_and_contention(backend):
 def test_cursor_deltas_retry_retention_and_reports(backend):
     st, cfg, sensor, token, other, other_token, _ = backend
     tenant = sensor["tenant_id"]
+    st.execute("SELECT ensure_telemetry_partitions($1,(clock_timestamp() AT TIME ZONE 'UTC')::date-8)", tenant)
+    st.execute("ALTER TABLE telemetry_exports ALTER COLUMN storage_day SET DEFAULT ((clock_timestamp() AT TIME ZONE 'UTC')::date-8)")
+    st.execute("UPDATE tenant_telemetry_retention SET mode='7' WHERE tenant_id=$1", tenant)
     batch = new_id()
     body = encode_export("metrics", payload(), "application/x-protobuf")
     headers = {"Authorization": "Bearer " + token, "X-OpenAIDR-Batch-Id": batch,
@@ -115,9 +118,9 @@ def test_cursor_deltas_retry_retention_and_reports(backend):
         with st.transaction() as conn:
             assert telemetry_retention._drop(st, tenant, day, conn)
         st.execute("DELETE FROM telemetry_export_keys WHERE batch_id=$1", batch)
-        # Allow this test's current-day partition to be created again after
-        # explicitly retiring it; production retention removes only old days.
-        st.execute("DELETE FROM telemetry_partition_days WHERE tenant_id=$1 AND storage_day=$2", tenant, day)
+        # A retry after expiry is ingested on the current day, preserving the
+        # retired-day tombstone and the real maintenance eligibility boundary.
+        st.execute("ALTER TABLE telemetry_exports ALTER COLUMN storage_day SET DEFAULT ((clock_timestamp() AT TIME ZONE 'UTC')::date)")
         assert client.post("/otlp/v1/metrics", content=body, headers=headers).status_code == 200
         assert process_pending(st)["failed"] == 0
         assert cursor_costs.overview(st, tenant)["items"][0]["estimated_usd"] == "0.50"

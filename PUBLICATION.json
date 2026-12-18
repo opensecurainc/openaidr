@@ -1058,6 +1058,21 @@
         "src/openaidr/server/migrations/0187_downtime_recovery_setting.sql",
         "tests/test_store.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "b307949431113d77f250d547e4cc9643dea18ade",
+      "source_base_commit": "b1c2dfc0ed68880d4e9b4de1adb6fca9a1558345",
+      "target_base_commit": "4bff60ebfca201bb8ba708fbb634ee0061eadfbd",
+      "paths": [
+        "src/openaidr/server/data_lifecycle.py",
+        "src/openaidr/server/migrations/0181_restricted_telemetry_maintenance.sql",
+        "src/openaidr/server/migrations/0197_retention_session_context.sql",
+        "src/openaidr/server/telemetry_retention.py",
+        "tests/test_cursor_costs.py",
+        "tests/test_ordinary_session_detection.py",
+        "tests/test_telemetry_privileges.py"
+      ]
     }
   ]
 }

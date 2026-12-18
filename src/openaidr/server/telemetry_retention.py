@@ -4,7 +4,6 @@ from datetime import timedelta
 import time
 
 import psycopg
-from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from . import host_metrics
@@ -159,79 +158,12 @@ def cleanup_keys(st, cfg):
 
 
 def _drop(st, tenant, day, conn, record=None):
-    # Hosted upstream releases expose partition DDL through a reviewed helper
-    # rather than granting schema ownership to the application role.
-    if st.scalar("SELECT to_regprocedure('retire_telemetry_day(uuid,date,uuid)') IS NOT NULL", conn=conn):
-        previous = st.scalar('SELECT last_deleted_day FROM tenant_telemetry_retention WHERE tenant_id=$1', tenant, conn=conn)
-        removed = st.scalar('SELECT retire_telemetry_day($1,$2,$3)', tenant, day, new_id(), conn=conn)
-        if removed:
-            if record:
-                record(tenant, day)
-            st.execute('UPDATE tenant_telemetry_retention SET last_deleted_day=GREATEST(last_deleted_day,$2::date,$3::date) WHERE tenant_id=$1',
-                       tenant, previous, day, conn=conn)
-        return removed
-    # Lock session identities first. Late observations, receipts, binding, and
-    # finalization must serialize with the final safety check and removal.
-    st.scalar('''SELECT count(*) FROM (SELECT s.id FROM agent_sessions s WHERE s.tenant_id=$1
-        AND EXISTS(SELECT 1 FROM events e WHERE e.tenant_id=$1 AND e.storage_day=$2 AND e.session_id=s.id)
-        FOR UPDATE OF s NOWAIT) locked''', tenant, day, conn=conn)
-    st.scalar('''SELECT count(*) FROM (SELECT r.id FROM session_registrations r WHERE r.tenant_id=$1
-        AND EXISTS(SELECT 1 FROM agent_sessions s JOIN events e ON e.session_id=s.id AND e.tenant_id=s.tenant_id
-            WHERE s.registration_id=r.id AND e.tenant_id=$1 AND e.storage_day=$2)
-        FOR UPDATE OF r NOWAIT) locked''', tenant, day, conn=conn)
-    names = [root + '_' + tenant.replace('-', '') + '_' + day.strftime('%Y%m%d')
-             for root in ('events', 'telemetry_exports')]
-    for name in names:
-        conn.execute(sql.SQL('LOCK TABLE {} IN ACCESS EXCLUSIVE MODE NOWAIT').format(sql.Identifier(name)))
-    pending = st.scalar('''SELECT
-        EXISTS(SELECT 1 FROM telemetry_exports WHERE tenant_id=$1 AND storage_day=$2
-            AND (resource_summary IS NULL OR (signal='logs' AND (translated_at IS NULL OR costs_processed_at IS NULL))
-                OR (signal='metrics' AND service_names @> ARRAY['cursor']::text[]
-                    AND received_at>=now()-interval '30 days' AND costs_processed_at IS NULL)))
-        OR EXISTS(SELECT 1 FROM events e LEFT JOIN detect_cursors c ON c.tenant_id=e.tenant_id
-            WHERE e.tenant_id=$1 AND e.storage_day=$2 AND
-            (c.tenant_id IS NULL OR (e.received_at,e.id)>(c.last_received_at,c.last_event_id)
-             OR e.risk->>'status'='pending'
-             OR (e.received_at>=clock_timestamp()-interval '24 hours' AND
-                 (e.risk IS NULL OR e.risk->>'status'='error'))))
-        OR EXISTS(SELECT 1 FROM events e JOIN agent_sessions s ON s.id=e.session_id
-            JOIN session_registrations r ON r.id=s.registration_id
-            LEFT JOIN session_finalizations f ON f.registration_id=r.id
-            LEFT JOIN tenant_session_detection_settings settings ON settings.tenant_id=r.tenant_id
-            WHERE e.tenant_id=$1 AND e.storage_day=$2 AND r.assessment_mode='inline'
-            AND (f.snapshot_id IS NULL OR f.lifecycle NOT IN ('closed','incomplete') OR f.failure_code<>''
-                OR f.next_evaluation_at IS NOT NULL OR COALESCE(f.settings_version,0)<>COALESCE(settings.version,0)
-                OR EXISTS(SELECT 1 FROM session_input_dirty WHERE registration_id=r.id)
-                OR NOT EXISTS(SELECT 1 FROM session_snapshots WHERE id=f.snapshot_id)))
-        OR EXISTS(
-            -- Use the pending-risk and received-time indexes independently.
-            -- Probe the candidate day's session index once per waiting session.
-            WITH waiting_sessions AS (
-                SELECT session_id FROM events WHERE tenant_id=$1 AND session_id IS NOT NULL
-                    AND risk->>'status'='pending'
-                UNION
-                SELECT session_id FROM events WHERE tenant_id=$1 AND session_id IS NOT NULL
-                    AND received_at>=statement_timestamp()-interval '24 hours'
-                    AND (risk IS NULL OR risk->>'status'='error')
-            )
-            SELECT 1 FROM waiting_sessions w CROSS JOIN LATERAL (
-                SELECT 1 FROM events old WHERE old.tenant_id=$1 AND old.storage_day=$2
-                    AND old.session_id=w.session_id LIMIT 1
-            ) old_context)''', tenant, day, conn=conn)
-    if pending:
-        return False
-    if record:
+    retired = st.scalar('SELECT retire_telemetry_day($1,$2,$3)', tenant, day, new_id(), conn=conn)
+    if retired and record:
+        # Record the intent before the tenant transaction can commit, once its
+        # safety checks and locks have confirmed this is an eligible day.
         record(tenant, day)
-    for name in names:
-        conn.execute(sql.SQL('DROP TABLE {}').format(sql.Identifier(name)))
-    st.execute('UPDATE telemetry_partition_days SET retired_at=clock_timestamp() WHERE tenant_id=$1 AND storage_day=$2',
-               tenant, day, conn=conn)
-    st.execute('''UPDATE tenant_telemetry_retention SET last_deleted_day=GREATEST(last_deleted_day,$2),last_cleanup_at=clock_timestamp()
-        WHERE tenant_id=$1''', tenant, day, conn=conn)
-    st.execute('''INSERT INTO audit_log(id,tenant_id,actor_type,actor_id,actor_name,action,target_type,target_id,details)
-        VALUES($1,$2,'system','','Retention worker','telemetry.retention.delete','telemetry',$2,$3)''',
-        new_id(), tenant, Jsonb({'storage_day': day.isoformat()}), conn=conn)
-    return True
+    return retired
 
 
 def _pressure(st, tenant, row, cfg, conn):
@@ -327,8 +259,9 @@ def _tick(st, cfg, record=None, *, drain_empty=False):
                     AND (NOT $3 OR EXISTS(SELECT 1 FROM events e WHERE e.tenant_id=$1 AND e.storage_day=d.storage_day)
                         OR EXISTS(SELECT 1 FROM telemetry_exports e WHERE e.tenant_id=$1 AND e.storage_day=d.storage_day))
                     AND ($4::date IS NULL OR storage_day>$4) ORDER BY storage_day LIMIT 16'''
-                # Restore drains empty expired partitions; live disk feedback
-                # must not restart its sample wait when no raw data was removed.
+                # Empty historical partitions need draining during restore, but
+                # must not restart the live disk-feedback wait after pressure
+                # has cleared and no raw data was removed.
                 skip_empty = automatic or (not drain_empty and row['mode'] in ('automatic','unlimited'))
                 days = st.many(query, tenant, cutoff, skip_empty, row['scan_after_day'], conn=conn)
                 if not days and row['scan_after_day'] is not None:
