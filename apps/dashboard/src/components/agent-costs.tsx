@@ -1,8 +1,8 @@
 "use client";
 
 import { useTimeZone } from "@/components/time-zone-context";
-import { useEffect, useState } from "react";
-import { ArrowDown, ArrowUp, ArrowUpDown, Cpu, RefreshCw, X } from "lucide-react";
+import { useEffect, useId, useState } from "react";
+import { ArrowDown, ArrowUp, ArrowUpDown, Check, ChevronDown, Cpu, RefreshCw, X } from "lucide-react";
 import {
   Bar,
   BarChart,
@@ -26,6 +26,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   Select,
   SelectContent,
@@ -371,6 +372,8 @@ function DimensionFilter({
 }) {
   const [search, setSearch] = useState("");
   const [debounced, setDebounced] = useState("");
+  const [open, setOpen] = useState(false);
+  const popupId = useId();
   useEffect(() => {
     const timer = setTimeout(() => setDebounced(search), 250);
     return () => clearTimeout(timer);
@@ -383,16 +386,99 @@ function DimensionFilter({
     truncated && debounced ? `costs/agents/filters?${query}` : null,
   );
   const choices = truncated && debounced ? matches.data?.items || [] : options;
+  const allLabel = `All ${dimension === "reasoning_effort" ? "efforts" : dimension === "activity"
+    ? "activities" : labels[dimension].toLowerCase()}`;
+  const items = [...new Set([...choices, ...(value ? [value] : [])])];
+  if (truncated) {
+    return (
+      <Popover open={open} onOpenChange={setOpen}>
+        <PopoverTrigger asChild>
+          <Button
+            variant="outline"
+            size="sm"
+            role="combobox"
+            aria-label={`${singular[dimension]} filter`}
+            aria-haspopup="dialog"
+            aria-expanded={open}
+            aria-controls={popupId}
+            className="w-32 max-w-full @7xl/agent-costs:w-36 justify-between px-3 font-normal"
+            onKeyDown={(event) => {
+              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                event.preventDefault();
+                setOpen(true);
+              }
+            }}
+          >
+            <span className="truncate">{value ? displayDimension(dimension, value) : allLabel}</span>
+            <ChevronDown className="size-4 shrink-0 opacity-50" aria-hidden="true" />
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent
+          id={popupId}
+          aria-label={`${singular[dimension]} filter`}
+          align="start"
+          className="flex w-72 flex-col gap-2 overflow-hidden p-2"
+          onKeyDown={(event) => {
+            const typing = event.target instanceof HTMLInputElement;
+            const move = event.key === "ArrowDown" || event.key === "ArrowUp";
+            const jump = !typing && (event.key === "Home" || event.key === "End");
+            if (!move && !jump) return;
+            const options = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="option"]')];
+            if (!options.length) return;
+            event.preventDefault();
+            const current = options.indexOf(document.activeElement as HTMLButtonElement);
+            let next;
+            if (event.key === "Home") next = 0;
+            else if (event.key === "End") next = options.length - 1;
+            else if (current < 0) next = event.key === "ArrowDown" ? 0 : options.length - 1;
+            else next = (current + (event.key === "ArrowDown" ? 1 : -1) + options.length) % options.length;
+            options[next].focus();
+          }}
+        >
+          <Input
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            aria-label={`Search ${labels[dimension].toLowerCase()}`}
+            placeholder={`Search ${labels[dimension].toLowerCase()}…`}
+            className="shrink-0"
+          />
+          {matches.loading && (
+            <p role="status" className="text-xs text-muted-foreground">Searching…</p>
+          )}
+          {matches.error && (
+            <p role="alert" className="text-xs text-status-critical">Unable to search. Try again.</p>
+          )}
+          {!matches.loading && (
+            <p role="status" className="text-xs text-muted-foreground">
+              {debounced && !choices.length ? "No matches"
+                : !debounced || matches.data?.has_more ? "Search to narrow results" : `${choices.length} matches`}
+            </p>
+          )}
+          <div role="listbox" aria-label={labels[dimension]} className="min-h-0 overflow-y-auto">
+            {["", ...items].map((option) => (
+              <button
+                key={option}
+                type="button"
+                role="option"
+                aria-selected={option === value}
+                tabIndex={-1}
+                className="flex w-full items-center justify-between gap-2 rounded-sm px-2 py-1.5 text-left text-sm break-words outline-none hover:bg-accent focus:bg-accent focus:text-accent-foreground"
+                onClick={() => {
+                  onChange(option);
+                  setOpen(false);
+                }}
+              >
+                <span className="min-w-0">{option ? displayDimension(dimension, option) : allLabel}</span>
+                {option === value && <Check className="size-4 shrink-0" aria-hidden="true" />}
+              </button>
+            ))}
+          </div>
+        </PopoverContent>
+      </Popover>
+    );
+  }
   return (
-    <div className="w-32 max-w-full @7xl/agent-costs:w-36 space-y-1">
-      {truncated && (
-        <Input
-          value={search}
-          onChange={(event) => setSearch(event.target.value)}
-          aria-label={`Search ${labels[dimension].toLowerCase()}`}
-          placeholder={`Search ${labels[dimension].toLowerCase()}…`}
-        />
-      )}
+    <div className="w-32 max-w-full @7xl/agent-costs:w-36">
       <Select
         value={value ? `filter:${value}` : "all"}
         onValueChange={(next) => onChange(next === "all" ? "" : next.slice(7))}
@@ -404,40 +490,14 @@ function DimensionFilter({
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value="all">
-            All{" "}
-            {dimension === "reasoning_effort" ? "efforts" : dimension === "activity"
-              ? "activities"
-              : labels[dimension].toLowerCase()}
-          </SelectItem>
-          {[...new Set([...choices, ...(value ? [value] : [])])].map(
-            (option) => (
-              <SelectItem key={option} value={`filter:${option}`}>
-                {displayDimension(dimension, option)}
-              </SelectItem>
-            ),
-          )}
+          <SelectItem value="all">{allLabel}</SelectItem>
+          {items.map((option) => (
+            <SelectItem key={option} value={`filter:${option}`}>
+              {displayDimension(dimension, option)}
+            </SelectItem>
+          ))}
         </SelectContent>
       </Select>
-      {matches.loading && (
-        <p role="status" className="text-xs text-muted-foreground">
-          Searching…
-        </p>
-      )}
-      {matches.error && (
-        <p role="alert" className="text-xs text-status-critical">
-          Unable to search. Try again.
-        </p>
-      )}
-      {truncated && !matches.loading && (
-        <p className="text-xs text-muted-foreground">
-          {debounced && !choices.length
-            ? "No matches"
-            : !debounced || matches.data?.has_more
-              ? "Search to narrow results"
-              : `${choices.length} matches`}
-        </p>
-      )}
     </div>
   );
 }

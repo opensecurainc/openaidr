@@ -533,19 +533,21 @@ test("compact stacked user costs preserve totals, isolation, and keyboard and to
   }
 });
 
-test("cost chart supports a backend without per-user series during rollout", async ({
+test("cost chart supports older backend responses during rollout", async ({
   page,
 }) => {
   await page.route("**/api/v1/costs/agents/summary?*", async (route) => {
     const response = await route.fetch();
     const data = await response.json();
     delete data.user_series;
+    delete data.time_zone;
     await route.fulfill({ response, json: data });
   });
   await signIn(page);
   await expect(
     page.getByRole("heading", { name: "Cost over time", exact: true }),
   ).toBeVisible();
+  await expect(page.getByText("Daily estimated spend in USD · UTC", { exact: true })).toBeVisible();
   await expect(page.locator(".recharts-bar")).toHaveCount(1);
   const users = page.getByRole("table", { name: "Cost by user", exact: true });
   await expect(users.getByRole("row")).toHaveCount(5);
@@ -723,6 +725,62 @@ test("unknown prices, empty filters, network retry, and mobile layout stay expli
   });
 });
 
+test("searchable cost filters stay in one row and search inside the dropdown", async ({ page }, info) => {
+  await signIn(page, "/costs/agents", "scale@example.invalid");
+  const filters = page.getByLabel("Cost filters", { exact: true });
+  const project = filters.getByRole("combobox", { name: "Project filter", exact: true });
+  const search = page.getByRole("textbox", { name: "Search projects", exact: true });
+  await expect(search).toHaveCount(0);
+  for (const width of [2048, 1440]) {
+    await page.setViewportSize({ width, height: 1080 });
+    await expect.poll(async () => filters.getByRole("combobox").evaluateAll(controls =>
+      new Set(controls.map(control => control.getBoundingClientRect().top)).size,
+    )).toBe(1);
+    const triggerHeight = await project.evaluate(control => control.getBoundingClientRect().height);
+    expect(await filters.locator("..").evaluate(control => control.getBoundingClientRect().height)).toBe(triggerHeight);
+    await filters.locator("..").screenshot({ path: info.outputPath(`cost-filters-${width}.png`) });
+  }
+  await project.focus();
+  await project.press("ArrowDown");
+  await expect(search).toBeFocused();
+  await search.press("ArrowDown");
+  await page.keyboard.press("End");
+  await expect(page.getByRole("option").last()).toBeFocused();
+  await expect(page.getByRole("option").last()).toBeInViewport();
+  await search.fill("007");
+  await expect(page.getByText("1 matches", { exact: true })).toBeVisible();
+  await page.getByRole("option", { name: "Project 007", exact: true }).click();
+  await expect(project).toHaveText("Project 007");
+  await expect(search).toHaveCount(0);
+  await expect(project).toBeFocused();
+  await expect(page.getByText("1 of 1 calls priced", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Clear filters", exact: true }).click();
+  await expect(project).toHaveText("All projects");
+  await expect(page.getByText("130 of 130 calls priced", { exact: true })).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  for (const control of await filters.getByRole("combobox").all()) {
+    await control.scrollIntoViewIfNeeded();
+    await expect(control).toBeInViewport();
+  }
+  await project.click();
+  await expect(search).toBeInViewport();
+  await search.fill("does-not-exist");
+  await expect(page.getByText("No matches", { exact: true })).toBeVisible();
+  await search.fill("007");
+  await expect(page.getByText("1 matches", { exact: true })).toBeVisible();
+  await page.screenshot({ path: info.outputPath("cost-filter-project-search-mobile.png") });
+  await search.press("ArrowDown");
+  await expect(page.getByRole("option", { name: "All projects", exact: true })).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(page.getByRole("option", { name: "Project 007", exact: true })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(search).toHaveCount(0);
+  await expect(project).toBeFocused();
+  await expect(page.getByText("1 of 1 calls priced", { exact: true })).toBeVisible();
+  await page.screenshot({ path: info.outputPath("cost-filters-mobile.png") });
+});
+
 test("large cost teams group users, paginate models, search, and keep results visible during refresh", async ({
   page,
 }, info) => {
@@ -769,11 +827,9 @@ test("large cost teams group users, paginate models, search, and keep results vi
       exact: true,
     }),
   ).toBeVisible();
+  await page.getByRole("combobox", { name: "User filter", exact: true }).click();
   await page.getByLabel("Search users", { exact: true }).fill("007");
   await expect(page.getByText("1 matches", { exact: true })).toBeVisible();
-  await page
-    .getByRole("combobox", { name: "User filter", exact: true })
-    .click();
   await page.getByRole("option", { name: "Person 007", exact: true }).click();
   await expect(
     page.getByText("1 of 1 calls priced", { exact: true }),
@@ -786,15 +842,14 @@ test("large cost teams group users, paginate models, search, and keep results vi
     page.getByText("130 of 130 calls priced", { exact: true }),
   ).toBeVisible();
   await expect(paging).toContainText("1–25 of 130");
-  await page.getByLabel("Search users", { exact: true }).fill("");
-  await page.getByLabel("Search models", { exact: true }).fill("Guar");
-  await expect(page.getByText("2 matches", { exact: true })).toBeVisible();
   for (const [model, cost, index] of [
     ["JeV-1.13.0", 130, 1],
     ["Guardrail-1.13.0", 129, 0],
   ] as const) {
     const label = "Guardrail";
     await page.getByRole("combobox", { name: "Model filter", exact: true }).click();
+    await page.getByLabel("Search models", { exact: true }).fill("Guar");
+    await expect(page.getByText("2 matches", { exact: true })).toBeVisible();
     const options = page.getByRole("option", { name: "Guardrail", exact: true });
     await expect(options).toHaveCount(2);
     const selectedModel = page.waitForResponse((response) => {
@@ -816,9 +871,11 @@ test("large cost teams group users, paginate models, search, and keep results vi
     await page.getByRole("button", { name: "Clear filters", exact: true }).click();
     await expect(page.getByText("130 of 130 calls priced", { exact: true })).toBeVisible();
   }
+  await page.getByRole("combobox", { name: "Model filter", exact: true }).click();
   await page.getByLabel("Search models", { exact: true }).fill("Guardrail");
   await expect(page.getByText("2 matches", { exact: true })).toBeVisible();
-  await page.getByLabel("Search models", { exact: true }).fill("");
+  await page.getByLabel("Search models", { exact: true }).press("Escape");
+  await expect(page.getByRole("combobox", { name: "Model filter", exact: true })).toBeFocused();
   const refresh = page.getByRole("button", { name: "Refresh", exact: true });
   for (const action of ["Refresh", "90d"]) {
     let release!: () => void;
