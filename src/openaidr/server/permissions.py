@@ -109,6 +109,7 @@ ACCESS = (
     (("security_analyst",), "GET", r"users/(?:assignees|detection-owners)|user-risk|hook-decisions|guardrail/(?:active|devices|stats|checks|flow)|detections/(?:rankings|eligibility|pipeline|rules)"),
     (("security_analyst",), "GET", r"risk-cases(?:/[^/]+(?:/download)?)?"),
     (("security_analyst",), "PATCH", r"risk-cases/[^/]+"),
+    (("security_analyst",), "POST", r"risk-cases/(?:archive-incomplete|missed)"),
     (("security_analyst",), "GET", r"agents(?:/[^/]+(?:/sessions)?)?|events(?:/[^/]+)?|findings(?:/[^/]+)?|sessions/[^/]+(?:/events|/evidence)?"),
     (("security_analyst",), "GET", r"telemetry/exports/[^/]+|ingestion/retained-records(?:/[^/]+(?:/download)?)?"),
     (("security_analyst",), "GET PUT", r"sessions/[^/]+/detection-owner|session-registrations/[^/]+/context-scope"),
@@ -155,9 +156,9 @@ def page_allowed(user, path):
         return "it_admin" in roles
     if path in ("/costs/agents", "/costs/openaidr", "/costs/detections"):
         return bool(set(roles).intersection(("it_admin", "security_leadership")))
-    if path in ("/activity", "/user-risk", "/user-risk/findings", "/detections", "/evidence", "/telemetry",
+    if path in ("/activity", "/security-cases", "/security-cases/findings", "/security-alerts", "/security-alerts/findings", "/user-risk", "/user-risk/findings", "/detections", "/evidence", "/telemetry",
                 "/detections/preview", "/detection-rules", "/guardrail/live", "/guardrail/configuration", "/guardrail/history", "/company-knowledge",
                 "/company-knowledge/preview/policy", "/company-knowledge/preview/guardrails",
-                "/security-posture") or re.fullmatch(r"/(?:sessions|detections/reports)/[^/]+", path):
+                "/security-posture") or re.fullmatch(r"/(?:sessions|detections/reports|security-cases)/[^/]+", path):
         return "security_analyst" in roles
     return False
