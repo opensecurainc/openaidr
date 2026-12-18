@@ -293,6 +293,7 @@ def test_docker_start_timeout_is_retryable_and_does_not_create_runtime(local, mo
 
 @pytest.mark.parametrize("extracted", [False, True])
 @pytest.mark.parametrize("previous", [
+    "b0cd3841cc543f93cf0630fc1f4194e1b3ac7eb6",
     "dfe6151f309ff0b170d41f00d69c2b17a6a753a9",
     "4d52ae0063d7af8ec18267041f6fd66866d03d5b",
     "cb7471e3bf24b75451b4e89e7a0b78295d33bd7a",
