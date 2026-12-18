@@ -5,9 +5,10 @@ import { Check, Copy, TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
-export function CopyButton({ text, label = "Copy text", className }: {
+export function CopyButton({ text, label = "Copy text", showLabel = false, className }: {
   text: string | (() => string);
   label?: string;
+  showLabel?: boolean;
   className?: string;
 }) {
   const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
@@ -31,16 +32,17 @@ export function CopyButton({ text, label = "Copy text", className }: {
   return (
     <Button
       type="button"
-      variant="ghost"
-      size="icon-xs"
+      variant={showLabel ? "outline" : "ghost"}
+      size={showLabel ? "responsive" : "icon-xs"}
       className={cn("font-sans", status === "failed" && "text-destructive", className)}
-      aria-label={label}
+      aria-label={showLabel && status === "copied" ? "Copied" : label}
       aria-describedby={statusId}
       title={message || label}
       onClick={() => void copy()}
     >
       {status === "copied" ? <Check aria-hidden="true" /> : status === "failed"
         ? <TriangleAlert aria-hidden="true" /> : <Copy aria-hidden="true" />}
+      {showLabel && (status === "copied" ? "Copied" : label)}
       <span id={statusId} role="status" className="sr-only">{message}</span>
     </Button>
   );

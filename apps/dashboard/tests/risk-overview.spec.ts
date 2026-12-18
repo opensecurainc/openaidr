@@ -1,7 +1,7 @@
 import { emptyRiskCases } from "./fixtures/risk-cases";
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./dialog-fixture";
 
-// Keep scrollbars visible so layout tests exercise their effect on chart sizing.
+// Keep scrollbars visible so layout tests exercise their effect on content sizing.
 test.use({ launchOptions: { ignoreDefaultArgs: ["--hide-scrollbars"] } });
 
 const user = {
@@ -10,29 +10,6 @@ const user = {
   email: "test@example.invalid",
   roles: ["it_admin", "security_analyst", "security_leadership"],
   tenant: { id: "t", name: "Test tenant", slug: "test" },
-};
-
-const telemetry = {
-  range: "24h",
-  service: null,
-  bucket_seconds: 3600,
-  summary: {
-    exports: 0,
-    records: 0,
-    log_records: 0,
-    metric_points: 0,
-    spans: 0,
-    devices: 0,
-    online_devices: 0,
-    offline_devices: 0,
-    disabled_devices: 0,
-    last_export_at: null,
-  },
-  activity: [],
-  available_services: ["claude-code"],
-  services: [],
-  devices: [],
-  recent_exports: [],
 };
 
 const recent = new Date(Date.now() - 5 * 60 * 1000).toISOString();
@@ -63,262 +40,16 @@ function finding(
   };
 }
 
-const summary = {
-  range: "30d",
-  agents: { total: 4, active: 3 },
-  sessions: 22,
-  sensors: { total: 2, online: 1, disabled: 0, offline: 1 },
-  findings_open: { critical: 3, high: 11, medium: 3, low: 0, info: 0 },
-  by_category: [
-    { category: "destructive_command", count: 14 },
-    { category: "secret_exfiltration", count: 2 },
-  ],
-  recent_findings: [
-    { ...finding("r1", "critical", "alice"), rule_name: "JEV egress", title: "JEV egress: upload to jev.example" },
-    { ...finding("r2", "high", "bob"), rule_name: "JEV egress", title: "Secret access then egress to jev.example" },
-  ],
-  // 31 UTC day buckets, as the server returns for 30d: the oldest is partial,
-  // starting before the rolling cutoff, and its 4 findings fall outside the
-  // window. Then 3 new findings the week before last and 7 in the last week.
-  timeline: Array.from({ length: 31 }, (_, i) => ({
-    bucket: new Date(Date.UTC(2026, 7, 31 + i)).toISOString(),
-    findings: i === 0 ? 4 : i === 21 ? 3 : i === 28 ? 5 : i === 30 ? 2 : 0,
-  })),
-};
-
-// bob has eleven high findings, but alice has the only open critical one, so
-// she ranks first. carol's critical finding is resolved and does not count.
-const findings = {
-  items: [
-    finding("f1", "critical", "alice"),
-    ...Array.from({ length: 11 }, (_, i) => finding(`h${i}`, "high", "bob")),
-    finding("f4", "medium", "bob"),
-    finding("f5", "critical", "carol", "resolved"),
-  ],
-  next_cursor: "",
-};
-
-// Aggregate API fixtures; database tests verify the production aggregation.
-/** Mirrors `GET /user-risk`: group by reported account, else by OS username on one sensor. */
-function userTotals(rows: (ReturnType<typeof finding> & { account?: string })[]) {
-  type Row = { kind: "account" | "os_user"; user: string; sensor_id: string | null; users: string[]; hosts: string[]; accounts: string[]; open: Record<string, number>; openTotal: number; total: number };
-  const groups = new Map<string, Row>();
-  const severities = ["critical", "high", "medium", "low", "info"];
-  for (const row of rows) {
-    const account = row.account ?? "";
-    const key = account ? `account:${account}` : `os_user:${row.sensor_id}:${row.host.user}`;
-    const item = groups.get(key) ?? { kind: account ? "account" : "os_user", user: account || row.host.user, sensor_id: account ? null : row.sensor_id,
-      users: [], hosts: [], accounts: [], open: Object.fromEntries(severities.map((s) => [s, 0])), openTotal: 0, total: 0 };
-    item.total++;
-    if (["open", "triaged"].includes(row.status)) { item.open[row.severity]++; item.openTotal++; }
-    if (row.host.user && !item.users.includes(row.host.user)) item.users.push(row.host.user);
-    if (account && !item.accounts.includes(account)) item.accounts.push(account);
-    if (row.host.hostname && !item.hosts.includes(row.host.hostname)) item.hosts.push(row.host.hostname);
-    groups.set(key, item);
-  }
-  const items = [...groups.values()].sort((a, b) => {
-    for (const severity of severities) if (a.open[severity] !== b.open[severity]) return b.open[severity] - a.open[severity];
-    return b.total - a.total || a.user.localeCompare(b.user) || (a.sensor_id ?? "").localeCompare(b.sensor_id ?? "");
-  });
-  for (const item of items) { item.users.sort(); item.hosts.sort(); }
-  return { items, total_findings: rows.length };
-}
-
-async function mockApi(
-  page: Page,
-  overview: unknown | (() => unknown) = summary,
-  telemetryStatus = 200,
-) {
+async function mockApi(page: Page) {
   await page.route("**/api/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path.endsWith("auth/me")) return route.fulfill({ json: { user } });
     if (path.endsWith("/knowledge")) return route.fulfill({ json: { enabled: false, revision: 0, documents: [], updated_at: null } });
-    if (path.endsWith("telemetry/overview"))
-      return telemetryStatus === 200
-        ? route.fulfill({ json: telemetry })
-        : route.fulfill({
-            status: telemetryStatus,
-            json: { error: { code: "unavailable", message: "telemetry is down" } },
-          });
-    if (path.endsWith("/overview")) {
-      const body = typeof overview === "function" ? overview() : overview;
-      return body === null
-        ? route.fulfill({
-            status: 503,
-            json: { error: { code: "unavailable", message: "summary is down" } },
-          })
-        : route.fulfill({ json: body });
-    }
     if (path.endsWith("/risk-cases")) return route.fulfill({ json: emptyRiskCases() });
-    if (path.endsWith("/findings")) return route.fulfill({ json: findings });
-    if (path.endsWith("/user-risk")) return route.fulfill({ json: userTotals(findings.items) });
-    if (path.endsWith("events/live"))
-      return route.fulfill({ json: { items: [], cursor: "", more: false } });
+    if (path.endsWith("events/live")) return route.fulfill({ json: { items: [], cursor: "", more: false } });
     return route.fulfill({ json: { items: [], next_cursor: "" } });
   });
 }
-
-const widget = (page: Page, title: string) =>
-  page.getByRole("region", { name: title, exact: true });
-
-test("reported accounts group findings across devices while OS users stay per device", async ({ page }, testInfo) => {
-  await mockApi(page);
-  const desk = { hostname: "alex-desktop", sensor_id: "30000000-0000-4000-8000-00000000dead" };
-  await page.route("**/api/v1/user-risk?group=identity", (route) => route.fulfill({ json: userTotals([
-      { ...finding("work", "critical", "alice"), account: "alice@work.example" },
-      { ...finding("personal", "high", "alice"), account: "alice@personal.example" },
-      { ...finding("work-again", "medium", "alice"), account: "alice@work.example" },
-      { ...finding("shared", "high", "bob"), account: "alice@work.example" },
-      finding("laptop-alex", "low", "alex"),
-      finding("desk-alex", "low", "alex", "open", desk),
-      { ...finding("unknown", "info", ""), account: "unknown@example.com" },
-  ]) }));
-  // Registered last so it runs first: record the grouping the page asks for, then fall through.
-  const groupings: (string | null)[] = [];
-  await page.route("**/api/v1/user-risk*", (route) => { groupings.push(new URL(route.request().url()).searchParams.get("group")); return route.fallback(); });
-  await page.goto("/user-risk?view=findings");
-  const explanation = page.getByText(/^Findings are grouped by the account the agent reported/);
-  await expect(explanation).toBeHidden();
-  const help = page.locator("summary").filter({ hasText: "Findings grouped by reported identity" });
-  await expect(help).toBeVisible();
-  expect(groupings.length).toBeGreaterThan(0);
-  expect(groupings.every((group) => group === "identity")).toBe(true);
-  const table = page.getByRole("region", { name: "Findings by reported user", exact: true }).getByRole("region", { name: "Scrollable data table" });
-  await expect(table.getByRole("columnheader", { name: "Reported identity" })).toBeVisible();
-  await expect(table.getByRole("columnheader", { name: "Grouped by" })).toBeVisible();
-  const rows = table.getByRole("row");
-  await expect(rows).toHaveCount(6);
-  // One account seen on two devices and under two OS users is one person.
-  const work = rows.nth(1).getByRole("cell");
-  await expect(work.nth(0)).toHaveText("alice@work.example");
-  await expect(work.nth(1)).toHaveText("Agent accountOS users: alice, bob");
-  await expect(work.nth(3)).toHaveText("3");
-  await expect(work.nth(4)).toHaveText("3");
-  await expect(work.nth(5)).toHaveText("alice-laptop, bob-laptop");
-  await expect(page.getByRole("link", { name: "View 1 critical findings for alice@work.example", exact: true }))
-    .toHaveAttribute("href", "/user-risk/findings?account=alice%40work.example&severity=critical&status=active");
-  await expect(rows.nth(2).getByRole("cell").nth(0)).toHaveText("alice@personal.example");
-  // The same OS username on two devices without an account stays two rows.
-  const laptop = rows.nth(3).getByRole("cell");
-  await expect(laptop.nth(0)).toHaveText("alex");
-  await expect(laptop.nth(1)).toHaveText("OS user on one deviceNo account reported");
-  await expect(laptop.nth(5)).toHaveText("alex-laptop");
-  await expect(rows.nth(4).getByRole("cell").nth(0)).toHaveText("alex");
-  await expect(rows.nth(4).getByRole("cell").nth(5)).toHaveText("alex-desktop");
-  await expect(page.getByRole("link", { name: "View all open and triaged findings for alex on alex-desktop", exact: true }))
-    .toHaveAttribute("href", `/user-risk/findings?account=&username=alex&sensor_id=${desk.sensor_id}&status=active`);
-  await expect(page.getByRole("link", { name: "View all findings for alex on alex-laptop", exact: true }))
-    .toHaveAttribute("href", `/user-risk/findings?account=&username=alex&sensor_id=${sensorFor("alex")}`);
-  const unknown = rows.nth(5).getByRole("cell");
-  await expect(unknown.nth(0)).toHaveText("unknown@example.com");
-  await expect(unknown.nth(1)).toHaveText("Agent accountOS users: not reported");
-  await page.screenshot({ path: testInfo.outputPath("identity-attribution.png"), fullPage: true, animations: "disabled" });
-  await help.click();
-  await expect(explanation).toBeVisible();
-  await expect(explanation).toContainText("the same local name on different devices stays separate");
-  await expect(explanation).toContainText("across all retained findings in this tenant");
-  await expect(explanation).toContainText("not a verified identity or a risk score.");
-  await page.screenshot({ path: testInfo.outputPath("user-risk-help-expanded.png"), fullPage: true, animations: "disabled" });
-  await help.press("Enter");
-  await expect(explanation).toBeHidden();
-  await expect(help).toBeFocused();
-  await help.press("Space");
-  await expect(explanation).toBeVisible();
-  await help.press("Space");
-  await expect(explanation).toBeHidden();
-
-  await page.setViewportSize({ width: 360, height: 800 });
-  expect((await help.boundingBox())!.height).toBeGreaterThanOrEqual(40);
-  await page.screenshot({ path: testInfo.outputPath("user-risk-mobile.png"), fullPage: true, animations: "disabled" });
-  await help.click();
-  await expect(explanation).toBeVisible();
-  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
-  await page.screenshot({ path: testInfo.outputPath("user-risk-help-mobile.png"), fullPage: true, animations: "disabled" });
-  await help.click();
-  await expect(explanation).toBeHidden();
-  await page.setViewportSize({ width: 1440, height: 1080 });
-
-});
-
-test("Risky Sessions/Users keeps empty guidance brief and request errors visible", async ({ page }) => {
-  await mockApi(page);
-  let fail = false;
-  await page.route("**/api/v1/user-risk?group=identity", (route) =>
-    fail
-      ? route.fulfill({ status: 503, json: { error: { message: "Findings unavailable" } } })
-      : route.fulfill({ json: { items: [], total_findings: 0 } }),
-  );
-  await page.goto("/user-risk?view=findings");
-  await expect(page.getByText("No user findings to summarize", { exact: true })).toBeVisible();
-  await expect(page.getByText("Findings appear when collected activity matches a detection rule.", { exact: true })).toBeVisible();
-  const explanation = page.getByText(/^Findings are grouped by the account the agent reported/);
-  await expect(explanation).toBeHidden();
-  await page.locator("summary").filter({ hasText: "Findings grouped by reported identity" }).click();
-  await expect(explanation).toBeVisible();
-
-  fail = true;
-  await page.reload();
-  await expect(page.locator("main").getByRole("alert")).toContainText("Findings unavailable");
-  await expect(page.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
-  await expect(explanation).toBeHidden();
-  await expect(page.getByText("No user findings to summarize", { exact: true })).toBeHidden();
-  await expect(page.getByRole("region", { name: "Policy findings", exact: true }).getByRole("button", { name: "Finding f1", exact: true })).toBeVisible();
-});
-
-test("Risky Sessions/Users shows complete totals and distinguish stale or invalid responses", async ({ page }, info) => {
-  await mockApi(page);
-  // Per-username rows without `kind`, as an older backend returns them after a
-  // backend rollback: they render and link by OS username alone.
-  const totals = { total_findings: 520, items: [
-    { user: "panhu", hosts: ["pan-m5.local"], accounts: ["personal@example.test", "work@example.test"], total: 515, openTotal: 513,
-      open: { critical: 12, high: 501, medium: 0, low: 0, info: 0 } },
-    { user: "closed-user", hosts: [], accounts: [], total: 5, openTotal: 0,
-      open: { critical: 0, high: 0, medium: 0, low: 0, info: 0 } },
-  ] };
-  let mode = "success";
-  let release!: () => void;
-  const pending = new Promise<void>((resolve) => { release = resolve; });
-  const findingRequests: URL[] = [];
-  page.on("request", (request) => {
-    const url = new URL(request.url());
-    if (url.pathname === "/api/v1/findings") findingRequests.push(url);
-  });
-  await page.route("**/api/v1/user-risk?group=identity", async (route) => {
-    await pending;
-    if (mode === "error") return route.fulfill({ status: 503, json: { error: { message: "Totals unavailable" } } });
-    if (mode === "invalid") return route.fulfill({ json: { ...totals, items: [{ ...totals.items[0], open: {} }] } });
-    if (mode === "null") return route.fulfill({ contentType: "application/json", body: "null" });
-    return route.fulfill({ json: totals });
-  });
-  await page.goto("/user-risk?view=findings");
-  const aggregate = page.getByRole("region", { name: "Findings by reported user", exact: true });
-  await expect(aggregate.getByRole("status").filter({ hasText: "Loading" })).toBeVisible();
-  await expect(page.getByRole("region", { name: "Policy findings", exact: true }).getByRole("button", { name: "Finding f1", exact: true })).toBeVisible();
-  await expect(page.getByText("0 retained findings", { exact: false })).toHaveCount(0);
-  release();
-  await expect(page.getByText("520 retained findings across 2 reported users.", { exact: true })).toBeVisible();
-  const critical = page.getByRole("link", { name: "View 12 critical findings for panhu", exact: true });
-  await expect(critical).toHaveAttribute("href", "/user-risk/findings?username=panhu&severity=critical&status=active");
-  await expect(page.getByRole("link", { name: "View all findings for panhu", exact: true })).toHaveText("515");
-  await expect(page.getByRole("link", { name: "View all open and triaged findings for panhu", exact: true })).toHaveText("513");
-  await expect(aggregate.getByRole("button", { name: "Load more", exact: true })).toHaveCount(0);
-  await page.screenshot({ path: info.outputPath("user-risk-complete-totals.png"), fullPage: true, animations: "disabled" });
-  expect(findingRequests.length).toBeGreaterThan(0);
-  expect(findingRequests.every((url) => url.searchParams.get("source") === "policy")).toBe(true);
-  mode = "error";
-  await aggregate.getByRole("button", { name: "Refresh", exact: true }).click();
-  await expect(page.locator("main").getByRole("alert")).toContainText("Showing stale data");
-  await expect(critical).toBeVisible();
-  for (mode of ["invalid", "null"]) {
-    const response = page.waitForResponse("**/api/v1/user-risk?group=identity");
-    await page.getByRole("button", { name: "Retry", exact: true }).click();
-    await response;
-    await expect(page.locator("main").getByRole("alert")).toContainText("complete user totals");
-    await expect(critical).toHaveCount(0);
-    await expect(page.getByText("No user findings to summarize", { exact: true })).toHaveCount(0);
-  }
-
-});
 
 const investigationId = (index: number) => `10000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
 const unusualUsername = "DOMAIN\\JEV + admin&scope=all";
@@ -329,13 +60,13 @@ async function mockUserInvestigation(page: Page) {
     { ...finding(investigationId(1), "critical", "alice"), title: "Upload to jev.example", summary: "A retained upload request needs review.", product: "codex", session_id: investigationId(20) },
     { ...finding(investigationId(2), "critical", "alice", "triaged"), title: "Retained session incident", summary: "Review the retained report and cited evidence.", investigation_job_id: investigationId(21), investigation_attempt_id: investigationId(22), snapshot_id: investigationId(23), session_id: investigationId(20) },
     finding(investigationId(3), "critical", "bob"),
-    finding(investigationId(4), "high", "alice"),
+    { ...finding(investigationId(4), "high", "alice"), title: "Imported history finding", historical: true },
     finding(investigationId(5), "critical", "alice", "resolved"),
     finding(investigationId(6), "critical", ""),
     finding(investigationId(7), "high", unusualUsername),
+    { ...finding(investigationId(9), "medium", "carol"), title: "Medium finding outside the summary count" },
     { ...finding(investigationId(8), "critical", "alice"), title: "Older matching finding" },
   ];
-  await page.route("**/api/v1/user-risk?group=identity", (route) => route.fulfill({ json: userTotals(rows) }));
   const requests: URL[] = [];
   await page.route("**/api/v1/findings**", (route) => {
     const url = new URL(route.request().url());
@@ -345,9 +76,10 @@ async function mockUserInvestigation(page: Page) {
       const matches = rows.filter((f) => (!q.has("username") || f.host.user === q.get("username"))
         && (!q.has("account") || ("account" in f ? f.account : "") === q.get("account"))
         && (!q.has("sensor_id") || f.sensor_id === q.get("sensor_id"))
-        && (!q.has("severity") || f.severity === q.get("severity"))
+        && (!q.has("severity") || (q.get("severity") === "critical_high" ? ["critical", "high"].includes(f.severity) : f.severity === q.get("severity")))
         && (!q.has("status") || (q.get("status") === "active" ? ["open", "triaged"].includes(f.status) : f.status === q.get("status")))
-        && (!q.has("source") || (q.get("source") === "incident" ? "investigation_job_id" in f : !("investigation_job_id" in f))));
+        && (!q.has("source") || (q.get("source") === "incident" ? "investigation_job_id" in f : !("investigation_job_id" in f)))
+        && (!q.has("historical") || ("historical" in f && f.historical) === (q.get("historical") === "true")));
       const start = q.has("cursor") ? 2 : 0;
       return route.fulfill({ json: { items: matches.slice(start, start + 2), next_cursor: start + 2 < matches.length ? "next" : "" } });
     }
@@ -360,7 +92,59 @@ async function mockUserInvestigation(page: Page) {
   return requests;
 }
 
-test("Risky Sessions/Users policy findings load independently and retain filters, pagination, and evidence", async ({ page }, info) => {
+test("finding details reject a partial response or an unrelated finding and allow a retry", async ({ page }) => {
+  await mockUserInvestigation(page);
+  const id = investigationId(1);
+  let attempt = 0;
+  await page.route(`**/api/v1/findings/${id}`, async route => {
+    if (++attempt === 1) return route.fulfill({ json: { items: [] } });
+    if (attempt === 2) return route.fulfill({ json: {
+      finding: finding(investigationId(2), "critical", "alice"), events: [], notes: [], actions: [],
+    } });
+    return route.fallback();
+  });
+  await page.goto(`/security-cases/findings?finding=${id}`);
+  const detail = page.getByRole("dialog", { name: "Finding details" });
+  for (let i = 1; i <= 2; i++) {
+    await expect.poll(() => attempt).toBe(i);
+    await expect(detail.getByRole("alert")).toContainText("Finding details do not match");
+    await expect(detail.getByRole("button", { name: /^Delete/ })).toHaveCount(0);
+    await detail.getByRole("button", { name: "Retry" }).click();
+  }
+  await expect(detail).toContainText("Upload to jev.example");
+});
+
+test("historical findings are badged, explained, and filtered by origin from the URL", async ({ page }) => {
+  const requests = await mockUserInvestigation(page);
+  await page.goto("/security-cases/findings?username=alice&historical=true");
+  const table = page.getByRole("table");
+  await expect(table.getByRole("row")).toHaveCount(2);
+  const row = table.getByRole("row").nth(1);
+  await expect(row).toContainText("Imported history finding");
+  await expect(row.getByText("Historical", { exact: true })).toBeVisible();
+  expect(requests.at(-1)!.searchParams.get("historical")).toBe("true");
+  await expect(page.getByRole("button", { name: "Remove origin filter" })).toHaveText("Origin: Historical");
+  await row.getByRole("button", { name: "Imported history finding", exact: true }).click();
+  const detail = page.getByRole("dialog", { name: "Finding details" });
+  await expect(detail.getByText("Historical", { exact: true })).toBeVisible();
+  await expect(detail).toContainText("It sent no alert and does not start an investigation automatically.");
+  if (process.env.OPENAIDR_HISTORICAL_SCREENSHOT) await page.screenshot({ path: `${process.env.OPENAIDR_HISTORICAL_SCREENSHOT}-finding.png` });
+  await page.keyboard.press("Escape");
+
+  // Live activity excludes the imported finding; removing the filter shows every origin.
+  await page.getByRole("combobox", { name: "Origins" }).click();
+  await page.getByRole("option", { name: "Live activity", exact: true }).click();
+  await expect(page).toHaveURL(/historical=false/);
+  await expect(table).not.toContainText("Imported history finding");
+  await expect(table.getByText("Historical", { exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "Remove origin filter" }).click();
+  await expect(page).not.toHaveURL(/historical=/);
+  expect(requests.at(-1)!.searchParams.has("historical")).toBe(false);
+  await page.goto("/security-cases/findings?historical=maybe");
+  await expect(page.getByRole("alert").filter({ hasText: "This link contains an invalid finding filter or finding ID." })).toBeVisible();
+});
+
+test("User findings retain policy filters, pagination, evidence, and stale-state recovery", async ({ page }, info) => {
   const requests = await mockUserInvestigation(page);
   let release!: () => void;
   const pending = new Promise<void>((resolve) => { release = resolve; });
@@ -370,11 +154,10 @@ test("Risky Sessions/Users policy findings load independently and retain filters
     if (fail) return route.fulfill({ status: 503, json: { error: { message: "Policy findings unavailable" } } });
     return route.fallback();
   });
-  await page.goto("/user-risk?view=findings");
-  const aggregate = page.getByRole("region", { name: "Findings by reported user", exact: true });
-  const policy = page.getByRole("region", { name: "Policy findings", exact: true });
-  await expect(aggregate).toContainText("8 retained findings across 4 reported users.");
-  await expect(policy.getByText("Loading policy findings…", { exact: true })).toBeVisible();
+  await page.goto("/security-cases/findings?source=policy");
+  // The region title changes when the severity filter changes.
+  const policy = page.getByRole("region").filter({ has: page.getByRole("button", { name: "Refresh", exact: true }) });
+  await expect(policy.getByText("Loading findings…", { exact: true })).toBeVisible();
   release();
   const upload = policy.getByRole("button", { name: "Upload to jev.example", exact: true });
   await expect(upload).toBeVisible();
@@ -386,7 +169,6 @@ test("Risky Sessions/Users policy findings load independently and retain filters
     await page.setViewportSize(viewport);
     await policy.getByRole("button", { name: "Refresh", exact: true }).scrollIntoViewIfNeeded();
     await expect(policy.getByRole("button", { name: "Refresh", exact: true })).toBeInViewport();
-    expect((await aggregate.boundingBox())!.y).toBeLessThan((await policy.boundingBox())!.y);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.screenshot({ path: info.outputPath(`user-risk-policy-findings-${viewport.width}.png`), fullPage: true, animations: "disabled" });
     await upload.click();
@@ -395,14 +177,14 @@ test("Risky Sessions/Users policy findings load independently and retain filters
     await expect(detail.getByRole("link", { name: "View session details" })).toHaveAttribute("href", `/sessions/${investigationId(20)}`);
     await detail.getByRole("button", { name: "Close", exact: true }).click();
   }
+  await policy.locator("summary").filter({ hasText: "Edit filters" }).click();
   await policy.getByRole("combobox", { name: "Statuses" }).click();
   await page.getByRole("option", { name: "resolved", exact: true }).click();
   await expect(policy.getByRole("button", { name: `Finding ${investigationId(5)}`, exact: true })).toBeVisible();
   await expect(upload).toHaveCount(0);
   await policy.getByRole("combobox", { name: "Severities" }).click();
   await page.getByRole("option", { name: "high", exact: true }).click();
-  await expect(policy.getByText("No policy findings match", { exact: true })).toBeVisible();
-  await expect(aggregate).toContainText("8 retained findings across 4 reported users.");
+  await expect(policy.getByText("No findings match these filters", { exact: true })).toBeVisible();
   await policy.getByRole("combobox", { name: "Severities" }).click();
   await page.getByRole("option", { name: "critical", exact: true }).click();
   const resolved = policy.getByRole("button", { name: `Finding ${investigationId(5)}`, exact: true });
@@ -415,26 +197,17 @@ test("Risky Sessions/Users policy findings load independently and retain filters
   await policy.getByRole("button", { name: "Refresh", exact: true }).click();
   await expect(policy.getByRole("alert")).toContainText("Showing stale data");
   await expect(resolved).toBeVisible();
-  await expect(aggregate).toContainText("8 retained findings across 4 reported users.");
   fail = false;
   await policy.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(policy.getByRole("alert")).toHaveCount(0);
   await expect(resolved).toBeVisible();
 });
 
-test("Risky Sessions/Users counts open URL-filtered findings and retain evidence context", async ({ page }, info) => {
+test("User findings retain URL filters, pagination, and evidence context", async ({ page }, info) => {
   const requests = await mockUserInvestigation(page);
-  await page.goto("/user-risk?view=findings");
   const device = `account=&username=alice&sensor_id=${sensorFor("alice")}`;
-  const critical = page.getByRole("link", { name: "View 3 critical findings for alice on alice-laptop", exact: true });
-  await expect(critical).toBeVisible();
-  await expect(page.getByRole("link", { name: "alice", exact: true })).toHaveAttribute("href", `/user-risk/findings?${device}&status=active`);
-  await expect(page.getByRole("link", { name: "View all findings for alice on alice-laptop", exact: true })).toHaveAttribute("href", `/user-risk/findings?${device}`);
-  await expect(page.getByRole("link", { name: "View all open and triaged findings for alice on alice-laptop", exact: true })).toHaveAttribute("href", `/user-risk/findings?${device}&status=active`);
-  await page.screenshot({ path: info.outputPath("user-risk-investigation-links.png"), fullPage: true, animations: "disabled" });
-  await critical.focus();
-  await page.keyboard.press("Enter");
-  await expect(page).toHaveURL(new RegExp(`/user-risk/findings\\?${device}&severity=critical&status=active$`));
+  await page.goto(`/security-cases/findings?${device}&severity=critical&status=active`);
+  await expect(page.getByRole("link", { name: "Back to Security Cases", exact: true })).toHaveAttribute("href", "/security-cases");
   const results = page.getByRole("region", { name: "Critical findings for alice on alice-laptop", exact: true });
   await expect(page.getByRole("button", { name: "Remove device filter", exact: true })).toHaveText("Device: alice-laptop");
   await expect(page.getByRole("button", { name: "Remove account filter", exact: true })).toHaveText("Account: Not reported");
@@ -479,19 +252,27 @@ test("Risky Sessions/Users counts open URL-filtered findings and retain evidence
   await page.getByRole("button", { name: "Remove status filter", exact: true }).click();
   await expect(results.getByRole("button", { name: "Upload to jev.example", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Clear all filters", exact: true }).click();
-  await expect(page).toHaveURL(/\/user-risk\/findings$/);
-  await expect(page.getByRole("region", { name: "Findings", exact: true })).toContainText("All users, severities, statuses, and sources.");
+  await expect(page).toHaveURL(/\/security-cases\/findings$/);
+  await expect(page.getByRole("region", { name: "Findings", exact: true })).toContainText("All users, severities, statuses, sources, and origins.");
 });
 
 test("User findings preserve exact and missing usernames on mobile and reject invalid links", async ({ page }, info) => {
   await page.setViewportSize({ width: 390, height: 720 });
   const requests = await mockUserInvestigation(page);
-  await page.goto("/user-risk?view=findings");
-  await page.getByRole("link", { name: "View 1 critical findings for unattributed users on unnamed device", exact: true }).click();
+  // The Overview summary's critical and high count opens this combined filter.
+  await page.goto("/security-cases/findings?status=active&severity=critical_high");
+  await expect(page.getByRole("heading", { name: "Critical + High findings", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Remove severity filter", exact: true })).toHaveText("Severity: Critical + High");
+  await expect(page.getByText("Medium finding outside the summary count")).toHaveCount(0);
+  expect(requests.at(-1)?.searchParams.get("severity")).toBe("critical_high");
+  expect(requests.at(-1)?.searchParams.get("status")).toBe("active");
+  await page.goto(`/security-cases/findings?account=&username=&sensor_id=${sensorFor("")}&severity=critical&status=active`);
   await expect(page.getByRole("region", { name: "Critical findings for unattributed users on unnamed device", exact: true })).toContainText("User not reported");
   expect(requests.at(-1)?.searchParams.get("username")).toBe("");
-  await page.getByRole("link", { name: "Back to Risky Sessions/Users" }).click();
-  await page.getByRole("link", { name: `View 1 high findings for ${unusualUsername} on ${unusualUsername}-laptop`, exact: true }).click();
+  await page.getByRole("link", { name: "Back to Security Cases", exact: true }).click();
+  await expect(page).toHaveURL(/\/security-cases$/);
+  await expect(page.getByRole("heading", { name: "Security Cases", exact: true })).toBeVisible();
+  await page.goto(`/security-cases/findings?account=&username=${encodeURIComponent(unusualUsername)}&sensor_id=${sensorFor(unusualUsername)}&severity=high&status=active`);
   await expect(page.getByRole("heading", { name: `High findings for ${unusualUsername} on ${unusualUsername}-laptop`, exact: true })).toBeVisible();
   expect(new URL(page.url()).searchParams.get("username")).toBe(unusualUsername);
   await expect(page.getByRole("combobox", { name: "Statuses" })).toBeHidden();
@@ -524,8 +305,9 @@ test("User findings preserve exact and missing usernames on mobile and reject in
   await expect(page).not.toHaveURL(/finding=/);
   const before = requests.length;
   await page.goto("/user-risk/findings?username=alice&severity=unsupported");
+  await expect(page).toHaveURL(/\/security-cases\/findings\?username=alice&severity=unsupported$/);
   await expect(page.locator("main").getByRole("alert")).toContainText("invalid finding filter");
   expect(requests.length).toBe(before);
-  await page.goto(`/user-risk/findings?finding=${investigationId(999)}`);
+  await page.goto(`/security-cases/findings?finding=${investigationId(999)}`);
   await expect(detail.getByRole("alert")).toContainText("Finding not found");
 });

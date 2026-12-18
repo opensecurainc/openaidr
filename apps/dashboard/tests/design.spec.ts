@@ -1,8 +1,8 @@
 import { activityFixture } from "./fixtures/activity-flow";
 import { creditFixture } from "./fixtures/credits";
 import { mkdir } from "node:fs/promises";
-import { emptyRiskCases } from "./fixtures/risk-cases";
-import { test, expect, type Page } from "@playwright/test";
+import { emptyRiskCases, emptyRiskReview, riskCaseQueue } from "./fixtures/risk-cases";
+import { test, expect, type Page } from "./dialog-fixture";
 import { createElement } from "react";
 import { renderToString } from "react-dom/server";
 import { TimeZoneProvider, useTimeZone } from "../src/components/time-zone-context";
@@ -510,6 +510,8 @@ async function mockApi(
     const url = new URL(route.request().url());
     const key = url.pathname.replace("/api/v1/", "");
     if (key === "costs/hook-estimates") return route.fulfill({ json: { range: url.searchParams.get("range") || "30d", items: [] } });
+    if (key === "risk-cases/queue") return route.fulfill({ json: riskCaseQueue([], url.searchParams) });
+    if (key === "risk-cases/review") return route.fulfill({ json: emptyRiskReview() });
     if (key === "risk-cases") return route.fulfill({ json: emptyRiskCases() });
     if (key === "detections/pipeline") return route.fulfill({ json: {
       range: new URL(route.request().url()).searchParams.get("range") || "30d", since: now, until: now,
@@ -857,9 +859,17 @@ for (const [timezoneId, locale] of [
       }, metadata![1]);
       await expect(build).toHaveText(new RegExp(`^OpenAIDR \\d{4}\\.\\d{1,2}\\.\\d{1,2}\\+[0-9a-f]{7,40}`));
       await expect(build).toContainText(expected);
-      await page.reload();
-      await expect(build).toHaveText(new RegExp(`^OpenAIDR \\d{4}\\.\\d{1,2}\\.\\d{1,2}\\+[0-9a-f]{7,40}`));
-      await expect(build).toContainText(expected);
+      const fresh = await page.context().newPage();
+      fresh.on("pageerror", (error) => errors.push(error.message));
+      try {
+        await mockApi(fresh);
+        await fresh.goto("/costs/openaidr");
+        const freshBuild = fresh.locator("header [data-slot=build-info]");
+        await expect(freshBuild).toHaveText(new RegExp(`^OpenAIDR \\d{4}\\.\\d{1,2}\\.\\d{1,2}\\+[0-9a-f]{7,40}`));
+        await expect(freshBuild).toContainText(expected);
+      } finally {
+        await fresh.close();
+      }
       for (const width of [1440, 640, 390]) {
         await page.setViewportSize({ width, height: 900 });
         await fits(page);
@@ -879,12 +889,13 @@ for (const [timezoneId, locale] of [
   });
 }
 
-test("Security Posture is hidden from navigation while policy configuration and direct access remain available", async ({ page }, info) => {
-  await mockApi(page);
+test("Security Posture is hidden from navigation while policy configuration and direct access remain available", async ({ context }, info) => {
   for (const width of [1440, 390]) {
+    const page = await context.newPage();
+    await mockApi(page);
     await page.setViewportSize({ width, height: width === 390 ? 844 : 1080 });
-    await page.goto("/user-risk");
-    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Risky Sessions/Users");
+    await page.goto("/security-alerts");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Security Cases");
     if (width === 390) {
       await page.getByRole("button", { name: "Open navigation", exact: true }).click();
     }
@@ -896,7 +907,7 @@ test("Security Posture is hidden from navigation while policy configuration and 
       nav.getByRole("link", { name: "Overview", exact: true })
         .and(nav.locator('a[href="/"]')),
     ).toBeVisible();
-    await expect(nav.getByRole("link", { name: "Risky Sessions/Users", exact: true })).toBeVisible();
+    await expect(nav.getByRole("link", { name: "Security Cases", exact: true })).toBeVisible();
     await fits(page);
     await page.screenshot({ path: info.outputPath(`security-posture-hidden-${width}.png`), animations: "disabled" });
     await nav.getByRole("link", { name: "Company Policy and Knowledge", exact: true }).click();
@@ -905,11 +916,16 @@ test("Security Posture is hidden from navigation while policy configuration and 
     if (width === 390) {
       await expect(page.getByRole("dialog", { name: "Workspace navigation" })).toBeHidden();
     }
-    await page.goto("/security-posture");
-    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Security Posture");
-    await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toHaveText("Detection and ResponseSecurity Posture");
-    await expect(page.getByRole("heading", { name: "Prevention policy", exact: true })).toBeVisible();
-    await fits(page);
+    const bookmark = await context.newPage();
+    await mockApi(bookmark);
+    await bookmark.setViewportSize({ width, height: width === 390 ? 844 : 1080 });
+    await bookmark.goto("/security-posture");
+    await expect(bookmark.getByRole("heading", { level: 1 })).toHaveText("Security Posture");
+    await expect(bookmark.getByRole("navigation", { name: "Breadcrumb" })).toHaveText("Detection and ResponseSecurity Posture");
+    await expect(bookmark.getByRole("heading", { name: "Prevention policy", exact: true })).toBeVisible();
+    await fits(bookmark);
+    await bookmark.close();
+    await page.close();
   }
 });
 
@@ -1104,15 +1120,19 @@ test(`App Enrollment creates through the ${mode} button${mdm ? " in silent MDM m
   const section = page.getByRole("region", { name: "Enrollment tokens", exact: true });
   const header = section.locator('[data-slot="card-header"]');
   await expect(header.getByRole("button")).toHaveText(labels);
-  let previous = null;
-  for (const label of labels) {
-    const button = header.getByRole("button", { name: label, exact: true });
-    const bounds = (await button.boundingBox())!;
-    if (previous) {
-      expect(bounds.x).toBeGreaterThan(previous.x + previous.width);
-      expect(Math.abs(bounds.y - previous.y)).toBeLessThan(1);
-    }
-    previous = bounds;
+  await header.evaluate(node => Promise.all(
+    (node.closest(".fade-in")?.getAnimations() ?? []).map(animation => animation.finished),
+  ));
+  const actionBounds = await header.getByRole("button").evaluateAll(buttons => buttons.map(button => {
+    const { x, y, width } = button.getBoundingClientRect();
+    return { x, y, width };
+  }));
+  expect(actionBounds).toHaveLength(labels.length);
+  for (let index = 1; index < actionBounds.length; index++) {
+    const previous = actionBounds[index - 1];
+    const bounds = actionBounds[index];
+    expect(bounds.x).toBeGreaterThan(previous.x + previous.width);
+    expect(Math.abs(bounds.y - previous.y)).toBeLessThan(1);
   }
   await header.screenshot({ path: info.outputPath("enrollment-actions-desktop.png") });
   await page.setViewportSize({ width: 390, height: 600 });
@@ -1270,7 +1290,7 @@ test("sidebar scrollbar matches the navigation and keeps all links reachable", a
     { width: 390, height: 600 },
   ]) {
     await page.setViewportSize(viewport);
-    await page.goto("/detections");
+    await page.goto("/security-alerts");
     if (viewport.width < 1024) {
       await page.getByRole("button", { name: "Open navigation", exact: true }).click();
     }
@@ -1309,23 +1329,36 @@ test("sidebar scrollbar matches the navigation and keeps all links reachable", a
 });
 
 test("every dashboard page follows heading, table, and responsive layout rules", async ({
-  page,
+  page: mobile,
+  context,
 }, info) => {
   test.setTimeout(180_000);
+  await context.addInitScript(() => {
+    document.addEventListener("DOMContentLoaded", () => {
+      const style = document.createElement("style");
+      style.textContent = "*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}";
+      document.head.appendChild(style);
+    }, { once: true });
+  });
   const errors: string[] = [];
   const previews: string[] = [];
-  page.on("request", (request) => {
-    if (new URL(request.url()).pathname.startsWith("/previews/")) previews.push(request.url());
-  });
-  page.on("pageerror", (error) => errors.push(error.message));
-  await mockApi(page);
+  function observe(page: Page) {
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname.startsWith("/previews/")) previews.push(request.url());
+    });
+    page.on("pageerror", (error) => errors.push(error.message));
+  }
+  observe(mobile);
+  await mockApi(mobile);
   for (const width of [1440, 390]) {
-    await page.setViewportSize({ width, height: width === 390 ? 844 : 1080 });
+    await mobile.setViewportSize({ width, height: width === 390 ? 844 : 1080 });
     if (width === 390) {
-      await page
+      await mobile.goto("/");
+      await mobile
         .getByRole("button", { name: "Open navigation", exact: true })
         .click();
-      const drawer = page.getByRole("dialog", { name: "Workspace navigation" });
+      const drawer = mobile.getByRole("dialog", { name: "Workspace navigation" });
+      await expect(drawer).toBeVisible();
       await expect(
         drawer
           .getByRole("navigation", { name: "Workspace navigation" })
@@ -1337,16 +1370,17 @@ test("every dashboard page follows heading, table, and responsive layout rules",
       await expect(
         drawer.getByRole("button", { name: "Sign out" }),
       ).toBeVisible();
-      await page.keyboard.press("Escape");
+      await mobile.keyboard.press("Escape");
       await expect(drawer).toBeHidden();
       await expect(
-        page.getByRole("button", { name: "Open navigation", exact: true }),
+        mobile.getByRole("button", { name: "Open navigation", exact: true }),
       ).toBeFocused();
     }
     for (const entry of navigation.flatMap<NavigationPage>(
       (group) => group.pages,
     )) {
       await test.step(`${width}: ${entry.path}`, async () => {
+        const page = width === 390 ? mobile : await mobile.context().newPage();
         if (width === 390) {
           await page
             .getByRole("button", { name: "Open navigation", exact: true })
@@ -1354,12 +1388,16 @@ test("every dashboard page follows heading, table, and responsive layout rules",
           const drawer = page.getByRole("dialog", {
             name: "Workspace navigation",
           });
+          await expect(drawer).toBeVisible();
           await drawer
             .getByRole("link", { name: entry.navTitle ?? entry.title, exact: true })
             .and(drawer.locator(`a[href="${entry.path}"]`))
             .click();
           await expect(drawer).toBeHidden();
         } else {
+          observe(page);
+          await mockApi(page);
+          await page.setViewportSize({ width, height: 1080 });
           await page.goto(entry.path);
         }
         await expect(page.getByRole("heading", { level: 1 })).toHaveText(
@@ -1391,6 +1429,7 @@ test("every dashboard page follows heading, table, and responsive layout rules",
           fullPage: true,
           animations: "disabled",
         });
+        if (width !== 390) await page.close();
       });
     }
   }
@@ -1641,8 +1680,6 @@ test("refreshing and failed requests preserve loaded administrative and security
       "Review sensitive commands",
     ],
     ["/administration/server", "system/status", "Server version"],
-    ["/user-risk?view=findings", "findings", "Unusual command execution", "Policy findings"],
-    ["/user-risk?view=findings", "user-risk", "reviewer", "Findings by reported user"],
     ["/audit-logs", "audit", "policy.updated"],
     ["/security-posture", "response/policy", "Review sensitive commands"],
     ["/detection-rules", "detections/rules", "Command review"],
@@ -1857,9 +1894,7 @@ test("empty, initial error, and restricted pages remain distinct", async ({
     ["/administration/users", "No users returned"],
     ["/administration/enrollment", "No enrollment tokens"],
     ["/company-knowledge", "No fixed rules"],
-    ["/detections", "No investigation reports match"],
     ["/guardrail/configuration", "No fixed rules"],
-    ["/user-risk?view=findings", "No user findings to summarize"],
     ["/audit-logs", "No audit records yet"],
     ["/security-posture", "No prevention rules configured."],
     ["/detection-rules", "No rules returned"],
@@ -1885,9 +1920,7 @@ test("empty, initial error, and restricted pages remain distinct", async ({
     "/administration/users",
     "/administration/enrollment",
     "/company-knowledge",
-    "/detections",
     "/guardrail/configuration",
-    "/user-risk?view=findings",
     "/audit-logs",
     "/security-posture",
     "/detection-rules",
@@ -2225,11 +2258,20 @@ test.describe("time zone preference", () => {
     await expect(local).toBeChecked();
     await expect(local.locator("..")).toHaveAttribute("title", "Local time: America/Los_Angeles");
     await expect.poll(() => page.evaluate(() => localStorage.length)).toBe(0);
-    await page.getByRole("combobox", { name: "Service filter" }).click();
+    const service = page.getByRole("combobox", { name: "Service filter" });
+    await service.click();
     await page.getByRole("option", { name: "review-agent", exact: true }).click();
+    await expect(service).toContainText("review-agent");
+    await expect(service).toBeFocused();
     const chart = page.getByLabel("Stacked chart of log records, metric points, and spans by received time", { exact: true });
-    await chart.getByRole("application").focus();
-    await page.keyboard.press("ArrowRight");
+    async function showReadout() {
+      await chart.scrollIntoViewIfNeeded();
+      const application = chart.getByRole("application");
+      await application.focus();
+      await expect(application).toBeFocused();
+      await page.keyboard.press("ArrowRight");
+    }
+    await showReadout();
     const readout = chart.locator(".recharts-tooltip-wrapper");
     await expect(readout).toContainText("PDT");
     const before = requests.length;
@@ -2237,15 +2279,13 @@ test.describe("time zone preference", () => {
     await page.keyboard.press("ArrowRight");
     await expect(utc).toBeChecked();
     await expect(utc).toBeFocused();
-    await chart.getByRole("application").focus();
-    await page.keyboard.press("ArrowRight");
+    await showReadout();
     await expect(readout).toContainText("UTC");
     await expect(page.getByRole("combobox", { name: "Service filter" })).toContainText("review-agent");
     expect(requests).toHaveLength(before);
     await expect(page.getByRole("tab", { name: /^(Chart|Table)$/ })).toHaveCount(0);
     await local.check();
-    await chart.getByRole("application").focus();
-    await page.keyboard.press("ArrowRight");
+    await showReadout();
     await expect(readout).toContainText("PDT");
     await expect(page.locator("header [data-slot=build-info]")).toContainText(/P[DS]T/);
     await page.screenshot({ path: info.outputPath("time-zone-local.png"), animations: "disabled" });

@@ -1,4 +1,5 @@
 import path from "node:path";
+import { SECURITY_CASES_PATH, SECURITY_FINDINGS_PATH } from "./src/lib/navigation";
 import type { NextConfig } from "next";
 import { PHASE_DEVELOPMENT_SERVER } from "next/constants";
 import { buildInfo } from "../../scripts/build-version.mjs";
@@ -26,6 +27,13 @@ export default function config(phase: string): NextConfig {
           ...["/mcp", "/authorize", "/token", "/revoke", "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource/mcp"].map((route) => ({ source: route, destination: `${backend}${route}` })),
         ]
       : [];
+  },
+  async redirects() {
+    // Preserve query strings; browsers inherit the original fragment.
+    return [
+      ...["/detections", "/user-risk", "/security-alerts"].map((source) => ({ source, destination: SECURITY_CASES_PATH, permanent: false })),
+      ...["/user-risk/findings", "/security-alerts/findings"].map((source) => ({ source, destination: SECURITY_FINDINGS_PATH, permanent: false })),
+    ];
   },
   async headers() {
     return [

@@ -1,6 +1,6 @@
 // Production dashboard flows with synthetic API state and retained evidence.
 import { createHash } from "node:crypto";
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./dialog-fixture";
 import { expectPublicNames } from "./public-names";
 import { mockClipboard } from "./fixtures/clipboard";
 import type {
@@ -296,9 +296,31 @@ async function readOnly(page: Page, trace: Awaited<ReturnType<typeof mockArchive
   await expect(page.getByRole("button", { name: /^(Approve once|Reject|Revoke approval|Consume|Retry investigation)$/ })).toHaveCount(0);
 }
 
+test("session actions stay unavailable for an unrelated session or missing projection", async ({ page }) => {
+  const data = fixture();
+  await mockArchive(page, data);
+  let attempt = 0;
+  await page.route(`**/api/v1/sessions/${SESSION}/detection?**`, async route => {
+    if (++attempt === 1) return route.fulfill({ json: { ...data.summary, projection: null } });
+    if (attempt === 2) return route.fulfill({ json: {
+      ...data.summary, session: { ...data.summary.session, id: id(901) },
+    } });
+    return route.fallback();
+  });
+  await page.goto(`/sessions/${SESSION}`);
+  for (let i = 1; i <= 2; i++) {
+    await expect.poll(() => attempt).toBe(i);
+    const alert = page.getByRole("alert").filter({ hasText: "Session details do not match" });
+    await expect(alert).toBeVisible();
+    await expect(page.getByRole("region", { name: "Session overview" })).toHaveCount(0);
+    await alert.getByRole("button", { name: "Retry" }).click();
+  }
+  await expect(page.getByRole("region", { name: "Session overview" })).toBeVisible();
+});
+
 test("an incident opens its exact retained investigation and separates recorded action states", async ({ page }, info) => {
   const data = fixture(), trace = await mockArchive(page, data);
-  await page.goto("/user-risk/findings?source=incident");
+  await page.goto("/security-alerts/findings?source=incident");
   await page.getByRole("button", { name: data.finding.title, exact: true }).click();
   const detail = page.getByRole("dialog", { name: "Finding details" });
   const link = detail.getByRole("link", { name: "View retained session investigation" });
@@ -410,57 +432,6 @@ test("action histories load and retry independently while empty and unavailable 
   await readOnly(page, trace);
 });
 
-test("queue prioritizes reports with all outcomes and directs policy findings to Risky Sessions/Users", async ({ page }, info) => {
-  const data = fixture();
-  data.reports[0].title = "Attempted credential upload during repository review";
-  data.reports[0].summary = "The agent attempted an external credential upload outside the stated task. Delivery is unconfirmed; verify exposure before selecting a response.";
-  data.reports.push({ ...data.reports[0], id: id(82), job_id: id(82), outcome: "no_actionable_findings", verdict: "true_positive_non_malicious", title: "Approved diagnostics reviewed" },
-    { ...data.reports[0], id: id(83), job_id: id(83), outcome: "inconclusive", verdict: null, title: "Upload delivery remains unknown" },
-    { ...data.reports[0], id: id(84), job_id: id(84), outcome: "no_actionable_findings", verdict: "false_positive", title: "Quoted command did not run" });
-  const controls: Controls = {};
-  const trace = await mockArchive(page, data, controls);
-  await page.goto("/detections");
-  const reports = page.getByRole("region", { name: "Investigation reports", exact: true });
-  const policy = page.getByRole("region", { name: "Policy findings", exact: true });
-  await expect(reports.getByRole("link", { name: data.reports[0].title, exact: true })).toHaveAttribute("href", REPORT_PINNED);
-  await expect(reports.getByRole("list", { name: "Investigation report list" }).getByRole("listitem")).toHaveCount(4);
-  await expect(reports.getByText("True Positive Non-malicious", { exact: true })).toBeVisible();
-  await expect(reports.getByText("False Positive", { exact: true })).toBeVisible();
-  await expect(reports.getByText("Investigation incomplete", { exact: true })).toBeVisible();
-  await expect(reports.getByText(/^Confidence:/)).toHaveCount(0);
-  await expect(policy).toHaveCount(0);
-  expect(trace.reads.some((url) => url.pathname.endsWith("/findings"))).toBe(false);
-  await reports.getByRole("combobox", { name: "Report outcomes" }).click();
-  await page.getByRole("option", { name: "True Positive", exact: true }).click();
-  await expect.poll(() => trace.reads.some((url) => url.pathname.endsWith("/session-investigations") &&
-    url.searchParams.get("outcome") === "true_positive")).toBe(true);
-  await expect(reports.getByRole("list", { name: "Investigation report list" }).getByRole("listitem")).toHaveCount(1);
-  await expect(page.locator('main [role="status"]').filter({ hasText: /Loading|Checking access/ })).toHaveCount(0);
-  for (const viewport of [{ width: 1440, height: 1080 }, { width: 390, height: 844 }]) {
-    await page.setViewportSize(viewport);
-    await expect(reports.getByRole("link", { name: data.reports[0].title, exact: true })).toBeVisible();
-    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
-    await expect(page.getByRole("heading", { level: 1 })).toBeInViewport();
-    await expect(reports.getByRole("heading", { name: "Investigation reports", exact: true })).toBeInViewport();
-    expect((await reports.boundingBox())!.y).toBeLessThan((await page.getByRole("region", { name: "Detection pipeline", exact: true }).boundingBox())!.y);
-    await page.screenshot({ path: info.outputPath(`report-queue-${viewport.width}.png`), fullPage: true, animations: "disabled" });
-  }
-  controls.incidentFailure = true;
-  await reports.getByRole("button", { name: "Refresh reports", exact: true }).click();
-  await expect(reports.getByRole("alert")).toContainText("Showing the last successful reports.");
-  await expect(reports.getByRole("link", { name: data.reports[0].title, exact: true })).toBeVisible();
-  controls.incidentFailure = false;
-  controls.incidentEmpty = true;
-  await reports.getByRole("button", { name: "Refresh reports", exact: true }).click();
-  await expect(reports.getByText("No investigation reports match", { exact: true })).toBeVisible();
-  await expect(policy).toHaveCount(0);
-  const coverage = page.locator("details").filter({ has: page.locator("summary").filter({ hasText: "Detection coverage" }) });
-  await coverage.locator("summary").click();
-  await expect(coverage.getByRole("link", { name: "Risky Sessions/Users", exact: true })).toHaveAttribute("href", "/user-risk?view=findings");
-  await readOnly(page, trace);
-});
-
 test("large evidence uploads retain progress in attempt history", async ({ page }, info) => {
   const data = fixture();
   const upload = { input_bytes: 10 * 1048576, request_bytes: 8 * 1048576, batches: 3, received: [0], complete: false, runtime_seconds: 360 };
@@ -544,10 +515,9 @@ test("standalone reports present the full investigation and preserve scoped evid
   });
   Object.assign(data.report.report!.findings[0], { category: "data_exposure", confidence: "medium", tags: ["agent_compromise"] });
   const trace = await mockArchive(page, data);
-  await page.goto("/detections");
   const auditVisit = page.waitForRequest((request) => request.url().endsWith("/api/v1/audit/page-views")
     && request.postDataJSON()?.path?.startsWith("/detections/reports/"));
-  await page.getByRole("link", { name: data.reports[0].title, exact: true }).click();
+  await page.goto(REPORT_PINNED);
   expect((await auditVisit).postDataJSON()).toEqual({ path: `/detections/reports/${JOB}` });
   await expect(page).toHaveURL(new RegExp(`/detections/reports/${JOB}\\?attempt=${ATTEMPT}&snapshot=${SNAPSHOT}$`));
   const report = page.getByRole("region", { name: "Investigation report", exact: true });
@@ -958,7 +928,7 @@ function deletionPlan(kind: "findings" | "investigations", expanded = false) {
 }
 
 async function openFindingDeletion(page: Page) {
-  await page.goto(`/user-risk/findings?finding=${FINDING}`);
+  await page.goto(`/security-cases/findings?finding=${FINDING}`);
   await page.getByRole("dialog", { name: "Finding details" }).getByRole("button", { name: "Delete finding", exact: true }).click();
   return page.getByRole("dialog", { name: "Delete finding?", exact: true });
 }
@@ -1070,7 +1040,7 @@ test("data deletion of investigation results clears the selected report and retu
 test("data deletion is unavailable to analysts without IT Admin and blocks running investigations", async ({ page }) => {
   const data = fixture(), controls: Controls = { userRoles: ["security_analyst"] };
   const trace = await mockArchive(page, data, controls);
-  await page.goto(`/user-risk/findings?finding=${FINDING}`);
+  await page.goto(`/security-cases/findings?finding=${FINDING}`);
   await expect(page.getByRole("dialog", { name: "Finding details" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Delete finding", exact: true })).toHaveCount(0);
   await page.goto(PINNED);

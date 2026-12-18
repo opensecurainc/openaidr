@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./dialog-fixture";
 import { historyFixture } from "./fixtures/guardrail-history";
 import { activityFixture } from "./fixtures/activity-flow";
 import { expectPublicNames } from "./public-names";
@@ -261,7 +261,8 @@ test("live activity sits below the flow with independent filters and pause contr
   await feed.getByRole("button", { name: "Show all kinds" }).click();
 
   await flow.getByRole("button", { name: "Pause view" }).click();
-  records.push({ ...records[0], id: "new-check", created_at: iso(0) });
+  await expect(flow.getByRole("button", { name: "Resume live", exact: true })).toBeVisible();
+  records.push({ ...records[0], id: "new-check", created_at: new Date().toISOString() });
   arrivals = [event("f1", "response", 0, { text: "Live response while checks are paused" })];
   await expect(detail).toContainText("Live response while checks are paused");
   await expect(flow).toContainText("3 matching checks");
@@ -891,14 +892,16 @@ test("Guardrail Configuration distinguishes unavailable settings from an empty t
 const overviewSummary = {
   generated_at: "2026-10-21T22:00:00Z",
   sources: [
-    { id: "1", path: "/", title: "Findings and coverage", scope: "Open and triaged findings now; sensor records now.", status: "available", captured_at: "2026-10-21T21:59:50Z", facts: { findings_open: { critical: 3, high: 11 } } },
+    { id: "1", path: "/", title: "Overview activity", scope: "Completed checks in the shared activity flow.", status: "available", captured_at: "2026-10-21T21:59:50Z", facts: { guardrail: { completed: 100 } } },
     { id: "2", path: "/ai-skills", title: "AI Skills", scope: "All installed skills and their assessment coverage now.", status: "unavailable", captured_at: "2026-10-21T21:59:55Z", facts: {} },
     { id: "3", path: "/costs/agents", title: "AI Agent Costs", scope: "Estimated agent cost over the last 24 hours.", status: "available", captured_at: "2026-10-21T21:59:56Z", facts: { cost_usd: 1321.64 } },
     { id: "4", path: "/administration/app", title: "App Health", scope: "Sensor records now.", status: "available", captured_at: "2026-10-21T21:59:57Z", facts: { sensors_offline: 4 } },
+    { id: "5", path: "/security-alerts", title: "Security Cases", scope: "Session cases needing review now, including older open cases.", status: "available", captured_at: "2026-10-21T21:59:58Z", facts: { needs_review: 17 } },
+    { id: "6", path: "/ai-supply-chain", title: "Supply chain components", scope: "Component records with assessment findings, not unique vulnerabilities.", status: "available", captured_at: "2026-10-21T21:59:58Z", facts: { records_with_critical_findings: 3, records_with_high_findings: 11 } },
   ],
   items: [
-    { topic: "Detection", headline: "17", caption: "sessions over the risk threshold", text: "Warning: Investigations are off; 17 sessions meet the risk threshold (7d).", detail: "Session investigations are disabled. Review detection coverage before interpreting findings as a full assessment.", tone: "warning", citations: ["1"] },
-    { topic: "Findings", headline: "14", caption: "open critical and high findings", text: "3 critical and 11 high findings remain open or triaged.", detail: "These are reported findings, not confirmed incidents. Review the underlying evidence.", tone: "critical", citations: ["1"] },
+    { topic: "Detection", headline: "17", caption: "session cases needing review", text: "Warning: 17 session cases need review.", detail: "Includes older open cases. These cases still need an analyst verdict.", tone: "warning", citations: ["5"] },
+    { topic: "Findings", headline: "14", caption: "component records with findings", text: "3 component records have critical findings; 11 have high findings.", detail: "These counts describe component records, not unique vulnerabilities. Review current assessments.", tone: "critical", citations: ["6"] },
     { topic: "Coverage", headline: "4 of 9", caption: "sensor records offline", text: "Skill assessment coverage is unavailable; 4 of 9 sensor records are offline.", detail: "The skills source could not be read. Sensor counts describe enrollments, not unique physical devices.", tone: "warning", citations: ["1", "2", "3", "4"] },
     { topic: "Guardrail", text: "Shadow mode is active. Failed checks allow the action.", detail: "An evaluated denial does not prove enforcement. Native permissions still apply.", tone: "info", citations: ["1"] },
     { topic: "Assets", headline: "23", caption: "application groups awaiting a decision", text: "23 application groups await a decision.", detail: "Approval is separate from a security assessment.", tone: "high", citations: ["1"] },
@@ -932,9 +935,9 @@ test("Overview replaces charts with a cited summary and the shared activity flow
   await page.goto("/");
   const summary = page.getByRole("region", { name: "AI summary", exact: true });
   const flow = page.getByRole("region", { name: "Activity flow", exact: true });
-  await expect(summary).toContainText("3 critical and 11 high");
+  await expect(summary).toContainText("3 component records have critical findings");
   // Topics label the icons, most urgent first, without repeating in the body or losing legacy items without headlines.
-  await expect(summary.getByRole("article")).toHaveText([/^FindingsCritical14 open critical and high findings 3 critical/, /^AssetsHigh23 /, /^DetectionWarning17 /, /^CoverageWarning4 of 9 /, /^GuardrailInfoShadow mode/, /^CostsInfo\$1,321\.64 /]);
+  await expect(summary.getByRole("article")).toHaveText([/^FindingsCritical14 component records with findings 3 component/, /^AssetsHigh23 /, /^DetectionWarning17 /, /^CoverageWarning4 of 9 /, /^GuardrailInfoShadow mode/, /^CostsInfo\$1,321\.64 /]);
   for (const item of overviewSummary.items) {
     const card = summary.getByRole("article", { name: item.topic, exact: true });
     const heading = card.getByRole("heading", { level: 3, name: item.topic, exact: true });
@@ -945,10 +948,21 @@ test("Overview replaces charts with a cited summary and the shared activity flow
     await expect(icon).toBeVisible();
     await expect(icon).toHaveAttribute("aria-hidden", "true");
   }
-  await expect(summary.getByRole("article", { name: "Detection", exact: true })).toContainText("Investigations are off");
+  await expect(summary.getByRole("article", { name: "Detection", exact: true })).toContainText("17 session cases need review");
   await expect(summary.getByRole("article", { name: "Detection", exact: true })).not.toContainText("Warning:");
   await expect(summary.getByRole("article", { name: "Costs", exact: true }).getByRole("link", { name: "Costs", exact: true })).toHaveAttribute("href", "/costs/agents");
-  await expect(summary.getByRole("article", { name: "Findings", exact: true }).getByRole("link")).toHaveCount(0);
+  await expect(summary.getByRole("article", { name: "Findings", exact: true }).getByRole("link", { name: "Findings", exact: true })).toHaveAttribute("href", "/ai-supply-chain");
+  await expect(summary.getByRole("article", { name: "Detection", exact: true }).getByRole("link", { name: "Detection", exact: true })).toHaveAttribute("href", "/security-alerts");
+  const visiblePaths = await page.getByRole("navigation", { name: "Workspace navigation", exact: true }).getByRole("link").evaluateAll((links) => links.map((link) => link.getAttribute("href")));
+  for (const source of overviewSummary.sources) {
+    let path = source.path;
+    if (path === "/security-alerts") {
+      const response = await page.request.get(path, { maxRedirects: 0 });
+      expect(response.status()).toBe(307);
+      path = new URL(response.headers().location, page.url()).pathname;
+    }
+    expect(visiblePaths).toContain(path);
+  }
   await expect(flow.getByRole("button", { name: "Allow 93", exact: true })).toBeVisible();
   await expect(flow.getByLabel("Guardrail measurements")).not.toContainText("USD");
   await expect(flow.getByRole("button", { name: "Guardrail cost details" })).toHaveCount(0);
@@ -991,7 +1005,10 @@ test("Overview replaces charts with a cited summary and the shared activity flow
   // A citation opens its source page directly; a citation of Overview itself shows the source details.
   const coverage = summary.getByRole("article", { name: "Coverage", exact: true });
   await expect(coverage.getByRole("link", { name: "Source 2: AI Skills", exact: true })).toHaveAttribute("href", "/ai-skills");
-  await coverage.getByRole("button", { name: "Source 1: Findings and coverage", exact: true }).click();
+  // Findings from component assessments link to their visible inventory page.
+  await expect(summary.getByRole("article", { name: "Findings", exact: true }).getByRole("link", { name: "Source 6: Supply chain components", exact: true }))
+    .toHaveAttribute("href", "/ai-supply-chain");
+  await coverage.getByRole("button", { name: "Source 1: Overview activity", exact: true }).click();
   const sources = page.getByRole("dialog", { name: "Summary sources", exact: true });
   await expect(sources.locator("#summary-source-1")).toHaveClass(/border-primary/);
   await expect(sources).toContainText("Unavailable");
@@ -1003,8 +1020,8 @@ test("Overview replaces charts with a cited summary and the shared activity flow
   await expect(sources.locator("#summary-source-3")).toHaveClass(/border-primary/);
   await sources.getByRole("button", { name: "Close", exact: true }).click();
   await summary.getByRole("button", { name: "Full summary", exact: true }).click();
-  await expect(page.getByRole("dialog", { name: "AI summary", exact: true })).toContainText("not confirmed incidents");
-  await expect(page.getByRole("dialog", { name: "AI summary", exact: true }).getByRole("heading", { level: 3 }).first()).toHaveText("CriticalFindings: 14 open critical and high findings");
+  await expect(page.getByRole("dialog", { name: "AI summary", exact: true })).toContainText("not unique vulnerabilities");
+  await expect(page.getByRole("dialog", { name: "AI summary", exact: true }).getByRole("heading", { level: 3 }).first()).toHaveText("CriticalFindings: 14 component records with findings");
   await page.keyboard.press("Escape");
   await flow.getByRole("button", { name: "Deny 4", exact: true }).click();
   await flow.getByRole("button", { name: "Explore activity", exact: true }).click();
@@ -1031,7 +1048,7 @@ test("Overview keeps the previous summary when refresh fails and does not invent
   await mockOverview(page);
   await page.goto("/");
   const summary = page.getByRole("region", { name: "AI summary", exact: true });
-  await expect(summary).toContainText("3 critical and 11 high");
+  await expect(summary).toContainText("3 component records have critical findings");
   await page.setViewportSize({ width: 1280, height: 720 });
   let finishRefresh!: () => void;
   const pendingRefresh = new Promise<void>((resolve) => { finishRefresh = resolve; });
@@ -1057,10 +1074,10 @@ test("Overview keeps the previous summary when refresh fails and does not invent
     finishRefresh();
   }
   await expect(summary.getByRole("alert")).toContainText("Showing the previous summary");
-  await expect(summary).toContainText("3 critical and 11 high");
+  await expect(summary).toContainText("3 component records have critical findings");
   await page.reload();
   await expect(summary.getByRole("alert")).toContainText("Assistant unavailable");
-  await expect(summary).not.toContainText("3 critical");
+  await expect(summary).not.toContainText("3 component");
   await page.route("**/api/v1/overview/summary", (route) => route.fulfill({ json: { items: [] } }));
   await summary.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(summary.getByRole("alert")).toContainText("incomplete summary");
@@ -1078,7 +1095,7 @@ test("Overview shows a saved summary during generation and reuses the fresh resu
     generations++;
     await pending;
     saved = { ...overviewSummary, generated_at: "2026-10-21T22:10:00Z", items: overviewSummary.items.map((item) =>
-      item.topic === "Findings" ? { ...item, text: "2 critical and 8 high findings remain open or triaged." } : item) };
+      item.topic === "Findings" ? { ...item, text: "2 component records have critical findings; 8 have high findings." } : item) };
     stale = false;
     await route.fulfill({ json: saved });
   });
@@ -1086,12 +1103,12 @@ test("Overview shows a saved summary during generation and reuses the fresh resu
   await page.goto("/");
   const summary = page.getByRole("region", { name: "AI summary", exact: true });
   try {
-    await expect(summary).toContainText("3 critical and 11 high");
+    await expect(summary).toContainText("3 component records have critical findings");
     await expect(summary.getByRole("status")).toBeVisible();
     await expect(summary.getByRole("status")).toHaveText("Refreshing summary…");
     await expect(summary.getByRole("button", { name: "Regenerate", exact: true })).toBeDisabled();
     await summary.getByRole("button", { name: "Full summary", exact: true }).click();
-    await expect(page.getByRole("dialog", { name: "AI summary", exact: true })).toContainText("not confirmed incidents");
+    await expect(page.getByRole("dialog", { name: "AI summary", exact: true })).toContainText("not unique vulnerabilities");
     await expect(page.getByRole("dialog", { name: "AI summary", exact: true })).toContainText("Summaries refresh hourly in the background.");
     await page.keyboard.press("Escape");
     await expect(page.getByRole("region", { name: "Activity flow", exact: true }).getByRole("button", { name: "Allow 93", exact: true })).toBeVisible();
@@ -1104,10 +1121,10 @@ test("Overview shows a saved summary during generation and reuses the fresh resu
   } finally {
     finish();
   }
-  await expect(summary).toContainText("2 critical and 8 high");
+  await expect(summary).toContainText("2 component records have critical findings");
   await expect(summary.getByRole("status")).toHaveCount(0);
   await page.reload();
-  await expect(summary).toContainText("2 critical and 8 high");
+  await expect(summary).toContainText("2 component records have critical findings");
   await expect(summary.getByRole("button", { name: "Regenerate", exact: true })).toBeEnabled();
   expect(generations).toBe(1);
 });
@@ -1147,7 +1164,7 @@ for (const legacy of [false, true]) {
     } finally {
       finish();
     }
-    await expect(summary).toContainText("3 critical and 11 high");
+    await expect(summary).toContainText("3 component records have critical findings");
     await expect(summary.getByRole("status")).toHaveCount(0);
     await expect(summary.getByRole("button", { name: "Regenerate", exact: true })).toBeEnabled();
   });
@@ -1157,11 +1174,11 @@ test("Overview removes a saved summary when refresh loses authorization", async 
   await mockOverview(page);
   await page.goto("/");
   const summary = page.getByRole("region", { name: "AI summary", exact: true });
-  await expect(summary).toContainText("3 critical and 11 high");
+  await expect(summary).toContainText("3 component records have critical findings");
   await page.route("**/api/v1/overview/summary", (route) => route.fulfill({ status: 403, json: { error: "Access denied" } }));
   await summary.getByRole("button", { name: "Regenerate", exact: true }).click();
   await expect(summary.getByRole("alert")).toContainText("Access denied");
-  await expect(summary).not.toContainText("3 critical and 11 high");
+  await expect(summary).not.toContainText("3 component records have critical findings");
   await expect(summary.getByRole("button", { name: "Full summary", exact: true })).toHaveCount(0);
 });
 
@@ -1171,7 +1188,7 @@ for (const role of ["it_admin", "security_leadership"]) {
     page.on("request", (request) => paths.push(new URL(request.url()).pathname));
     await mockOverview(page, { roles: [role] });
     await page.goto("/");
-    await expect(page.getByRole("region", { name: "AI summary", exact: true })).toContainText("3 critical");
+    await expect(page.getByRole("region", { name: "AI summary", exact: true })).toContainText("3 component");
     await expect(page.getByText("Activity flow requires the Security Analyst role", { exact: true })).toBeVisible();
     expect(paths).not.toContain("/api/v1/guardrail/checks");
     expect(paths).not.toContain("/api/v1/guardrail/active");
@@ -1242,6 +1259,8 @@ test("fixed-rule authoring tests an editable draft, saves disabled, and explicit
   const rules = page.getByRole("region", { name: "Fixed rules", exact: true });
   await rules.getByRole("button", { name: "Create rule", exact: true }).click();
   const dialog = page.getByRole("dialog");
+  await expect(dialog).toBeVisible();
+  await dialog.evaluate(node => Promise.all(node.getAnimations().map(animation => animation.finished)));
   await dialog.getByLabel("Describe your intent").fill(payrollDraft.intent);
   await dialog.getByRole("button", { name: "Generate draft", exact: true }).click();
   await expect(dialog.getByLabel("Rule name")).toHaveValue("Protect payroll files");
@@ -1262,9 +1281,13 @@ test("fixed-rule authoring tests an editable draft, saves disabled, and explicit
   await dialog.getByRole("button", { name: "Save disabled rule" }).click();
   await expect(dialog.getByRole("status").filter({ hasText: "Rule saved disabled" })).toBeVisible();
   expect(state.policy.rules[0].enabled).toBe(false);
+  expect(state.policy.rules[0].name).toBe("Protect payroll records");
   await expect(dialog.getByRole("button", { name: "Enable rule", exact: true })).toBeDisabled();
   await dialog.getByRole("button", { name: "Close", exact: true }).last().click();
+  await expect(dialog).toHaveCount(0);
   await rules.getByRole("button", { name: "Review and enable" }).click();
+  await expect(dialog).toBeVisible();
+  await dialog.evaluate(node => Promise.all(node.getAnimations().map(animation => animation.finished)));
   await expect(dialog.getByLabel("Rule name")).toHaveValue("Protect payroll records");
   await page.setViewportSize({ width: 390, height: 844 });
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

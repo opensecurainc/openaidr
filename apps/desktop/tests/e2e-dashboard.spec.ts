@@ -116,8 +116,12 @@ test('every dynamic dashboard route requires an explicit data fixture', () => {
   const routes = dashboardRoutes({
     '/sessions/[id]': '/sessions/01000000-0000-7000-8000-000000000001',
     '/detections/reports/[id]': '/detections/reports/01000000-0000-7000-8000-000000000002',
+    '/security-cases/[id]': '/security-cases/01000000-0000-7000-8000-000000000003',
     '/gateways/instances/[id]': '/gateways/instances/fixture',
     '/gateways/requests/[id]': '/gateways/requests/fixture',
+  });
+  expect(routes.find(route => route.route === '/detections')).toMatchObject({
+    destination: '/security-cases', heading: 'Security Cases', sidebar: false,
   });
   expect(routes.find(route => route.route === '/devices')?.destination).toBe('/administration/app');
   expect(routes.find(route => route.route === '/gateways/instances')).toMatchObject({
@@ -126,5 +130,8 @@ test('every dynamic dashboard route requires an explicit data fixture', () => {
   expect(routes.find(route => route.route === '/gateways/requests')).toMatchObject({
     destination: '/guardrail/history?source=gateways', heading: 'Guardrail History', sidebar: false,
   });
-  expect(routes.filter(route => route.sidebar).length).toBeGreaterThan(20);
+  expect(routes.find(route => route.route === '/detection-rules')).toMatchObject({
+    destination: '/detection-rules', heading: 'Detection Rules', sidebar: false,
+  });
+  expect(routes.filter(route => route.sidebar)).toHaveLength(20);
 });

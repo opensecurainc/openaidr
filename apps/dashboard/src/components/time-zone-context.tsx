@@ -9,7 +9,7 @@ import {
   useMemo,
   useState,
 } from "react";
-import { clockTime, dateTime } from "@/lib/api";
+import { clockTime, compactDateTime, dateTime } from "@/lib/api";
 import { chartTimeTick, chartTimestamp } from "@/lib/chart";
 
 export type TimeZoneMode = "local" | "utc";
@@ -63,8 +63,9 @@ export function useTimeZone() {
       ...context,
       timeZone,
       label: context.mode === "utc" ? "UTC" : "Local time",
-      dateTime: (value: string | null | undefined) => dateTime(value, timeZone),
+      dateTime: (value: string | null | undefined, includeYear = false) => dateTime(value, timeZone, includeYear),
       clockTime: (value: string | null | undefined) => clockTime(value, timeZone),
+      compactDateTime: (value: string | null | undefined) => compactDateTime(value, timeZone),
       chartTimestamp: (value: string | number, daily = false) => chartTimestamp(value, daily, timeZone),
       chartTimeTick: (value: number, daily = false) => chartTimeTick(value, daily, timeZone),
     };

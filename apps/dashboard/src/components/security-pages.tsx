@@ -1,5 +1,6 @@
 "use client";
 
+import { SECURITY_CASES_PATH, SECURITY_FINDINGS_PATH } from "@/lib/navigation";
 import { hasRole } from "@/lib/roles";
 
 import { displayText } from "@/lib/display";
@@ -7,12 +8,8 @@ import { useTimeZone } from "@/components/time-zone-context";
 import { useEffect, useId, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { DataDeletion } from "@/components/data-deletion";
 import { FindingSessionLink } from "@/components/session-links";
-import { DetectionPipeline } from "@/components/detection-pipeline";
-import { DetectionRankings } from "@/components/detection-rankings";
-import { DetectionEligibilityList } from "@/components/detection-eligibility";
-import { InvestigationReports } from "@/components/investigation-reports";
+import { DataDeletion } from "@/components/data-deletion";
 import { DetectionSettings } from "@/components/detection-settings";
 import { findingSessionHref, isUuid, type FindingSessionReference } from "@/lib/session";
 import {
@@ -69,7 +66,7 @@ import {
   DialogTitle,
   DialogDescription,
 } from "@/components/ui/dialog";
-import { api, eventSummary, number, type AgentEvent } from "@/lib/api";
+import { api, eventSummary, number, type AgentEvent, type APIOptions } from "@/lib/api";
 import { EventContent } from "@/components/event-content";
 import { collectionNotes } from "@/lib/event-content";
 import { useResource, usePagedResource } from "@/lib/use-resource";
@@ -96,6 +93,8 @@ type Finding = FindingSessionReference & {
   event_ids: string[];
   assignee: { id: string; name: string } | null;
   resolution: string;
+  /** The primary event was imported from agent history recorded before live capture. */
+  historical?: boolean;
 };
 type FindingDetail = {
   finding: Finding;
@@ -209,21 +208,6 @@ function Severity({ value }: { value: string }) {
   );
 }
 
-export function DetectionQueuePage() {
-  const { user } = useDashboard();
-  const [range, setRange] = useState("30d");
-  if (!user) return <LoadingState label="Checking access…" />;
-  return <div className="space-y-4">
-    <InvestigationReports />
-    <PageNotice title="Detection coverage" collapsible>
-      <p>Investigation reports classify activity as True Positive, False Positive, or True Positive Non-malicious. Investigations with insufficient evidence remain incomplete. Individual policy, rule, and legacy Guardrail findings are available on <Link href="/user-risk?view=findings" className="text-primary underline underline-offset-4">Risky Sessions/Users</Link>. Reports cover retained evidence and its stated gaps. An empty queue does not establish that activity is safe.</p>
-    </PageNotice>
-    <DetectionPipeline range={range} setRange={setRange} />
-    <DetectionRankings />
-    <DetectionEligibilityList range={range} />
-  </div>;
-}
-
 type FindingSource = "all" | "incident" | "policy";
 type FindingInvestigation = {
   username: string | null;
@@ -231,15 +215,27 @@ type FindingInvestigation = {
   sensorId: string | null;
   status: string;
   severity: string;
+  historical: string;
   selected: string | null;
   update: (changes: Record<string, string | null>) => void;
 };
+
+const ORIGIN_LABELS: Record<string, string> = { false: "Live activity", true: "Historical" };
+
+function HistoricalBadge() {
+  return <Badge variant="outline">Historical</Badge>;
+}
+
+// `critical_high` matches the Overview summary's critical and high findings count.
+function findingSeverityLabel(severity: string) {
+  return severity === "critical_high" ? "Critical + High" : severityLabel(severity);
+}
 
 function userFindingsHref(row: Pick<UserRisk, "user" | "kind" | "sensor_id">, severity?: string, active = true) {
   const query = new URLSearchParams(userRiskFilters(row));
   if (severity) query.set("severity", severity);
   if (active) query.set("status", "active");
-  return `/user-risk/findings?${query}`;
+  return `${SECURITY_FINDINGS_PATH}?${query}`;
 }
 
 export function UserFindingsPage() {
@@ -253,10 +249,12 @@ export function UserFindingsPage() {
   const severity = params.get("severity") || "all";
   const status = params.get("status") || "all";
   const source = params.get("source") || "all";
+  const historical = params.get("historical") || "all";
   const selected = params.get("finding");
-  const invalid = !["all", ...SEVERITY_ORDER].includes(severity)
+  const invalid = !["all", "critical_high", ...SEVERITY_ORDER].includes(severity)
     || !["all", "active", "open", "triaged", "resolved", "false_positive"].includes(status)
     || !["all", "incident", "policy"].includes(source)
+    || !["all", "true", "false"].includes(historical)
     || (selected !== null && !isUuid(selected))
     || (sensorId !== null && !isUuid(sensorId));
   if (!user) return <LoadingState label="Checking access…" />;
@@ -267,11 +265,11 @@ export function UserFindingsPage() {
       else query.set(key, value);
     }
     setCopyNotice("");
-    router.push(`/user-risk/findings${query.size ? `?${query}` : ""}`, { scroll: false });
+    router.push(`${SECURITY_FINDINGS_PATH}${query.size ? `?${query}` : ""}`, { scroll: false });
   };
   return <div className="min-w-0 space-y-4 break-words">
     <div className="flex flex-wrap items-center justify-between gap-3">
-      <Button asChild variant="outline" size="sm"><Link href="/user-risk?view=findings"><ArrowLeft />Back to Risky Sessions/Users</Link></Button>
+      <Button asChild variant="outline" size="sm"><Link href={SECURITY_CASES_PATH}><ArrowLeft />Back to Security Cases</Link></Button>
       <div className="flex flex-wrap items-center gap-2">
         <p className="text-xs text-muted-foreground" role="status">{copyNotice}</p>
         <Button variant="outline" size="sm" onClick={async () => {
@@ -287,12 +285,23 @@ export function UserFindingsPage() {
     <PageNotice title="About these findings" collapsible>
       <p>This view searches all retained findings matching the filters, across incident reports and policy findings. Finding counts cover all retained findings; case counts use their displayed window. Counts can change as new findings arrive or their status changes. An OS username is a reported identity; the same name on different devices may represent different people.</p>
     </PageNotice>
-    {invalid ? <ErrorState message="This link contains an invalid finding filter or finding ID." onRetry={() => router.replace("/user-risk/findings")} /> :
+    {invalid ? <ErrorState message="This link contains an invalid finding filter or finding ID." onRetry={() => router.replace(SECURITY_FINDINGS_PATH)} /> :
       <FindingQueue
         source={source as FindingSource}
-        investigation={{ username, account, sensorId, severity, status, selected, update }}
+        investigation={{ username, account, sensorId, severity, status, historical, selected, update }}
       />}
   </div>;
+}
+
+async function loadFindingDetail(path: string, options: APIOptions) {
+  const data = await api<FindingDetail>(path, options);
+  const finding = data?.finding;
+  if (typeof finding?.id !== "string" || path.toLowerCase() !== `findings/${finding.id.toLowerCase()}` || !finding.host ||
+      typeof finding.title !== "string" || typeof finding.status !== "string" || typeof finding.severity !== "string" ||
+      !Array.isArray(data.events) || !Array.isArray(data.notes) || !Array.isArray(data.actions)) {
+    throw new Error("Finding details do not match the request or are incomplete.");
+  }
+  return data;
 }
 
 function FindingQueue({ source, investigation }: { source: FindingSource; investigation?: FindingInvestigation }) {
@@ -300,7 +309,9 @@ function FindingQueue({ source, investigation }: { source: FindingSource; invest
   const { user } = useDashboard();
   const [localStatus, setLocalStatus] = useState("all");
   const [localSeverity, setLocalSeverity] = useState("all");
+  const [localHistorical, setLocalHistorical] = useState("all");
   const [localSelected, setLocalSelected] = useState<string | null>(null);
+  const [deletedIds, setDeletedIds] = useState<string[]>([]);
   const findingTrigger = useRef<HTMLButtonElement | null>(null);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const investigating = Boolean(investigation);
@@ -314,12 +325,14 @@ function FindingQueue({ source, investigation }: { source: FindingSource; invest
   }, [investigating]);
   const status = investigation?.status ?? localStatus;
   const severity = investigation?.severity ?? localSeverity;
-  const [deletedIds, setDeletedIds] = useState<string[]>([]);
+  const historical = investigation?.historical ?? localHistorical;
   const selected = investigation ? investigation.selected : localSelected;
   const setStatus = (value: string) => investigation
     ? investigation.update({ status: value === "all" ? null : value, finding: null }) : setLocalStatus(value);
   const setSeverity = (value: string) => investigation
     ? investigation.update({ severity: value === "all" ? null : value, finding: null }) : setLocalSeverity(value);
+  const setHistorical = (value: string) => investigation
+    ? investigation.update({ historical: value === "all" ? null : value, finding: null }) : setLocalHistorical(value);
   const setSelected = (value: string | null) => investigation
     ? investigation.update({ finding: value }) : setLocalSelected(value);
   const [exportTarget, setExportTarget] = useState<{
@@ -334,14 +347,15 @@ function FindingQueue({ source, investigation }: { source: FindingSource; invest
   if (investigation?.sensorId) query.set("sensor_id", investigation.sensorId);
   if (status !== "all") query.set("status", status);
   if (severity !== "all") query.set("severity", severity);
+  if (historical !== "all") query.set("historical", historical);
   const list = usePagedResource<Finding>(user ? `findings?${query}` : null);
+  const visibleItems = list.items.filter((item) => !deletedIds.includes(item.id));
   const detail = useResource<FindingDetail>(
-    selected ? `findings/${selected}` : null,
+    selected ? `findings/${selected}` : null, 0, false, { load: loadFindingDetail },
   );
   // The device filter is a sensor id; name it from a matching finding and keep
   // that name when a narrower filter empties the list.
   const sensorId = investigation?.sensorId ?? null;
-  const visibleItems = list.items.filter((item) => !deletedIds.includes(item.id));
   const reportedHost = sensorId ? visibleItems.find((f) => f.sensor_id === sensorId)?.host.hostname ?? "" : "";
   const [knownHost, setKnownHost] = useState<{ id: string; name: string } | null>(null);
   useEffect(() => {
@@ -354,8 +368,10 @@ function FindingQueue({ source, investigation }: { source: FindingSource; invest
       options={[...(investigation ? ["active"] : []), "open", "triaged", "resolved", "false_positive"]}
       labels={{ active: "Open + Triaged" }} />
     <Filter label="Severities" value={severity} setValue={setSeverity}
-      options={[...SEVERITY_ORDER]}
-      swatch={(option) => <span aria-hidden="true" className="size-2.5 shrink-0 rounded-sm" style={{ background: SEVERITY_FILL[option as Severity] }} />} />
+      options={[...(investigation ? ["critical_high"] : []), ...SEVERITY_ORDER]}
+      labels={{ critical_high: findingSeverityLabel("critical_high") }}
+      swatch={(option) => option in SEVERITY_FILL && <span aria-hidden="true" className="size-2.5 shrink-0 rounded-sm" style={{ background: SEVERITY_FILL[option as Severity] }} />} />
+    <Filter label="Origins" value={historical} setValue={setHistorical} options={["false", "true"]} labels={ORIGIN_LABELS} />
     {investigation && <>
       <Filter label="Sources" value={source}
         setValue={(value) => investigation.update({ source: value === "all" ? null : value, finding: null })}
@@ -373,16 +389,17 @@ function FindingQueue({ source, investigation }: { source: FindingSource; invest
     ...(investigation.account !== null ? [{ key: "account", label: "Account", value: investigation.account || "Not reported" }] : []),
     ...(investigation.username !== null ? [{ key: "username", label: "OS user", value: investigation.username || "Not reported" }] : []),
     ...(investigation.sensorId ? [{ key: "sensor_id", label: "Device", value: device }] : []),
-    ...(severity !== "all" ? [{ key: "severity", label: "Severity", value: severityLabel(severity) }] : []),
+    ...(severity !== "all" ? [{ key: "severity", label: "Severity", value: findingSeverityLabel(severity) }] : []),
     ...(status !== "all" ? [{ key: "status", label: "Status", value: status === "active" ? "Open + Triaged" : status.replaceAll("_", " ") }] : []),
     ...(source !== "all" ? [{ key: "source", label: "Source", value: incidents ? "Incident reports" : "Policy findings" }] : []),
+    ...(historical !== "all" ? [{ key: "historical", label: "Origin", value: ORIGIN_LABELS[historical] }] : []),
   ] : [];
   const subject = !investigation ? ""
     : investigation.account ? ` for ${investigation.account}`
     : investigation.username !== null ? ` for ${investigation.username || "unattributed users"}${device ? ` on ${device}` : ""}`
     : device ? ` on ${device}` : "";
   const title = investigation
-    ? `${severity === "all" ? "Findings" : `${severityLabel(severity)} findings`}${subject}`
+    ? `${severity === "all" ? "Findings" : `${findingSeverityLabel(severity)} findings`}${subject}`
     : incidents ? "Incident reports" : "Policy findings";
   return (
     <div className="space-y-4">
@@ -408,8 +425,8 @@ function FindingQueue({ source, investigation }: { source: FindingSource; invest
             onClick={() => investigation.update({ [chip.key]: null, finding: null })}>
             <span>{chip.label}: {chip.value}</span><X className="shrink-0" />
           </Button>)}
-          {chips.length ? <Button variant="ghost" size="sm" onClick={() => investigation.update({ username: null, account: null, sensor_id: null, severity: null, status: null, source: null, finding: null })}>Clear all filters</Button> :
-            <p className="text-sm text-muted-foreground">All users, severities, statuses, and sources.</p>}
+          {chips.length ? <Button variant="ghost" size="sm" onClick={() => investigation.update({ username: null, account: null, sensor_id: null, severity: null, status: null, source: null, historical: null, finding: null })}>Clear all filters</Button> :
+            <p className="text-sm text-muted-foreground">All users, severities, statuses, sources, and origins.</p>}
         </div>}
         {list.error && (
           <ErrorState
@@ -454,8 +471,9 @@ function FindingQueue({ source, investigation }: { source: FindingSource; invest
                       >
                         {f.title}
                       </button>}
-                      <p className="mt-1 text-xs text-muted-foreground">
+                      <p className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                         {investigation ? (f.investigation_job_id ? "Incident report" : "Policy finding") : incidents ? "Session investigation" : displayText(f.rule_name || f.category)}
+                        {f.historical && <HistoricalBadge />}
                       </p>
                       {(incidents || investigation) && <>
                         <p className="mt-1 line-clamp-2 whitespace-pre-wrap break-words text-xs text-muted-foreground">{f.summary}</p>
@@ -490,7 +508,7 @@ function FindingQueue({ source, investigation }: { source: FindingSource; invest
             <EmptyState
               icon={ShieldAlert}
               title={investigation ? "No findings match these filters" : incidents ? "No incident reports match" : "No policy findings match"}
-              description={investigation ? "Remove a filter or select another user, severity, status, or source." : incidents
+              description={investigation ? "Remove a filter or select another user, severity, status, source, or origin." : incidents
                 ? "No published session incident findings match these filters. Investigations without a published finding remain available in session history."
                 : "No individual policy, rule, or legacy Guardrail findings match these filters."}
             />
@@ -545,7 +563,14 @@ function FindingQueue({ source, investigation }: { source: FindingSource; invest
                   <Badge variant="outline">
                     {displayText(detail.data.finding.product || "Unknown product")}
                   </Badge>
+                  {detail.data.finding.historical && <HistoricalBadge />}
                 </div>
+                {detail.data.finding.historical && (
+                  <p>
+                    Found in agent history imported from before live capture. It sent no alert and does not start an
+                    investigation automatically. The activity can be weeks old; treat it as context, not an active incident.
+                  </p>
+                )}
                 <p>
                   OS username: {detail.data.finding.host.user || "Not reported"}
                 </p>

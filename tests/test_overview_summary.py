@@ -2,7 +2,10 @@
 
 import asyncio
 from dataclasses import replace
+import hashlib
 import json
+from pathlib import Path
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
@@ -14,17 +17,38 @@ from fastapi.testclient import TestClient
 from openaidr.server.app import create_app
 from openaidr.server.auth import CONSOLE_COOKIE
 from openaidr.server.config import Config
-from openaidr.server.overview_summary import SOURCES
-from openaidr.server.permissions import page_allowed
+from openaidr.server.overview_summary import SOURCES, security_cases, source_allowed
 from test_server_e2e import chat_system, system  # noqa: F401
+
+
+def test_summary_sources_follow_visible_navigation():
+    navigation = (Path(__file__).resolve().parents[1] /
+                  "apps/dashboard/src/lib/navigation.ts").read_text().split("export type PagePath")[0]
+    cases_path = re.search(r'export const SECURITY_CASES_PATH = "([^"]+)"', navigation).group(1)
+    navigation = navigation.replace("path: SECURITY_CASES_PATH", f'path: "{cases_path}"')
+    visible = set(re.findall(r'path: "([^"]+)"', navigation))
+    # Overview composes this summary and the shared Live Guardrail flow.
+    # The legacy producer path works with both dashboards during rolling deploys.
+    assert {cases_path if path == "/security-alerts" else path for path, *_ in SOURCES} == visible - {"/"}
+    owner = {"role": "owner"}
+    # Direct-URL-only pages stay reachable but are not summary sources.
+    for path in ("/security-alerts/findings?status=active&severity=critical_high", "/detections",
+                 "/detection-rules", "/sessions/old"):
+        assert not source_allowed(owner, path)
+
+
+def test_summary_counts_session_cases_without_forwarding_case_contents():
+    data = {"total": 3, "case_total": 37, "pending": 16,
+            "items": [{"title": "Private report"}], "runs": [{"name": "Private run"}]}
+    assert security_cases(data) == {"needs_review": 3, "open_case_records": 37, "unfinished_cases": 16}
 
 
 def summary_reply(provider, citations=None, **item):
     provider["body"]["output"] = [{"type": "message", "role": "assistant", "content": [{
         "type": "output_text", "text": json.dumps({"items": [{
-            "topic": "Findings", "headline": "0", "caption": "open or triaged findings",
-            "text": "No open findings were reported.",
-            "detail": "The captured aggregate reports zero open or triaged findings.",
+            "topic": "Assets", "headline": "0", "caption": "application groups needing review",
+            "text": "No application groups require review.",
+            "detail": "The current application inventory reports zero groups requiring review.",
             "tone": "neutral", "citations": citations or ["1"], **item,
         }]}),
     }]}]
@@ -45,8 +69,17 @@ def test_summary_collects_real_authorized_sources_and_excludes_credentials(chat_
         assert result.status_code == 200, result.text
         data = result.json()
         source_paths = {source["path"] for source in data["sources"]}
-        expected = {path for path, *_ in SOURCES if page_allowed({"role": role}, path)}
+        expected = {path for path, *_ in SOURCES if source_allowed({"role": role}, path)}
         assert source_paths == expected
+        facts = {source["path"]: source["facts"] for source in data["sources"]}
+        if source_allowed({"role": role}, "/security-alerts"):
+            assert facts["/security-alerts"] == {
+                "needs_review": 0, "open_case_records": 0, "unfinished_cases": 0}
+        assert facts["/gateways/overview"]["gateways"]["total"] == 0
+        assert facts["/gateways/overview"]["window_hours"] == 24
+        assert "findings_open" not in json.dumps(facts)
+        assert "/detections" not in facts
+        assert "/security-alerts/findings?status=active&severity=critical_high" not in facts
         assert "/costs/detections" not in source_paths
         assert ("/costs/openaidr" in source_paths) == (role != "analyst")
         # Every configured projection is exercised against an actual empty tenant.
@@ -140,7 +173,9 @@ def test_summary_marks_partial_sources_and_never_uses_client_content(chat_system
     missing = [s for s in result.json()["sources"] if s["status"] == "unavailable"]
     assert [s["title"] for s in missing] == ["AI Skills", "AI Agent Costs", "Credits & Usage"]
     assert missing[0]["facts"] == {}
-    assert reads.count(("overview", "range=30d&view=risk")) == 1
+    assert ("overview", "range=30d&view=risk") not in reads
+    assert ("detections/pipeline", "range=7d") not in reads
+    assert reads.count(("risk-cases/review", "")) == 1
     assert "private upstream diagnostic" not in json.dumps(sent)
     assert client.post("/api/v1/overview/summary", json={"sources": [{"facts": "malicious"}]}).status_code == 400
     # Projections count the bounded page and never forward observed identities.
@@ -158,17 +193,25 @@ def test_saved_summary_survives_restart_expiry_and_failure_but_not_key_rotation_
 
     client, st, app, tenant, user, sent, provider, _ = chat_system
     app.state.service.cfg.openai_api_key = "test-provider-key"
+    st.update_user(tenant, user["id"], role="owner")  # Can open direct-URL-only analyst pages.
     summary_reply(provider)
     saved = client.post("/api/v1/overview/summary", json={}).json()
     app.state.service.overview_summary = overview_summary.OverviewSummary(st)
     assert client.get("/api/v1/overview/summary").json() == {"summary": saved, "stale": False}
     current_identity = st.scalar("SELECT key_fingerprint FROM overview_summaries WHERE tenant_id=$1", tenant)
-    legacy_identity = app.state.service.page_chat.cache_identity(tenant)
+    legacy_identity = hashlib.sha256(("service-credits-v1:" +
+        app.state.service.page_chat.cache_identity(tenant)).encode()).hexdigest()
     st.execute("UPDATE overview_summaries SET key_fingerprint=$2 WHERE tenant_id=$1", tenant, legacy_identity)
     provider["status"] = 503
     assert client.get("/api/v1/overview/summary").json() == {"summary": None, "stale": True}
     assert st.scalar("SELECT summary FROM overview_summaries WHERE tenant_id=$1", tenant) == saved
     st.execute("UPDATE overview_summaries SET key_fingerprint=$2 WHERE tenant_id=$1", tenant, current_identity)
+    # Removed or hidden page sources stay invalid even if they carry the current cache key.
+    for path in ("/detections", "/detection-rules"):
+        obsolete = {**saved, "sources": [{**saved["sources"][0], "path": path}]}
+        st.execute("UPDATE overview_summaries SET summary=$2 WHERE tenant_id=$1", tenant, json.dumps(obsolete))
+        assert client.get("/api/v1/overview/summary").json() == {"summary": None, "stale": True}
+    st.execute("UPDATE overview_summaries SET summary=$2 WHERE tenant_id=$1", tenant, json.dumps(saved))
     provider["status"] = 200
     st.execute("UPDATE overview_summaries SET generated_at=now()-interval '2 hours' WHERE tenant_id=$1", tenant)
     assert client.get("/api/v1/overview/summary").json() == {"summary": saved, "stale": True}
@@ -214,10 +257,10 @@ def test_hourly_summaries_precede_login_scope_roles_and_retry_failures(chat_syst
     client.cookies.set(CONSOLE_COOKIE, st.create_session(user["id"], tenant))
     saved = client.get("/api/v1/overview/summary").json()
     assert saved["summary"] and saved["stale"] is False
-    assert all(page_allowed(user, source["path"]) for source in saved["summary"]["sources"])
+    assert all(source_allowed(user, source["path"]) for source in saved["summary"]["sources"])
     client.cookies.set(CONSOLE_COOKIE, st.create_session(owner["id"], tenant))
     owner_summary = client.get("/api/v1/overview/summary").json()["summary"]
-    assert all(page_allowed(owner, source["path"]) for source in owner_summary["sources"])
+    assert all(source_allowed(owner, source["path"]) for source in owner_summary["sources"])
     assert all(source["status"] == "available" for source in owner_summary["sources"])
     assert any(s["path"] == "/guardrail/live" for s in owner_summary["sources"])
     assert all(s["path"] != "/guardrail/live" for s in saved["summary"]["sources"])

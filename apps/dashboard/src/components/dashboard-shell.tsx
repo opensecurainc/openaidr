@@ -28,7 +28,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Status } from "@/components/ui/status";
-import { navigation, findNavigationPage, type NavigationPage } from "@/lib/navigation";
+import { SECURITY_CASES_PATH, navigation, findNavigationPage, type NavigationPage } from "@/lib/navigation";
 import { api } from "@/lib/api";
 import { canAccessPage, roleNames } from "@/lib/roles";
 import { PageNotice } from "@/components/page-layout";
@@ -386,7 +386,7 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
           tabIndex={-1}
           className={`mx-auto max-w-[1560px] px-4 outline-none md:px-6 ${compactHeading ? "py-3" : "pb-8 pt-5"}`}
         >
-          <div className={`flex flex-wrap items-end justify-between gap-4 ${compactHeading ? "mb-2" : "mb-4"}`}>
+          {!(allowed && current?.page.ownHeading) && <div className={`flex flex-wrap items-end justify-between gap-4 ${compactHeading ? "mb-2" : "mb-4"}`}>
             <div className={compactHeading ? "flex min-w-0 flex-wrap items-baseline gap-x-4 gap-y-1" : "min-w-0"}>
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-display font-semibold">
@@ -408,7 +408,8 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
                 {loading ? "Refreshing" : "Refresh"}
               </Button>
             )}
-          </div>
+            {allowed && current?.page.path === SECURITY_CASES_PATH && <div id="security-case-actions" />}
+          </div>}
           {showFilters && (
             <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
               <TelemetryFilters />

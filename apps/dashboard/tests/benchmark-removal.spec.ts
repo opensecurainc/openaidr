@@ -1,6 +1,6 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./dialog-fixture";
 
-test("benchmark pages are absent while detection navigation remains available", async ({ page }, info) => {
+test("benchmark pages are absent while detection rules retain direct access", async ({ page }, info) => {
   const benchmarkRequests: string[] = [];
   await page.route("**/api/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname.replace("/api/v1/", "");
@@ -27,7 +27,8 @@ test("benchmark pages are absent while detection navigation remains available", 
   await page.goto("/detection-rules");
   await expect(page.locator("main h1")).toHaveText("Detection Rules");
   const desktop = page.getByRole("navigation", { name: "Workspace navigation" });
-  await expect(desktop.getByRole("link", { name: "Detection Queue", exact: true })).toBeVisible();
+  await expect(desktop.getByRole("link", { name: "Detection Rules", exact: true })).toHaveCount(0);
+  await expect(desktop.getByRole("link", { name: "Security Cases", exact: true })).toBeVisible();
   await expect(desktop.getByRole("link", { name: "Live Guardrail", exact: true })).toBeVisible();
   await expect(desktop.locator('a[href="/guardrail/benchmarks"], a[href="/detection-quality"]')).toHaveCount(0);
   await expect(page.getByRole("checkbox", { name: "Enable session investigations" })).toBeVisible();
@@ -37,7 +38,7 @@ test("benchmark pages are absent while detection navigation remains available", 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole("button", { name: "Open navigation" }).click();
   const mobile = page.getByRole("dialog", { name: "Workspace navigation" });
-  await expect(mobile.getByRole("link", { name: "Detection Rules", exact: true })).toBeVisible();
+  await expect(mobile.getByRole("link", { name: "Detection Rules", exact: true })).toHaveCount(0);
   await expect(mobile.locator('a[href="/guardrail/benchmarks"], a[href="/detection-quality"]')).toHaveCount(0);
   await page.screenshot({ path: info.outputPath("benchmark-pages-removed-mobile.png") });
   await page.keyboard.press("Escape");

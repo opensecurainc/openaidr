@@ -3,7 +3,6 @@ import {
   Archive,
   BookOpen,
   CircleDollarSign,
-  ClipboardList,
   Cable,
   Cpu,
   FileSearch,
@@ -23,6 +22,9 @@ import {
   type LucideIcon,
 } from "lucide-react";
 
+export const SECURITY_CASES_PATH = "/security-cases";
+export const SECURITY_FINDINGS_PATH = `${SECURITY_CASES_PATH}/findings`;
+
 export type NavigationPage = {
   path: string;
   title: string;
@@ -36,6 +38,8 @@ export type NavigationPage = {
    * that read telemetry (such as device status) without filtering it.
    */
   telemetryStatus?: boolean;
+  /** The page renders its own `h1` and description, so the shell omits its heading block. */
+  ownHeading?: boolean;
 };
 
 export type NavigationGroup = {
@@ -99,16 +103,10 @@ export const navigation = [
     title: "Detection and Response",
     pages: [
       {
-        path: "/user-risk",
-        title: "Risky Sessions/Users",
-        description: "Review summaries, detection reports, and case outcomes.",
+        path: SECURITY_CASES_PATH,
+        title: "Security Cases",
+        description: "Review flagged agent activity, investigations, and analyst decisions.",
         icon: UserRoundSearch,
-      },
-      {
-        path: "/detections",
-        title: "Detection Queue",
-        description: "Review investigation reports, detection coverage, and session eligibility.",
-        icon: ClipboardList,
       },
       {
         path: "/evidence",
@@ -116,12 +114,6 @@ export const navigation = [
         description:
           "Find agent activity by user, device, and date.",
         icon: FileSearch,
-      },
-      {
-        path: "/detection-rules",
-        title: "Detection Rules",
-        description: "Review configured detection rules and recent finding counts.",
-        icon: ScanSearch,
       },
     ],
   },
@@ -247,6 +239,17 @@ export function findNavigationPage(pathname: string):
       path, title: "Gateway Request", description: "Review the evaluated decision, returned decision, and reported outcome.", icon: FileSearch,
     } };
   }
+  if (path === "/detection-rules") {
+    return {
+      group: "Detection and Response",
+      page: {
+        path,
+        title: "Detection Rules",
+        description: "Review configured detection rules and recent finding counts.",
+        icon: ScanSearch,
+      },
+    };
+  }
   if (path === "/security-posture") {
     return {
       group: "Detection and Response",
@@ -255,17 +258,6 @@ export function findNavigationPage(pathname: string):
         title: "Security Posture",
         description: "Review prevention policy and security coverage limitations.",
         icon: ShieldCheck,
-      },
-    };
-  }
-  if (path === "/detections/preview") {
-    return {
-      group: "Detection and Response",
-      page: {
-        path,
-        title: "Detection Queue preview",
-        description: "Proposed Detection Queue layout with illustrative sample data.",
-        icon: ClipboardList,
       },
     };
   }
@@ -302,7 +294,7 @@ export function findNavigationPage(pathname: string):
       },
     };
   }
-  if (path === "/user-risk/findings") {
+  if (path === SECURITY_FINDINGS_PATH) {
     return {
       group: "Detection and Response",
       page: {
@@ -312,6 +304,11 @@ export function findNavigationPage(pathname: string):
         icon: UserRoundSearch,
       },
     };
+  }
+  if (path.startsWith(`${SECURITY_CASES_PATH}/`) && path !== SECURITY_FINDINGS_PATH && !path.slice(SECURITY_CASES_PATH.length + 1).includes("/")) {
+    return { group: "Detection and Response", page: {
+      path, title: "Security case", description: "See what happened, what to do next, and record your decision.", icon: FileSearch, ownHeading: true,
+    } };
   }
   if (/^\/detections\/reports\/[0-9a-f-]+$/i.test(path)) {
     return { group: "Detection and Response", page: {
