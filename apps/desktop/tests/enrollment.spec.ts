@@ -3694,7 +3694,7 @@ for (const maxWindowHeight of [720,320,160]) {
   test(`shows pricing and history recovery in the cost tooltip at ${maxWindowHeight}px`, async ({page}, testInfo) => {
     await page.clock.install({time:new Date('2026-10-07T12:30:00Z')});
     const counts = {tokens:9000000,cached_input_tokens:8000000,uncached_input_tokens:800000,output_tokens:200000,
-      calls:1240,priced_calls:1240,estimated_calls:250,cost_usd:48.62};
+      calls:1240,priced_calls:1240,estimated_calls:250,pre_catalog_calls:maxWindowHeight === 320 ? 100 : 0,cost_usd:48.62};
     const history_recovery = {recovered_calls:124,last_scan_at:'2026-10-07T12:25:00Z',blocked_files:1,
       inaccessible_sources:1,inaccessible_files:1,invalid_records:2,unsupported_records:1,pending_files:1,unreconciled_records:1};
     const share = (parts:number, cost:number) => ({...Object.fromEntries(Object.entries(counts).map(([key,value]) => [key,value / parts])),cost_usd:cost});
@@ -3708,7 +3708,8 @@ for (const maxWindowHeight of [720,320,160]) {
     const info = page.getByRole('button',{name:'Cost estimate information',exact:true});
     const note = page.locator('#usage-history-note');
     const coverage = page.locator('#usage-coverage');
-    await expect(coverage).toHaveText('250 calls estimated from cached rates.');
+    await expect(coverage).toHaveText(maxWindowHeight === 320
+      ? '100 of 250 estimates use the first cached rates.' : '250 calls estimated from cached rates.');
     await expect(page.getByText('Usage details',{exact:true})).toHaveCount(0);
     await expect(note).toBeHidden();
     const card = page.getByRole('region',{name:'Usage trend',exact:true});
@@ -3725,6 +3726,8 @@ for (const maxWindowHeight of [720,320,160]) {
     await expect(note).toBeVisible();
     await expect(info).toHaveAccessibleDescription(/Historical cost may be incomplete\. Cached model rates/);
     await expect(note).toContainText('Older pricing caches may assume standard service.');
+    if (maxWindowHeight === 320) await expect(note).toContainText('Historical prices may differ.');
+    else await expect(note).not.toContainText('first cached rates');
     await expect(note).toContainText('History recovery: 124 additional calls in the last 30 days.');
     await expect(note).toContainText('Last checked');
     await expect(note).toContainText('Some history sources could not be read.');
