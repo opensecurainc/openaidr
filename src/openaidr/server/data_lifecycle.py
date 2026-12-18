@@ -22,6 +22,7 @@ LIFECYCLE_MIGRATIONS = {
     160: '0160_supply_chain_decisions.sql',
     163: '0163_grok_build_hooks.sql',
     165: '0165_application_risk_overrides.sql',
+    166: '0166_investigation_reuse.sql',
     172: '0172_skill_bundle_size.sql',
     173: '0173_history_import.sql',
     174: '0174_history_import_admission.sql',
@@ -32,6 +33,7 @@ LIFECYCLE_MIGRATIONS = {
     180: '0180_history_scorer.sql',
     181: '0181_restricted_telemetry_maintenance.sql',
     184: '0184_downtime_recovery_storage.sql',
+    185: '0185_findings_investigation_attempt.sql',
     186: '0186_sensor_downtime_evidence_order.sql',
     187: '0187_downtime_recovery_setting.sql',
     189: '0189_agent_price_catalog.sql',
@@ -85,8 +87,19 @@ def preview(st, tenant, kind, ids, conn=None):
     if kind == 'findings':
         jobs = [row['investigation_job_id'] for row in st.many('''SELECT DISTINCT investigation_job_id
             FROM findings WHERE tenant_id=$1 AND id=ANY($2::uuid[]) AND investigation_job_id IS NOT NULL''', tenant, ids, conn=conn)]
-    # A job result and its findings are copies of the same knowledge. Erase all
-    # jobs sharing the snapshot so retries cannot recreate the selected result.
+    # Bind all copies in the confirmed preview, including transitive reuse.
+    jobs = [r['id'] for r in st.many('''WITH RECURSIVE edges AS (
+        SELECT j.id AS source,k.id AS copy FROM session_investigation_jobs j
+        JOIN session_investigation_jobs k ON k.snapshot_id=j.snapshot_id AND k.tenant_id=j.tenant_id
+        WHERE j.tenant_id=$1
+        UNION
+        SELECT a.job_id,b.job_id FROM session_investigation_attempts a
+        JOIN session_investigation_attempts b ON b.source_attempt_id=a.id AND b.tenant_id=a.tenant_id
+        WHERE a.tenant_id=$1
+    ), closure(id) AS (
+        SELECT unnest($2::uuid[])
+        UNION SELECT e.copy FROM edges e JOIN closure c ON c.id=e.source
+    ) SELECT id FROM closure''', tenant, jobs, conn=conn)]
     snapshots = [r['snapshot_id'] for r in st.many('''SELECT DISTINCT snapshot_id FROM session_investigation_jobs
         WHERE tenant_id=$1 AND id=ANY($2::uuid[])''', tenant, jobs, conn=conn)]
     jobs = [r['id'] for r in st.many('''SELECT id FROM session_investigation_jobs

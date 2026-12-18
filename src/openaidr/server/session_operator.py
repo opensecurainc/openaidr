@@ -629,7 +629,7 @@ def investigation(st, tenant_id, job_id, attempt_id=None):
         attempts = st.many(
             """SELECT a.id,a.ordinal,a.state,a.created_at,a.dispatched_at,a.completed_at,
                       a.reserved_tokens,a.reserved_cost_usd,a.actual_tokens,a.actual_cost_usd,a.runtime,
-                      a.target_item_count,a.target_byte_count,a.target_chunk_count
+                      a.target_item_count,a.target_byte_count,a.target_chunk_count,a.result->'input_upload' AS input_upload
                FROM session_investigation_attempts a JOIN session_investigation_jobs j
                  ON j.id=a.job_id AND j.tenant_id=a.tenant_id
                WHERE j.tenant_id=$1 AND j.id=$2 ORDER BY a.ordinal DESC LIMIT $3""",

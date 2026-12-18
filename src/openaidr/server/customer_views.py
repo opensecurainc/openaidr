@@ -49,7 +49,7 @@ def investigation_report(value):
 def investigation_attempt(value):
     return _fields(value, """
         id ordinal state created_at dispatched_at completed_at target_item_count
-        target_byte_count target_chunk_count
+        target_byte_count target_chunk_count input_upload
     """)
 
 

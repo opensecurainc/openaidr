@@ -86,13 +86,14 @@ class Investigator:
                 # finite local retrieval horizon, never proof of zero charge.
                 with self.st.transaction() as conn:
                     self.st.one("SELECT id FROM session_investigation_jobs WHERE id=$1 FOR UPDATE", row["job_id"], conn=conn)
-                    current = self.st.one("""SELECT remote_status,closed_at,publication,
+                    current = self.st.one("""SELECT remote_status,closed_at,publication,cancel_requested,last_error,
                         create_started_at IS NULL AND remote_id IS NULL AS unsent
-                        FROM session_investigation_submissions WHERE attempt_id=$1 FOR UPDATE""",
-                                          row["attempt_id"], conn=conn)
+                        FROM session_investigation_submissions WHERE attempt_id=$1 FOR UPDATE""", row["attempt_id"], conn=conn)
                     if current["closed_at"] is not None or current["publication"] is not None:
                         return True
                     code = "result_unavailable" if current["remote_status"] == "completed" else "service_unavailable"
+                    if recovery.deadline_cancelled(current):
+                        code = "claim_expired"
                     inv.stop_attempt(self.st, recovery._claim(row), code, unsent=current["unsent"] is True, conn=conn)
                     self.st.execute("""UPDATE session_investigation_submissions SET closed_at=clock_timestamp(),
                         cancel_requested=true,last_error=$3 WHERE tenant_id=$1 AND attempt_id=$2
@@ -129,7 +130,8 @@ class Investigator:
         if connection is None or self._closed.is_set():
             return True
         try:
-            evidence.prepare(self.st, claim, connection)
+            if evidence.prepare(self.st, claim, connection) is None:
+                return True
         except (APIError, ValueError, NotFound, inv.InvestigationStopped) as error:
             if self.st.scalar("SELECT EXISTS(SELECT 1 FROM session_investigation_submissions WHERE attempt_id=$1)", row["attempt_id"]):
                 return self._recover(row)

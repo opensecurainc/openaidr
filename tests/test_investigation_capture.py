@@ -1,6 +1,8 @@
 """Short investigation authority locks and immutable polling against PostgreSQL."""
 
+import base64
 from dataclasses import replace
+import gzip
 from datetime import timedelta
 import json
 from unittest.mock import patch
@@ -11,6 +13,7 @@ from psycopg.types.json import Jsonb
 from openaidr_api_client.client import Connection
 from openaidr.server import detection_eligibility as eligibility, detection_selection, investigation_admission as admission
 from openaidr.server import investigation_evidence as evidence, investigation_recovery as recovery
+from openaidr.server import investigation_reuse as reuse
 from openaidr.server import investigation_submissions as submissions, raw_retention
 from openaidr.server import session_aggregation as aggregation, session_investigator as inv
 from openaidr.server.store import new_id
@@ -141,7 +144,50 @@ def test_capture_validates_the_exact_persisted_request(db, account):
     request = json.loads(row["request"])
     assert request["max_credits"] == "2.5"
     assert request["request_id"] == work["attempt_id"]
-    validate.assert_called_once_with(request)
+    validate.assert_called_once_with(request, context={"batched_input": True})
+
+
+def test_reuse_binds_the_input_authority_and_day(db, account):
+    work = claim(db, account)
+    row = evidence.prepare(db, work, account[0])
+    request = json.loads(row["request"])
+    job = db.one("SELECT * FROM session_investigation_jobs WHERE id=$1", work["job_id"])
+    digest = db.scalar("SELECT dedup_sha256 FROM session_investigation_submissions WHERE attempt_id=$1", work["attempt_id"])
+    wire = submissions._contracts()
+    assert digest and reuse.fingerprint(job, request, wire) == digest
+    retry = {**request, "request_id": new_id(), "deadline_at": "2030-01-01T00:00:00Z"}
+    assert reuse.fingerprint(job, retry, wire) == digest
+    for key in ("sensor_id", "owner_user_id", "session_id"):
+        assert reuse.fingerprint({**job, key: new_id()}, retry, wire) != digest
+    assert reuse.fingerprint({**job, "created_at": job["created_at"] + timedelta(days=1)}, retry, wire) != digest
+    assert reuse.fingerprint({**job, "settings_version": job["settings_version"] + 1}, retry, wire) != digest
+    retry["target"]["items"][0]["body"] = {"changed": True}
+    assert reuse.fingerprint(job, retry, wire) != digest
+
+
+def test_batched_upload_reconstructs_the_bound_request_without_extending_its_grant(db, account, monkeypatch):
+    wire = submissions._contracts()
+    connection = account[0]
+    work = claim(db, account)
+    row = evidence.prepare(db, work, connection)
+    monkeypatch.setattr(wire, "MAX_INPUT", 256)
+    monkeypatch.setattr(wire, "BATCH_BYTES", 128)
+    binding = submissions.poll_binding(db, row, connection)
+    assert len(binding.batch_hashes) > 1
+    chunks = []
+    for index in range(len(binding.batch_hashes)):
+        packet = submissions.input_batch(db, row, binding, index)
+        assert packet["index"] == index
+        assert packet["request_id"] == work["attempt_id"]
+        assert wire.stamp(packet["deadline_at"]) == work["deadline_at"].timestamp()
+        assert packet["max_credits"] == "2.5"
+        chunks.append(gzip.decompress(base64.b64decode(packet["data"], validate=True)))
+    assert b"".join(chunks) == row["request"].encode()
+    for index in (-1, len(chunks)):
+        with pytest.raises(ValueError, match="binding mismatch"):
+            submissions.input_batch(db, row, binding, index)
+    with pytest.raises(ValueError, match="binding mismatch"):
+        submissions.input_batch(db, row, replace(binding, batch_hashes=(b"wrong",)), 0)
 
 
 def test_repeat_poll_uses_only_validated_metadata(db, account, monkeypatch):
@@ -151,7 +197,7 @@ def test_repeat_poll_uses_only_validated_metadata(db, account, monkeypatch):
     row = recovery._row(db, connection.tenant_id, work["attempt_id"])
     assert "request" not in row
     binding = submissions.poll_binding(db, row, connection)
-    assert binding.deadline == work["deadline_at"].timestamp()
+    assert submissions._contracts().stamp(binding.deadline_at) == work["deadline_at"].timestamp()
     monkeypatch.setattr(submissions, "_load", lambda *args, **kwargs: pytest.fail("Read request during warm poll"))
     assert submissions.poll_binding(db, row, connection) == binding
     with pytest.raises(ValueError, match="binding mismatch"):

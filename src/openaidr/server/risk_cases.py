@@ -135,13 +135,18 @@ def listing(st, tenant_id, query):
 def _reports(st, tenant_id, case_id, conn, offset=0, limit=20):
     rows = st.many(
         """SELECT j.id AS job_id,j.snapshot_id,COALESCE(j.session_id,sess.id) AS session_id,
-            j.created_at,j.state,s.risk_max::double precision AS peak,a.id AS attempt_id,a.report
+            j.created_at,j.state,s.risk_max::double precision AS peak,a.id AS attempt_id,a.report,
+            a.result->'input_upload' AS input_upload,
+            CASE WHEN source.id IS NOT NULL THEN jsonb_build_object('job_id',source.job_id,
+                'attempt_id',source.id,'snapshot_id',source_job.snapshot_id) END AS reused_from
         FROM risk_case_jobs cj
         JOIN session_investigation_jobs j ON j.id=cj.job_id AND j.tenant_id=cj.tenant_id
         JOIN session_snapshots s ON s.id=j.snapshot_id AND s.tenant_id=j.tenant_id
         LEFT JOIN agent_sessions sess ON sess.registration_id=j.registration_id AND sess.tenant_id=j.tenant_id
-        LEFT JOIN LATERAL (SELECT id,report FROM session_investigation_attempts a
+        LEFT JOIN LATERAL (SELECT id,report,result,source_attempt_id FROM session_investigation_attempts a
             WHERE a.job_id=j.id AND a.tenant_id=j.tenant_id ORDER BY ordinal DESC LIMIT 1) a ON true
+        LEFT JOIN session_investigation_attempts source ON source.id=a.source_attempt_id AND source.tenant_id=j.tenant_id
+        LEFT JOIN session_investigation_jobs source_job ON source_job.id=source.job_id AND source_job.tenant_id=j.tenant_id
         WHERE cj.tenant_id=$1 AND cj.case_id=$2
         ORDER BY s.risk_max DESC NULLS LAST,j.created_at DESC,j.id DESC LIMIT $3 OFFSET $4""",
         tenant_id, case_id, limit, offset, conn=conn,

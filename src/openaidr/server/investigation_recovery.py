@@ -13,7 +13,8 @@ from . import session_aggregation as aggregation, session_investigator as inv
 
 def _row(st, tenant, ident, *, conn=None):
     return st.one("""SELECT b.attempt_id,b.tenant_id,b.api_tenant_id,b.origin,b.request_sha256,b.remote_id,
-        b.remote_status,b.create_started_at,b.cancel_requested,b.publication,b.closed_at,b.last_error,a.job_id,a.claim_token,r.state AS billing_state
+        b.remote_status,b.cancel_requested,b.publication,b.closed_at,b.last_error,b.create_started_at,
+        a.job_id,a.claim_token,r.state AS billing_state
         FROM session_investigation_submissions b
         JOIN session_investigation_attempts a ON a.id=b.attempt_id AND a.tenant_id=b.tenant_id
         JOIN session_investigation_jobs j ON j.id=a.job_id AND j.tenant_id=a.tenant_id
@@ -30,9 +31,17 @@ def _sources(request):
 
 
 def _touch(st, row, code, *, cancel=False):
-    st.execute("""UPDATE session_investigation_submissions SET checked_at=clock_timestamp(),last_error=$3,
+    # Keep the deadline reason if it started cancellation. An earlier
+    # cancellation takes precedence over a later deadline.
+    st.execute("""UPDATE session_investigation_submissions SET checked_at=clock_timestamp(),
+        last_error=CASE WHEN cancel_requested AND (last_error='claim_expired' OR ($4 AND $3='claim_expired'))
+                        THEN last_error ELSE $3 END,
         cancel_requested=cancel_requested OR $4 WHERE tenant_id=$1 AND attempt_id=$2 AND publication IS NULL""",
         row["tenant_id"], row["attempt_id"], code, cancel)
+
+
+def deadline_cancelled(row):
+    return row["cancel_requested"] and row["last_error"] == "claim_expired"
 
 
 def _reads(st, c, request, receipts):
@@ -94,8 +103,12 @@ def _publish(st, row, connection, request, remote):
 
 
 def _stop(st, row, code):
+    if code == "deadline_exceeded" or deadline_cancelled(row):
+        code = "claim_expired"
     with st.transaction() as conn:
-        # Match the job/submission lock order used by capture and recovery.
+        # Lock the job before the submission, as capture and recovery do. A
+        # sender marks the submission before any request, so an unmarked row
+        # here proves that nothing reached the service.
         st.one("SELECT id FROM session_investigation_jobs WHERE id=$1 FOR UPDATE", row["job_id"], conn=conn)
         unsent = st.scalar("""SELECT create_started_at IS NULL AND remote_id IS NULL
             FROM session_investigation_submissions WHERE tenant_id=$1 AND attempt_id=$2 FOR UPDATE""",
@@ -106,6 +119,51 @@ def _stop(st, row, code):
             row["tenant_id"], row["attempt_id"], code, conn=conn)
 
 
+def _send(st, row, binding, client, upload=None):
+    wire = submissions._contracts()
+    if binding.input_bytes > wire.MAX_INPUT:
+        try:
+            limits = wire.InvestigationInputLimits.model_validate(client.request(
+                "/v1/investigations/input-limits", None, 65536, 5, method="GET"))
+        except Unavailable as error:
+            if error.status_code in (403, 404):
+                raise inv.EvidenceUploadStopped("evidence_batching_unavailable") from None
+            raise
+        inv._need_evidence(limits.batch_bytes == wire.BATCH_BYTES, "evidence_batching_unavailable")
+        inv._need_evidence(binding.input_bytes <= limits.total_bytes, "evidence_size_limit")
+        count = (binding.input_bytes + wire.BATCH_BYTES - 1) // wire.BATCH_BYTES
+        received = set((upload or {}).get("received", []))
+        missing = next((i for i in range(count) if i not in received), None)
+        if missing is None:
+            return None
+        payload = submissions.input_batch(st, row, binding, missing)
+        inv._need_evidence(len(wire.canonical(payload)) <= limits.request_bytes, "evidence_size_limit")
+    else:
+        payload = submissions.load_request(st, row)
+    # Every new batch still needs the current grant. HTTP never holds these locks.
+    with inv._fence(st, _claim(row), sources=binding.sources) as c:
+        current = _row(st, row["tenant_id"], row["attempt_id"], conn=c["conn"])
+        inv._need(all(c["sources"].values()) and not current["cancel_requested"]
+                  and current["closed_at"] is None, "scope_unavailable")
+        inv._need(aggregation._job_current(st, c["job"], c["settings"], c["conn"])
+                  and aggregation._threshold_matches(st, c["job"], c["settings"], c["conn"]), "settings_changed")
+    remaining = wire.stamp(binding.deadline_at) - st.scalar("SELECT clock_timestamp()").timestamp()
+    inv._need(remaining > 0, "claim_expired")
+    # Commit the create marker before any request leaves. A stop that finds no
+    # marker can then release the reservation instead of holding it uncertain.
+    inv._need(st.execute("""UPDATE session_investigation_submissions
+        SET create_started_at=COALESCE(create_started_at,clock_timestamp())
+        WHERE tenant_id=$1 AND attempt_id=$2 AND closed_at IS NULL AND NOT cancel_requested""",
+        row["tenant_id"], row["attempt_id"]) == 1, "scope_unavailable")
+    try:
+        return client.request("/v1/investigations", payload, wire.MAX_BODY, min(10, remaining),
+                              accepted_status=(200, 202), request_id=row["attempt_id"])
+    except Unavailable as error:
+        if error.error_code == "job_storage_exhausted":
+            raise inv.EvidenceUploadStopped("evidence_storage_limit") from None
+        raise
+
+
 def reconcile(st, config, tenant, attempt_id, *, transport=None):
     """Recover one identity using its origin's current key, independently of selection.
 
@@ -114,10 +172,12 @@ def reconcile(st, config, tenant, attempt_id, *, transport=None):
     """
     wire = submissions._contracts()
     row = _row(st, tenant, attempt_id)
-    if row["closed_at"] is not None and row["remote_id"] is None and row["create_started_at"] is None:
-        return False
     if (row["closed_at"] is not None and row["remote_status"] in wire.TERMINAL
             and row["billing_state"] in ("disabled", "settled", "released")):
+        return False
+    if row["closed_at"] is not None and row["remote_id"] is None and row["create_started_at"] is None:
+        # Stopped before any create request: nothing exists remotely to read,
+        # cancel or bill.
         return False
     try:
         connection = intelligence.connection_for_origin(config, st, row["origin"])
@@ -140,6 +200,7 @@ def reconcile(st, config, tenant, attempt_id, *, transport=None):
     if cancelled:
         _touch(st, row, "cancelled", cancel=True)
     parsed = None
+    sent = False
     try:
         with closing(SyncIntelligenceClient.from_connection(connection, transport=transport)) as client:
             try:
@@ -154,35 +215,25 @@ def reconcile(st, config, tenant, attempt_id, *, transport=None):
                         _stop(st, current, "result_unavailable")
                     return True
                 _touch(st, row, "status_unavailable")
-                remaining = binding.deadline - st.scalar("SELECT clock_timestamp()").timestamp()
+                remaining = wire.stamp(binding.deadline_at) - st.scalar("SELECT clock_timestamp()").timestamp()
                 if not cancelled and remaining > 0 and row["remote_id"] is None:
-                    request = submissions.load_request(st, row)
-                    with inv._fence(st, _claim(row), sources=binding.sources) as c:
-                        current = _row(st, tenant, attempt_id, conn=c["conn"])
-                        inv._need(all(c["sources"].values()) and not current["cancel_requested"]
-                                  and current["closed_at"] is None, "scope_unavailable")
-                        inv._need(aggregation._job_current(st, c["job"], c["settings"], c["conn"])
-                                  and aggregation._threshold_matches(st, c["job"], c["settings"], c["conn"]),
-                                  "settings_changed")
-                        # Commit the marker before the first create request can leave the tenant.
-                        inv._need(st.execute("""UPDATE session_investigation_submissions
-                            SET create_started_at=COALESCE(create_started_at,clock_timestamp())
-                            WHERE tenant_id=$1 AND attempt_id=$2 AND closed_at IS NULL AND NOT cancel_requested""",
-                            tenant, attempt_id, conn=c["conn"]) == 1, "scope_unavailable")
-                    remaining = binding.deadline - st.scalar("SELECT clock_timestamp()").timestamp()
-                    inv._need(remaining > 0, "claim_expired")
-                    raw = client.request("/v1/investigations", request, wire.MAX_BODY, min(10, remaining),
-                                         accepted_status=(200, 202), request_id=attempt_id)
+                    raw = _send(st, row, binding, client)
+                    sent = True
             if raw is not None:
                 try:
                     parsed = submissions.record(st, tenant, attempt_id, connection, raw, binding=binding)
                 except ValueError:
                     cancelled = True
                     _touch(st, row, "service_contract_violation", cancel=True)
-            if (parsed is not None and parsed["status"] not in wire.TERMINAL
-                    and st.scalar("SELECT clock_timestamp()").timestamp() >= binding.deadline):
+            if (not cancelled and parsed is not None and parsed["status"] not in wire.TERMINAL
+                    and st.scalar("SELECT clock_timestamp()").timestamp() >= wire.stamp(binding.deadline_at)):
                 cancelled = True
                 _touch(st, row, "claim_expired", cancel=True)
+            if (not cancelled and not sent and parsed is not None and parsed["status"] == "queued"
+                    and parsed.get("input_upload") is not None and not parsed["input_upload"]["complete"]):
+                raw = _send(st, row, binding, client, parsed["input_upload"])
+                if raw is not None:
+                    parsed = submissions.record(st, tenant, attempt_id, connection, raw, binding=binding)
             if cancelled and (parsed is None or parsed["status"] not in wire.TERMINAL):
                 raw = client.request("/v1/investigations/" + attempt_id + "/cancel", {}, wire.MAX_BODY, 10,
                                      accepted_status=(200, 202))
@@ -191,10 +242,13 @@ def reconcile(st, config, tenant, attempt_id, *, transport=None):
         if current["publication"] is not None or current["closed_at"] is not None:
             return True
         if parsed is None:
-            if current["remote_status"] == "completed" and current["last_error"] == "invalid_result":
+            if current["remote_status"] in wire.TERMINAL and deadline_cancelled(current):
+                _stop(st, current, "claim_expired")
+            elif current["remote_status"] == "completed" and current["last_error"] == "invalid_result":
                 _stop(st, current, "invalid_result")
             return True
         if parsed["status"] in wire.TERMINAL:
+            cancelled = cancelled or current["cancel_requested"]
             if parsed["status"] == "completed" and parsed["result"] is not None and not cancelled:
                 _publish(st, current, connection, submissions.load_request(st, current), parsed)
             else:
@@ -206,6 +260,7 @@ def reconcile(st, config, tenant, attempt_id, *, transport=None):
         if current["publication"] is None:
             code = getattr(error, "code", "invalid_result")
             _touch(st, current, code, cancel=code != "internal_error")
-            if code != "internal_error" and current["remote_status"] in wire.TERMINAL:
+            if (code in ("evidence_size_limit", "evidence_storage_limit", "evidence_batching_unavailable")
+                    or code != "internal_error" and current["remote_status"] in wire.TERMINAL):
                 _stop(st, current, code)
     return True
