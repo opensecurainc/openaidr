@@ -12,7 +12,7 @@ dependencies = ["openaidr-api-client==2026.11.14+ab13874", "openaidr-common>=202
 
 [project.optional-dependencies]
 api-tests = ["openaidr-api==2026.11.14+ab13874"]
-server = ["Authlib>=1.8,<1.9", "httpx2>=2.13,<3", "joserfc>=1.6.1,<2", "cryptography>=45.0.1,<51", "pypdf>=6.19,<7", "python-docx>=1.2,<2", "mcp>=2.3,<3", "uritemplate>=4.2,<5"]
+server = ["Authlib>=1.9.10,<1.10", "httpx2>=2.13,<3", "joserfc>=1.6.1,<2", "cryptography>=45.0.1,<51", "pypdf>=6.19,<7", "python-docx>=1.2,<2", "mcp>=2.3,<3", "uritemplate>=4.2,<5"]
 desktop = ["pyinstaller>=6,<7", "openaidr[device]", "osquery==3.1.1"]
 device = ["cryptography>=45.0.1,<51", "zstandard>=0.23,<1"]
 broker = ["grpcio>=1.78,<2", "protobuf>=6.31.1,<8"]

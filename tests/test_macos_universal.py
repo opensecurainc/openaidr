@@ -96,6 +96,15 @@ def test_minimum_macos_matches_the_app_bundle():
     assert declared == universal.MINIMUM_MACOS
 
 
+def test_universal_constraints_pin_packages_that_dropped_intel_wheels():
+    lines = [
+        line.strip()
+        for line in (ROOT / "apps/desktop/macos-universal-constraints.txt").read_text().splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert {"cryptography==48.0.1", "bcrypt==5.0.0"} <= set(lines)
+
+
 @pytest.mark.parametrize(("platform", "machine", "arguments", "message"), [
     ("darwin", "arm64", ["--e2e-ui"], "complete app and DMG"),
     ("darwin", "arm64", ["--no-bundle"], "complete app and DMG"),

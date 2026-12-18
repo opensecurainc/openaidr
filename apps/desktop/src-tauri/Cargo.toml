@@ -39,6 +39,10 @@ tempfile = "3"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+# Windows stages a signed executable and macOS extracts its own tar archive.
+tauri-plugin-updater = { version = "~2.10.1", default-features = false, features = ["rustls-tls"] }
+
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 sha2 = { version = "0.10", features = ["asm"] }
 
@@ -52,7 +56,6 @@ libc = "0.2"
 plist = "1"
 semver = "1"
 socket2 = "0.6"
-tauri-plugin-updater = "~2.10.1"
 flate2 = "1"
 tar = "0.4"
 tokio = { version = "1", features = ["macros", "sync", "time"] }
@@ -60,7 +63,6 @@ tokio = { version = "1", features = ["macros", "sync", "time"] }
 [target.'cfg(windows)'.dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2"
-tauri-plugin-updater = "~2.10.1"
 tokio = { version = "1", features = ["macros", "sync", "time"] }
 getrandom = "0.3"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"] }

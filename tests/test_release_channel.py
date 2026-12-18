@@ -3,12 +3,21 @@
 import base64
 import importlib
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
+from packaging.version import Version
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_updater_lock_excludes_zip_versions_affected_by_ghsa_m665_v7pm_7grj():
+    lock = ROOT / "apps/desktop/src-tauri/Cargo.lock"
+    for package in tomllib.loads(lock.read_text())["package"]:
+        if package["name"] == "zip":
+            assert Version(package["version"]) >= Version("9.0.5")
 
 
 @pytest.fixture

@@ -351,6 +351,22 @@
         "tests/test_hook_apps.py",
         "tests/test_opencode_usage.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "568db741ac62322a80acbf7f703cc4c04c69ba29",
+      "source_base_commit": "7beba165128e2f2ec8924282ee155eeb677fbbe7",
+      "target_base_commit": "55143b82a897e927ae69fceeb05a98167b3dee3c",
+      "paths": [
+        "apps/desktop/CHANGELOG.md",
+        "apps/desktop/README.md",
+        "apps/desktop/macos-universal-constraints.txt",
+        "apps/desktop/src-tauri/Cargo.lock",
+        "apps/desktop/src-tauri/Cargo.toml",
+        "pyproject.toml",
+        "tests/test_macos_universal.py",
+        "tests/test_release_channel.py"
+      ]
     }
   ]
 }
