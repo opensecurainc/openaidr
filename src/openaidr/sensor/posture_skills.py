@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 
 from openaidr_api_client.contracts.service_skills import REVISION, ServiceSkillRequest, request_hash as legacy_hash
-from openaidr_api_client.contracts.service_skill_bundles import ServiceSkillBundleRequest, request_hash, validate_response
+from openaidr_api_client.contracts.service_skill_bundles import MAX_BODY, ServiceSkillBundleRequest, request_hash, validate_response
 
 from openaidr.core.redact import redact_string
 from openaidr.core.skill_bundle import digest, validate_files
@@ -101,7 +101,7 @@ def candidates(config, cancelled=lambda: False):
                 if prepared:
                     task = ServiceSkillBundleRequest(profile="skill-bundle-assessment.1", revision=REVISION,
                         bundle_sha256=bundle["sha256"], files=prepared).model_dump()
-                    if len(json.dumps(task, ensure_ascii=False).encode()) > 9 << 20:
+                    if len(json.dumps(task, ensure_ascii=False).encode()) > MAX_BODY:
                         raise ValueError("Skill bundle exceeds service bounds")
                     key = "skill-bundle:" + hashlib.sha256((PROFILE + request_hash(task)).encode()).hexdigest()
                     candidate["tasks"] = [dict(key=key, task=task)]

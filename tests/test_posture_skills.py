@@ -8,8 +8,9 @@ from pathlib import Path
 import pytest
 from openaidr_api_client.contracts.service_skill_bundles import ServiceSkillBundleRequest, request_hash
 
-from openaidr.core.skill_bundle import digest
+from openaidr.core.skill_bundle import digest, validate_files
 from openaidr.sensor import posture_skills as skills
+from openaidr.sensor.skill_bundles import capture
 from openaidr.sensor.inventory_service import InventoryService
 from openaidr.sensor.posture_store import Store
 from test_hooks_setup import sensor_config
@@ -74,6 +75,26 @@ def test_all_text_in_each_skill_uses_one_content_bound_request(tmp_path, monkeyp
     assert unchanged == second
     monkeypatch.setattr(skills, "PROFILE", "local-skill-bundle.2")
     assert list(skills.candidates(cfg))[1]["tasks"][0]["key"] != second["tasks"][0]["key"]
+
+
+def test_32_mib_capture_and_preparation_keep_all_text_and_report_overflow(tmp_path):
+    cfg, (path,) = inventory(tmp_path)
+    for index in range(32):
+        size = (1 << 20) - (path.stat().st_size if index == 31 else 0)
+        (path.parent / f"guide-{index:02}.txt").write_text("x" * size)
+    bundle = capture(path)
+    assert bundle["manifest"]["complete"]
+    assert sum(len(data) for data in validate_files(bundle["manifest"], bundle["files"]).values()) == 32 << 20
+    candidate, = skills.candidates(cfg)
+    assert candidate["coverage"]["capture_complete"]
+    task, = candidate["tasks"]
+    expected = (32 << 20) - path.stat().st_size + len(path.read_text().encode())
+    assert sum(len(item["content"].encode()) for item in task["task"]["files"]) == expected
+    (path.parent / "overflow.txt").write_text("x")
+    overflow = capture(path)
+    assert not overflow["manifest"]["complete"]
+    assert any(item.get("skip") == "size_limit" for item in overflow["manifest"]["files"])
+    assert sum(len(data) for data in validate_files(overflow["manifest"], overflow["files"]).values()) <= 32 << 20
 
 
 def test_capture_privacy_binary_redaction_and_stale_inventory_are_explicit(tmp_path):

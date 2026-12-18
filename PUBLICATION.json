@@ -956,6 +956,23 @@
         "tests/test_desktop_posture.py",
         "tests/test_posture_skill_worker.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "5e49a4c73c7ee2137081ba445b81d2ac40fec2ef",
+      "source_base_commit": "90e2ab3dfadf9356e4e977998bb22a6be6522ca6",
+      "target_base_commit": "385161b61e63bd1bc186f413562966d2956f7eb7",
+      "paths": [
+        "src/openaidr/core/skill_bundle.py",
+        "src/openaidr/sensor/posture_skills.py",
+        "src/openaidr/server/app.py",
+        "src/openaidr/server/data_lifecycle.py",
+        "src/openaidr/server/migrations/0172_skill_bundle_size.sql",
+        "src/openaidr/server/service_skills.py",
+        "src/openaidr/server/skill_scanning.py",
+        "tests/test_posture_skills.py",
+        "tests/test_uploads.py"
+      ]
     }
   ]
 }

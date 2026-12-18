@@ -9,6 +9,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from psycopg.errors import CheckViolation
 from starlette.responses import Response
 
 from openaidr.core.event import new_id, now
@@ -119,15 +120,52 @@ def test_inventory_remains_complete_through_interruption_and_bad_hash(connected,
     assert max(s.sizes) <= uploads.CHUNK_BYTES
 
 
+def test_large_skill_requests_require_authentication_before_buffering(db, monkeypatch):
+    from contextlib import closing
+    from secrets import token_urlsafe
+    from starlette.requests import Request
+
+    cfg = Config(database_url=db.url)
+    cfg.set_services("ingest,api")
+    cfg.tenant_id = tenant(db)["id"]
+    token = cfg.skill_scanner_token = token_urlsafe()
+    route = "/internal/v1/skill-scans/inference-bundle"
+    with closing(TestClient(create_app(cfg, db))) as http:
+        original = Request.stream
+        reads = []
+
+        async def observed(request):
+            reads.append(request.url.path)
+            async for chunk in original(request):
+                yield chunk
+
+        with monkeypatch.context() as guard:
+            guard.setattr(Request, "stream", observed)
+            for headers in ({}, {"Authorization": "Bearer incorrect"}):
+                assert http.post(route, json={}, headers=headers).status_code == 401
+            cfg.skill_scanner_token = ""
+            assert http.post(route, json={}).status_code == 404
+            assert reads == []
+        cfg.skill_scanner_token = token
+        # Only an authenticated worker can reach the parser beyond the previous 12 MiB cap.
+        body = b" " * (12 << 20) + b"!"
+        parsed = http.post(route, content=body, headers={"Authorization": "Bearer " + token})
+        assert parsed.status_code == 400 and parsed.json()["error"]["message"] == "invalid json"
+        assert http.post("/ingest/v1/inventory/skills/content", content=body).status_code == 413
+
+
 def test_large_skill_bundle_arrives_intact(connected, tmp_path):
     s = connected
     skill = tmp_path / "skill"
     skill.mkdir()
     instructions = skill / "SKILL.md"
     instructions.write_text("---\nname: upload-test\ndescription: Test uploads\n---\nReview code.\n")
-    for index in range(2):
-        (skill / f"script{index}.py").write_text("#" + "x" * 900000)
+    for index in range(32):
+        size = (1 << 20) - (instructions.stat().st_size if index == 31 else 0)
+        (skill / f"script{index}.py").write_text("#" + "x" * (size - 1))
     bundle = capture(str(instructions))
+    assert bundle["manifest"]["complete"]
+    assert sum(item["size"] for item in bundle["manifest"]["files"]) == 32 << 20
     data = component_snapshot([root(source="openaidr-skills", components=[component(
         "test", kind="skill", ecosystem="", path=str(instructions),
         metadata={"content_sha256": hashlib.sha256(instructions.read_bytes()).hexdigest()},
@@ -136,6 +174,10 @@ def test_large_skill_bundle_arrives_intact(connected, tmp_path):
     assert s.client.post("inventory/snapshots", data)["accepted"]
     assert upload_skills(s.client, data)
     staged = s.app.state.service.skill_content.items[(s.device["tenant_id"], bundle["sha256"])][2]
+    assert s.db.scalar("SELECT content_bytes FROM skill_bundles WHERE tenant_id=$1", s.device["tenant_id"]) == 32 << 20
+    with pytest.raises(CheckViolation):
+        s.db.execute("UPDATE skill_bundles SET content_bytes=$1 WHERE tenant_id=$2",
+                     (32 << 20) + 1, s.device["tenant_id"])
     assert {name: base64.b64decode(value) for name, value in staged.items()} == {
         path.name: path.read_bytes() for path in skill.iterdir()
     }
