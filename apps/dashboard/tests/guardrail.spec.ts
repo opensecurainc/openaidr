@@ -988,14 +988,17 @@ test("Overview replaces charts with a cited summary and the shared activity flow
     await page.screenshot({ path: info.outputPath(`overview-${viewport.width}.png`), fullPage: true });
     if (viewport.width === 1802) await summary.screenshot({ path: info.outputPath("overview-summary-labels.png") });
   }
-  await summary.getByRole("button", { name: "Source 2: AI Skills", exact: true }).click();
+  // A citation opens its source page directly; a citation of Overview itself shows the source details.
+  const coverage = summary.getByRole("article", { name: "Coverage", exact: true });
+  await expect(coverage.getByRole("link", { name: "Source 2: AI Skills", exact: true })).toHaveAttribute("href", "/ai-skills");
+  await coverage.getByRole("button", { name: "Source 1: Findings and coverage", exact: true }).click();
   const sources = page.getByRole("dialog", { name: "Summary sources", exact: true });
+  await expect(sources.locator("#summary-source-1")).toHaveClass(/border-primary/);
   await expect(sources).toContainText("Unavailable");
   await expect(sources.getByRole("link", { name: "Open page" }).nth(1)).toHaveAttribute("href", "/ai-skills");
   await sources.getByRole("button", { name: "Close", exact: true }).click();
   // Citations past the second collapse into a count that opens the first hidden source.
-  const coverage = summary.getByRole("article", { name: "Coverage", exact: true });
-  await expect(coverage.getByRole("button", { name: "Source 3: AI Agent Costs", exact: true })).toHaveCount(0);
+  await expect(coverage.getByRole("link", { name: "Source 3: AI Agent Costs", exact: true })).toHaveCount(0);
   await coverage.getByRole("button", { name: "2 more sources", exact: true }).click();
   await expect(sources.locator("#summary-source-3")).toHaveClass(/border-primary/);
   await sources.getByRole("button", { name: "Close", exact: true }).click();

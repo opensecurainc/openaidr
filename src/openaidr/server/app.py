@@ -235,7 +235,8 @@ class Service:
             chat, summary = CustomerPageChat, CustomerOverviewSummary
         self.page_chat = chat(st, connection=Connection.from_config(cfg),
                                   connection_factory=lambda: model_keys.selected_connection(cfg, st))
-        self.overview_summary = summary(st)
+        self.overview_summary = (summary(st, connection_for_origin=
+            lambda origin: model_keys.connection_for_origin(cfg, st, origin)) if customer else summary(st))
         self.cloud_identity = None
         self.staff_identity = None
         self.device_credentials = None

@@ -73,7 +73,12 @@ def request(operation, data, *, transport=None, record_receipt=True):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError
-                payload["timeout_ms"] = max(1, int(remaining * 1000))
+                # Leave time for summary settlement and delivery before the
+                # caller closes at 45 seconds. Recovery handles a lost reply.
+                reserve = 5000 if operation.service == 'overview_summaries' else 0
+                if remaining * 1000 <= reserve:
+                    raise TimeoutError
+                payload["timeout_ms"] = max(1, int(remaining * 1000) - reserve)
                 value = client.request(path, payload, 256 << 10, remaining, request_id=operation.id)
                 return result(operation, value, profile, schema, payload)
             finally:
