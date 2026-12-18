@@ -478,11 +478,16 @@ def test_overview_capacity_keeps_data_connections_available(dashboard):
                 time.sleep(0.01)
             excess = client.get("/api/v1/telemetry/overview?range=30d")
             assert excess.status_code == 503
+            # Sensor status stays available without borrowing ingestion capacity.
+            data = st.pools["data"].get_stats()["requests_num"]
+            status = st.pools["dashboard"].get_stats().get("requests_num", 0)
             assert client.get("/api/v1/sensors").status_code == 200
             health = client.get("/api/v1/sensors/health")
             assert health.status_code == 200, health.text
             sensor = health.json()["items"][0]
             assert client.get(f"/api/v1/sensors/{sensor['id']}/metrics").status_code == 200
+            assert st.pools["dashboard"].get_stats()["requests_num"] >= status + 3
+            assert st.pools["data"].get_stats()["requests_num"] == data
         assert all(request.result(timeout=5).status_code == 200 for request in pending)
     assert client.get("/api/v1/telemetry/overview?range=30d").status_code == 200
 

@@ -383,7 +383,8 @@ The server reserves separate PostgreSQL connections for sign-in, dashboard
 status, and reports and background jobs. **Server Health** shows how many
 connections each pool uses. Set `OPENAIDR_RESTRICTED_POOL_SIZE` to change
 the shared limit for reports and background jobs. The default is two.
-Dashboard status has one dedicated connection.
+Dashboard status has one dedicated connection. It also serves the sensor
+list, device health, and individual sensor metrics when reports are busy.
 
 The server limits individual SQL statements to 30 seconds by default.
 Set `OPENAIDR_DB_STATEMENT_TIMEOUT_MS` to a positive number of milliseconds

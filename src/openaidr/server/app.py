@@ -3219,8 +3219,10 @@ def create_app(cfg, st, *, customer=False):
         console_request = request.method in ("GET", "HEAD", "POST") and path.startswith(("/api/v1/", "/admin/v1/"))
         control = path.startswith(("/api/v1/me/approvals/", "/api/v1/auth/", "/admin/v1/auth/"))
         restricted = (console_request and not control) or path in MCP_PATHS or path.startswith("/api/v1/mcp/")
-        dashboard = request.method == "GET" and path in (
-            "/api/v1/system/status", "/api/v1/overview/summary", "/api/v1/guardrail/active",
+        dashboard = request.method == "GET" and (
+            path in ("/api/v1/system/status", "/api/v1/overview/summary", "/api/v1/guardrail/active",
+                     "/api/v1/sensors", "/api/v1/sensors/health")
+            or re.fullmatch(r"/api/v1/sensors/[^/]+/metrics", path) is not None
         )
         source = request_source(request.method, path, request.headers)
         with store.database_workload(restricted=restricted, dashboard=dashboard), query_source(source):
