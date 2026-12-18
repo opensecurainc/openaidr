@@ -1546,7 +1546,14 @@ def test_desktop_status_reports_activity_delivery_and_heartbeat_without_raw_stat
     assert result["activity"] == {"queue_depth": 12, "last_error": "Activity upload rejected"}
     assert result["telemetry"]["queue_depth"] == 0
     assert result["control_ready"] is False
+    # An older sensor reports no history import; the app shows no disclosure.
+    assert result["history_import"] is None
     assert "do-not-expose" not in json.dumps(result)
+    for reported, expected in [({"state": "running", "lease": "/home/private-user", "error": "x"}, {"state": "running"}),
+                               ({"state": "disabled"}, {"state": "disabled"}), ({"state": 3}, None)]:
+        live["history_import"] = reported
+        assert bridge.status(cfg)["history_import"] == expected
+    del live["history_import"]
     live.update(last_heartbeat_at="2026-10-04T12:00:00Z", heartbeat_error="", queue_depth=0, ship={"last_error": ""}, tenant_name="Example organization")
     result = bridge.status(cfg)
     assert result["tenant_name"] == "Example organization"

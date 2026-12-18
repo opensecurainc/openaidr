@@ -1098,6 +1098,24 @@
         "tests/test_history_admission.py",
         "tests/test_history_detection.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "19e652acc3f370fe5443ee60a1728f52cdf26c21",
+      "source_base_commit": "1337006aae0ac30edd6213b87dee780f142d68ba",
+      "target_base_commit": "39acb7d16677f1be1aaf582cf9785b0031011ba3",
+      "paths": [
+        "apps/desktop/tests/enrollment.spec.ts",
+        "src/openaidr/sensor/bridge.py",
+        "src/openaidr/sensor/collectors.py",
+        "src/openaidr/sensor/downtime_recovery.py",
+        "src/openaidr/sensor/history_import.py",
+        "src/openaidr/sensor/runtime.py",
+        "src/openaidr/sensor/watermark.py",
+        "tests/test_history_import_sensor.py",
+        "tests/test_sensor.py",
+        "tests/test_telemetry_sensor.py"
+      ]
     }
   ]
 }
