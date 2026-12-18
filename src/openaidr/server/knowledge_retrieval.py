@@ -315,7 +315,7 @@ def retrieve(st, tenant_id, target, *, trusted_scope=None, deadline=None):
     try:
         parsed = _parse(target)
         scope = trusted_scope if isinstance(trusted_scope, str) and 0 < len(trusted_scope) <= 240 else None
-        with st.pools["data"].connection(timeout=min(0.005, _remaining(deadline))) as conn:
+        with st.data_pool().connection(timeout=min(0.005, _remaining(deadline))) as conn:
             with conn.transaction():
                 # Scope, category, and alias selectivity vary sharply between
                 # requests. A generic prepared plan can scan the whole corpus.

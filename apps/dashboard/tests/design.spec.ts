@@ -1697,7 +1697,7 @@ test("server health separates compact API and database cards on desktop and mobi
   await testInfo.attach("card-dimensions", { body: JSON.stringify(layouts), contentType: "application/json" });
 });
 
-test("database health shows pressure, unavailable activity, stale data, and role restrictions", async ({ page }) => {
+test("database health shows pressure, unavailable activity, stale data, and role restrictions", async ({ page }, info) => {
   const failures = new Set(["system/status"]);
   await mockApi(page, { failures });
   const snapshot = {
@@ -1705,6 +1705,7 @@ test("database health shows pressure, unavailable activity, stale data, and role
     pools: [
       { name: "data", size: 16, available: 0, maximum: 16, waiting: 64 },
       { name: "auth", size: 1, available: 1, maximum: 4, waiting: 0 },
+      { name: "restricted", size: 2, available: 0, maximum: 2, waiting: 1 },
     ],
     activity: {
       ...databaseHealth.activity,
@@ -1722,6 +1723,8 @@ test("database health shows pressure, unavailable activity, stale data, and role
   await page.goto("/administration/server");
   const dbCard = page.getByRole("region", { name: "Database health", exact: true });
   await expect(dbCard.getByText("Connection pressure", { exact: true })).toBeVisible();
+  await expect(dbCard.getByRole("rowheader", { name: "Reports and workers" })).toBeVisible();
+  await dbCard.screenshot({ path: info.outputPath("restricted-pool.png"), animations: "disabled" });
   await expect(dbCard.getByText("41 min 0 s", { exact: true })).toBeVisible();
   await expect(dbCard.getByText("4 h 59 min", { exact: true })).toBeVisible();
   await expect(dbCard.getByText("64", { exact: true })).toBeVisible();

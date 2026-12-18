@@ -1,6 +1,7 @@
 """Tenant persistence and billing through the authenticated application receiver."""
 
 import asyncio
+from contextlib import ExitStack
 from decimal import Decimal
 import json
 from uuid import uuid4
@@ -132,6 +133,72 @@ def test_service_tenant_binding_and_rate_backoff_apply_before_claims(connected, 
             for _ in range(8):
                 admission.leave(tenant)
     assert len(requests) == 1 and len(service.provider.requests) == (1 if limit == "provider" else 0)
+
+
+@pytest.mark.parametrize("obstruction", ["pool", "pool-shutdown", "statement_timeout", "lock_timeout"])
+def test_switchable_classifier_recovers_from_startup_contention(connected, monkeypatch, obstruction):
+    from openaidr.server.store import database_workload
+
+    st, cfg, _, _, _, _, requests, _, _ = connected
+    cfg.application_classification_concurrency = 1
+    pool = st.pools["restricted"]
+    stop_during_retry = obstruction == "pool-shutdown"
+    if not stop_during_retry:
+        monkeypatch.setattr(classifier, "POLL_SECONDS", 0.1)
+
+    async def exercise():
+        waiting = asyncio.Event()
+
+        class Stop(asyncio.Event):
+            async def wait(self):
+                waiting.set()
+                return await super().wait()
+
+        stop = Stop()
+        request = IntelligenceClient.request
+
+        async def finish_after_assessment(self, *args):
+            try:
+                return await request(self, *args)
+            finally:
+                stop.set()
+
+        monkeypatch.setattr(IntelligenceClient, "request", finish_after_assessment)
+        def set_deadline(value):
+            with ExitStack() as slots:
+                for _ in range(pool.max_size):
+                    conn = slots.enter_context(pool.connection())
+                    conn.execute("SELECT set_config(%s,%s,false)", (obstruction, value))
+
+        with ExitStack() as saturated:
+            if obstruction in {"statement_timeout", "lock_timeout"}:
+                set_deadline("100ms")
+                holder = saturated.enter_context(st.transaction())
+                holder.execute("LOCK TABLE tenant_intelligence_selection IN ACCESS EXCLUSIVE MODE")
+            else:
+                for _ in range(pool.max_size):
+                    saturated.enter_context(pool.connection())
+                monkeypatch.setattr(pool, "timeout", 0.05)
+            with database_workload(restricted=True):
+                worker = asyncio.create_task(classifier.run(st, cfg, stop))
+            try:
+                await asyncio.wait_for(waiting.wait(), 2)
+                if stop_during_retry:
+                    stop.set()
+                    await asyncio.wait_for(worker, 1)
+                else:
+                    if obstruction in {"statement_timeout", "lock_timeout"}:
+                        set_deadline("5s")
+                    else:
+                        monkeypatch.setattr(pool, "timeout", 5)
+                    saturated.close()
+                    await asyncio.wait_for(worker, 5)
+            finally:
+                stop.set()
+                await worker
+
+    asyncio.run(exercise())
+    assert len(requests) == (0 if stop_during_retry else 1)
 
 
 def test_selected_service_capacity_is_limited_before_leases(connected, monkeypatch):

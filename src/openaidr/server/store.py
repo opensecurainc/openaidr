@@ -12,6 +12,7 @@ import secrets
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -24,7 +25,7 @@ from psycopg_pool import ConnectionPool, PoolTimeout, TooManyRequests
 from openaidr.core.event import validate_evidence
 from openaidr.core.redact import redact_string
 from . import _sql as sql
-from .config import PLATFORM_AVAILABLE
+from .config import DEFAULT_DB_STATEMENT_TIMEOUT_MS, PLATFORM_AVAILABLE, validate_statement_timeout
 from .model import finish, SEVERITIES
 from .permissions import LEGACY_ROLES, normalize_roles
 from .telemetry_events import translate_export
@@ -42,6 +43,27 @@ else:
     PlatformStore = object
 
 log = logging.getLogger(__name__)
+
+BOUNDED_NETWORK_OPTIONS = dict(keepalives=1, keepalives_idle=5, keepalives_interval=2,
+                               keepalives_count=2, tcp_user_timeout=10_000)
+
+_workload_pool = ContextVar("database_workload_pool", default="data")
+
+
+@contextmanager
+def database_workload(*, restricted, dashboard=False):
+    name = "dashboard" if dashboard else "restricted" if restricted else "data"
+    token = _workload_pool.set(name)
+    try:
+        yield
+    finally:
+        _workload_pool.reset(token)
+
+
+def _pace_restricted(conn):
+    # Psycopg runs reset after commit or rollback on a pool maintenance thread.
+    # Short repeated checkouts cannot immediately reoccupy a database backend.
+    time.sleep(0.025)
 
 
 class NotFound(Exception):
@@ -301,32 +323,65 @@ def clean(value):
     return value
 
 
+def _configure_connection(conn, *, milliseconds, restricted):
+    # A role, database or connection option may already have a shorter deadline.
+    with conn.transaction():
+        if restricted:
+            conn.execute("SET max_parallel_workers_per_gather = 0")
+        if milliseconds is None:
+            return
+        conn.execute("""SELECT pg_catalog.set_config('statement_timeout', %s, false)
+            WHERE pg_catalog.current_setting('statement_timeout')::interval
+                NOT BETWEEN interval '1 ms' AND %s * interval '1 ms'""",
+            (str(milliseconds), milliseconds))
+
+
 class Store(PlatformStore):
-    def __init__(self, url, *, db_pool_size=16, auth_pool_size=4, db_pool_timeout=5, query_sources=None):
+    def __init__(self, url, *, db_pool_size=16, auth_pool_size=4, db_pool_timeout=5,
+                 db_statement_timeout_ms=DEFAULT_DB_STATEMENT_TIMEOUT_MS, query_sources=None,
+                 restricted_pool_size=2, borrowed_data_pool=None):
         self.url = url
         self.query_sources = query_sources if query_sources is not None else QuerySources()
         self.pools = {}
+        self._borrowed_data_pool = borrowed_data_pool
         # Policy versions found free of the legacy credential rule, by tenant.
         self.clean_policy_versions = {}
         if not math.isfinite(db_pool_timeout) or db_pool_timeout <= 0:
             raise ValueError("db_pool_timeout must be finite and positive")
-        for size in (db_pool_size, auth_pool_size):
+        self.connect_timeout = math.ceil(db_pool_timeout)
+        if db_statement_timeout_ms is not None:
+            validate_statement_timeout(db_statement_timeout_ms)
+        sizes = {"data": db_pool_size, "auth": auth_pool_size}
+        if borrowed_data_pool is not None:
+            del sizes["data"]
+            self.pools["data"] = borrowed_data_pool
+        if restricted_pool_size is not None:
+            sizes["restricted"] = restricted_pool_size
+            sizes["dashboard"] = 1
+        for size in sizes.values():
             if type(size) is not int or size <= 0:
                 raise ValueError("database pool sizes must be positive integers")
         try:
-            for name, size in (("data", db_pool_size), ("auth", auth_pool_size)):
+            for name, size in sizes.items():
+                restricted = name in ("restricted", "dashboard")
+                configure = None
+                if restricted or db_statement_timeout_ms is not None:
+                    configure = partial(_configure_connection, milliseconds=db_statement_timeout_ms, restricted=restricted)
                 pool = ConnectionPool(
                     url,
                     kwargs={
+                        **(BOUNDED_NETWORK_OPTIONS if restricted else {}),
                         "row_factory": dict_row,
                         "cursor_factory": partial(SourceCursor, collector=self.query_sources),
-                        "connect_timeout": math.ceil(db_pool_timeout),
+                        "connect_timeout": min(self.connect_timeout, 5) if restricted else self.connect_timeout,
                     },
                     name=name,
-                    min_size=1,
+                    min_size=0 if restricted else 1,
                     max_size=size,
+                    configure=configure,
+                    reset=_pace_restricted if restricted else None,
                     timeout=db_pool_timeout,
-                    max_waiting=64,
+                    max_waiting=16 if restricted else 64,
                     open=False,
                 )
                 self.pools[name] = pool
@@ -341,12 +396,17 @@ class Store(PlatformStore):
 
     def close(self):
         for pool in self.pools.values():
-            pool.close()
+            if pool is not self._borrowed_data_pool:
+                pool.close()
+
+    def data_pool(self):
+        return self.pools.get(_workload_pool.get(), self.pools["data"])
 
     @contextmanager
     def transaction(self, *, auth=False):
         try:
-            with self.pools["auth" if auth else "data"].connection() as connection:
+            pool = self.pools["auth"] if auth else self.data_pool()
+            with pool.connection() as connection:
                 yield connection
         except (PoolTimeout, TooManyRequests) as exc:
             raise Busy("database connection capacity exhausted") from exc
@@ -458,7 +518,8 @@ class Store(PlatformStore):
 
     def migrate(self):
         applied = []
-        with self.transaction() as conn:
+        # DDL and backfills use the database/role/DSN deadline on their own session.
+        with psycopg.connect(self.url, row_factory=dict_row, connect_timeout=self.connect_timeout) as conn:
             # Keep other migrators out while releasing each file's DDL locks.
             conn.execute("SELECT pg_advisory_lock(684021559)")
             conn.commit()

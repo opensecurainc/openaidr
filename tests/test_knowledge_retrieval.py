@@ -466,6 +466,8 @@ def test_redaction_and_whole_passage_budgets_preserve_exact_sent_snapshot(db):
 
 
 def test_deadline_pool_pressure_and_sql_lock_leave_reusable_connections(db):
+    before = db.scalar("SHOW statement_timeout")
+
     def assert_pool_settings_restored():
         # Check every connection, including the one used by a failed lookup.
         with ExitStack() as held:
@@ -474,7 +476,7 @@ def test_deadline_pool_pressure_and_sql_lock_leave_reusable_connections(db):
                 assert conn.execute("""SELECT current_setting('statement_timeout') AS statement_timeout,
                     current_setting('lock_timeout') AS lock_timeout,
                     current_setting('plan_cache_mode') AS plan_cache_mode""").fetchone() == {
-                        "statement_timeout": "0", "lock_timeout": "0", "plan_cache_mode": "auto",
+                        "statement_timeout": before, "lock_timeout": "0", "plan_cache_mode": "auto",
                     }
 
     tid = tenant(db)["id"]

@@ -9,12 +9,15 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack, closing
 from dataclasses import replace
 from urllib.parse import parse_qs, urlsplit
 
 from fastapi.testclient import TestClient
 import httpx
 import httpx2
+import psycopg
+from psycopg_pool import PoolTimeout
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 import pytest
@@ -24,12 +27,13 @@ from openaidr.server import auth, dashboard_mcp_auth as grants
 from openaidr.server.app import create_app
 from openaidr.server.config import Config
 from openaidr.server.dashboard_mcp import MAX_BODY
-from openaidr.server.store import new_id
+from openaidr.server.guardrail.storage import risk_store
+from openaidr.server.store import Store, new_id
 from test_store import db, tenant  # noqa: F401
 
 
-def setup(db, origin):
-    item = tenant(db)
+def setup(db, origin, item=None):
+    item = item or tenant(db)
     user = db.create_user(item["id"], new_id() + "@example.test", "Operator", "unused", "owner")
     cookie = db.create_session(user["id"], item["id"])
     principal = db.get_session(cookie)
@@ -107,6 +111,35 @@ def test_oauth_resource_origin_and_csrf_are_enforced(system):
     assert http.post("/api/v1/mcp/clients", json={}, headers={"Origin": "https://attacker.example"}).status_code == 403
 
 
+def test_mcp_returns_shared_connections_and_closes_only_its_own_auth_pool(system):
+    main_store, _, _, _, _, app = system
+    mcp = app.state.dashboard_mcp
+    shared = main_store.pools["restricted"]
+    settings = """SELECT current_setting('max_parallel_workers_per_gather') AS parallel,
+                  current_setting('statement_timeout') AS statement, current_setting('lock_timeout') AS lock"""
+    with shared.connection():
+        # Every subsequent checkout uses the one remaining backend.
+        with shared.connection() as conn:
+            pid = conn.info.backend_pid
+            original = conn.execute(settings).fetchone()
+        with pytest.raises(psycopg.errors.DivisionByZero):
+            with mcp.service.st.transaction() as conn:
+                conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                assert conn.info.backend_pid == pid
+                assert conn.execute(settings).fetchone() == {"parallel": "0", "statement": "5s", "lock": "3s"}
+                conn.execute("SELECT 1/0")
+        with shared.connection() as conn:
+            assert conn.execute(settings).fetchone() == original
+            conn.execute("SET statement_timeout = '2s'; SET lock_timeout = '1s'")
+        assert mcp.service.st.one(settings) == {"parallel": "0", "statement": "2s", "lock": "1s"}
+        assert mcp.service.st.pools["auth"].max_size == 1
+        with mcp.service.st.transaction(auth=True):
+            assert main_store.scalar("SELECT 1", auth=True) == 1
+        mcp.close()
+        with shared.connection() as conn:
+            assert conn.info.backend_pid == pid
+
+
 def test_real_protocol_filters_tools_and_rechecks_revocation(system):
     _, _, _, _, http, _ = system
     access = token(system)
@@ -147,6 +180,18 @@ def test_revocations_record_whose_access_was_withdrawn(system):
     assert [(item["grant_id"], item["user"], sorted(item["scopes"])) for item in details["grants_revoked"]] == [
         (second, owner, scopes),
     ]
+
+
+def test_large_shared_pool_keeps_four_mcp_checkouts(db):
+    with closing(Store(db.url, restricted_pool_size=6)) as main, \
+            closing(risk_store(main, share_restricted_data=True)) as mcp, ExitStack() as held:
+        for _ in range(4):
+            held.enter_context(mcp.transaction())
+        with pytest.raises(PoolTimeout):
+            with mcp.data_pool().connection(timeout=0.025):
+                pytest.fail("A fifth dashboard MCP checkout was admitted")
+        with main.pools["restricted"].connection() as conn:
+            assert conn.execute("SELECT 1 AS available").fetchone()["available"] == 1
 
 
 def test_transport_has_no_cookie_fallback_and_bounds_requests(system):

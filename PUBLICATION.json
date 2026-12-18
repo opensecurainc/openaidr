@@ -507,6 +507,33 @@
         "tests/test_server_e2e.py",
         "tests/test_server_http.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "301dabae26a8b00987fb216a7114eec20cf3af67",
+      "source_base_commit": "30ff0426d261a865effa733c35f508e550e603b6",
+      "target_base_commit": "43158099999df04eb5c25a8c1fc4173c6fb60ba0",
+      "paths": [
+        "apps/dashboard/src/components/database-health.tsx",
+        "apps/dashboard/tests/design.spec.ts",
+        "apps/dashboard/tests/support.spec.ts",
+        "docs/guide.md",
+        "src/openaidr/server/app.py",
+        "src/openaidr/server/application_classifier.py",
+        "src/openaidr/server/cli.py",
+        "src/openaidr/server/config.py",
+        "src/openaidr/server/dashboard_mcp.py",
+        "src/openaidr/server/guardrail/storage.py",
+        "src/openaidr/server/intelligence.py",
+        "src/openaidr/server/knowledge_retrieval.py",
+        "src/openaidr/server/store.py",
+        "tests/test_application_intelligence.py",
+        "tests/test_dashboard_mcp.py",
+        "tests/test_hook_policy.py",
+        "tests/test_knowledge_retrieval.py",
+        "tests/test_server_e2e.py",
+        "tests/test_store.py"
+      ]
     }
   ]
 }

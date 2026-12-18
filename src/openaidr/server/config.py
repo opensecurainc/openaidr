@@ -19,6 +19,14 @@ PLATFORM_AVAILABLE = find_spec("openaidr.platform") is not None
 ALL_SERVICES = ("ingest", "api", "detect") + (("admin",) if PLATFORM_AVAILABLE else ())
 
 
+DEFAULT_DB_STATEMENT_TIMEOUT_MS = 30_000
+
+
+def validate_statement_timeout(value):
+    if type(value) is not int or not 1 <= value <= 2_147_483_647:
+        raise ValueError("db_statement_timeout_ms must be a positive PostgreSQL timeout in milliseconds")
+
+
 @dataclass
 class Config:
     database_url: str = ""
@@ -90,7 +98,9 @@ class Config:
     session_investigator_binary: str = ""
     db_pool_size: int = 16
     auth_pool_size: int = 4
+    restricted_pool_size: int = 2
     db_pool_timeout: float = 5
+    db_statement_timeout_ms: int = DEFAULT_DB_STATEMENT_TIMEOUT_MS
     ingest_concurrency: int = 16
     host_metrics_path: str = ""
     database_diagnostics: bool = False
@@ -218,9 +228,10 @@ class Config:
                     or not self.tenant_id or not self.enabled("api")):
                 raise ValueError("Summary reporting requires an HTTPS origin, upload token and tenant-bound API")
         self.browser_origin()
-        for name in ("db_pool_size", "auth_pool_size", "ingest_concurrency", "inline_guardrail_concurrency"):
+        for name in ("db_pool_size", "auth_pool_size", "restricted_pool_size", "ingest_concurrency", "inline_guardrail_concurrency"):
             if type(getattr(self, name)) is not int or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be a positive integer")
+        validate_statement_timeout(self.db_statement_timeout_ms)
         if (type(self.application_classification_concurrency) is not int
                 or not 1 <= self.application_classification_concurrency <= 100):
             raise ValueError("application_classification_concurrency must be an integer from 1 to 100")
@@ -339,7 +350,9 @@ def from_env():
         session_investigator_binary=env("SESSION_INVESTIGATOR_BINARY"),
         db_pool_size=int(env("DB_POOL_SIZE", "16")),
         auth_pool_size=int(env("AUTH_POOL_SIZE", "4")),
+        restricted_pool_size=int(env("RESTRICTED_POOL_SIZE", "2")),
         db_pool_timeout=float(env("DB_POOL_TIMEOUT", "5")),
+        db_statement_timeout_ms=int(env("DB_STATEMENT_TIMEOUT_MS", str(DEFAULT_DB_STATEMENT_TIMEOUT_MS))),
         ingest_concurrency=int(env("INGEST_CONCURRENCY", "16")),
         host_metrics_path=env("HOST_METRICS_PATH"),
         database_diagnostics=env("DATABASE_DIAGNOSTICS", "false").lower() in ("true", "1"),

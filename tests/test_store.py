@@ -79,6 +79,64 @@ def sensor(db, tid):
     )
 
 
+def test_shutdown_waits_for_running_background_thread_work(db, monkeypatch):
+    import threading
+    import time
+    from fastapi.testclient import TestClient
+    from openaidr.server.app import create_app
+    from openaidr.server.config import Config
+    from openaidr.server.detect import Engine
+
+    t = tenant(db)
+    started, finished = threading.Event(), threading.Event()
+
+    def tick(self):
+        if not started.is_set():
+            started.set()
+            time.sleep(0.5)
+            finished.set()
+
+    monkeypatch.setattr(Engine, "tick", tick)
+    cfg = Config(database_url=db.url, tenant_id=t["id"], cost_processing=False, database_diagnostics=False)
+    cfg.set_services("detect")
+    with TestClient(create_app(cfg, db)) as client:
+        assert client.get("/healthz").status_code == 200
+        assert started.wait(5)
+    # Shutdown stopped the detection loop while tick() ran in a worker thread.
+    # Returning first left that thread querying stores the caller then closed.
+    assert finished.is_set()
+
+
+def test_dashboard_capacity_survives_busy_reports(db):
+    from contextlib import ExitStack
+    from openaidr.server.store import database_workload
+
+    with ExitStack() as busy:
+        reports = db.pools["restricted"]
+        for _ in range(reports.max_size):
+            busy.enter_context(reports.connection())
+        with database_workload(restricted=True):
+            assert db.data_pool() is reports
+            with database_workload(restricted=True, dashboard=True):
+                assert db.data_pool() is db.pools["dashboard"]
+                assert db.scalar("SHOW max_parallel_workers_per_gather") == "0"
+            assert db.data_pool() is reports
+            assert db.scalar("SELECT 1", auth=True) == 1
+        assert db.data_pool() is db.pools["data"]
+        assert db.scalar("SELECT 1") == 1
+
+
+def test_serving_timeout_preserves_tighter_connection_limit(db):
+    from contextlib import closing
+
+    for existing, expected in (("0", "2s"), ("1s", "1s"), ("1min", "2s")):
+        url = make_conninfo(db.url, options=f"-c statement_timeout={existing}")
+        with closing(Store(url, db_statement_timeout_ms=2000)) as st:
+            for pool in st.pools.values():
+                with pool.connection() as conn:
+                    assert conn.execute("SHOW statement_timeout").fetchone()["statement_timeout"] == expected
+
+
 def test_tenants_auth_and_invites(db):
     t = tenant(db)
     other = tenant(db)

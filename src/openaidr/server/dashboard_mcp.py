@@ -258,7 +258,7 @@ class _ProtocolBoundary:
 class DashboardMCP:
     def __init__(self, service):
         self.service = copy.copy(service)
-        self.service.st = risk_store(service.st, db_pool_size=4)
+        self.service.st = risk_store(service.st, share_restricted_data=True)
         summary = OverviewSummary
         if service.customer:
             from .service_summaries import CustomerOverviewSummary

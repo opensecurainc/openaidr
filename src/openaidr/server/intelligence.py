@@ -1,9 +1,9 @@
 """Workspace credentials for the hosted Intelligence endpoint."""
 
-import asyncio
 import json
 from dataclasses import replace
 
+import anyio
 from cryptography.fernet import Fernet, InvalidToken
 from openaidr_api_client.client import Connection
 from openaidr_api_client.clients.threat_intel import ThreatIntelClient
@@ -66,7 +66,8 @@ class WorkspaceThreatIntelClient:
         self.clients = {}
 
     async def client(self, *, run_sync=None):
-        run_sync = run_sync or asyncio.to_thread
+        # anyio's runner lets a stopping background loop wait for this store read.
+        run_sync = run_sync or anyio.to_thread.run_sync
         connection = await run_sync(selected_connection, self.cfg, self.st)
         if connection not in self.clients:
             self.clients[connection] = ThreatIntelClient.from_connection(connection)

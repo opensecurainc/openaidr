@@ -354,6 +354,19 @@ docker compose down
 The database volume persists across restarts. `docker compose down --volumes`
 deletes the local workspace and its data.
 
+### Database capacity
+
+The server reserves separate PostgreSQL connections for sign-in, dashboard
+status, and reports and background jobs. **Server Health** shows how many
+connections each pool uses. Set `OPENAIDR_RESTRICTED_POOL_SIZE` to change
+the shared limit for reports and background jobs. The default is two.
+Dashboard status has one dedicated connection.
+
+The server limits individual SQL statements to 30 seconds by default.
+Set `OPENAIDR_DB_STATEMENT_TIMEOUT_MS` to a positive number of milliseconds
+to change this limit. Shorter database limits take precedence. Migrations
+use a separate session with the database's own time limit.
+
 ## Build the app
 
 Build on the target operating system. Install Python 3.11+, Node.js 22+, pnpm

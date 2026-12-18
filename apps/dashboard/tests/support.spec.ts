@@ -63,7 +63,11 @@ test("admins save and remove a persistent support link that opens in a separate 
   await expect(panel.getByRole("link", { name: "Open Slack" })).toBeVisible();
   await page.screenshot({ path: info.outputPath("support-settings.png"), animations: "disabled" });
   await page.keyboard.press("Escape");
+  // Closing returns focus to the trigger. Filling before that lets the focus
+  // return take the input's clear, leaving the saved link and Save disabled.
+  await expect(page.getByRole("button", { name: "Contact support", exact: true })).toBeFocused();
   await input.fill("");
+  await expect(input).toHaveValue("");
   await card.getByRole("button", { name: "Save support channel" }).click();
   await expect(card.getByRole("status")).toHaveText("Support channel removed.");
   await page.getByRole("button", { name: "Contact support", exact: true }).click();
