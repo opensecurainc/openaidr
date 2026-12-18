@@ -236,6 +236,18 @@ completions are not covered by these hook adapters. Additional usage sources,
 such as imported Gemini CLI history, do not imply ongoing collection or hook
 protection. See the [desktop guide](../apps/desktop/README.md).
 
+## Review installed software
+
+In **AI Apps**, open an application to see documented capabilities, possible
+harms, and suggested checks. Expand **Evidence** for sources and reasoning.
+The assessment describes potential risks. It does not establish that an
+incident occurred or that a specific setting is enabled.
+
+In **AI Supply Chain**, open a component to review its risk, affected computers,
+and available fixes. A review decision records the team's assessment. It
+does not block or uninstall software. Use **Scan records and device alerts**
+to inspect scan coverage, review trends, or notify affected devices.
+
 ## Coverage
 
 | Capability | This repository | Needs the Intelligence service |
