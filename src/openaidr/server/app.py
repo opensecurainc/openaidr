@@ -863,8 +863,20 @@ class Service:
         if path == "events":
             from .activity_ingestion import receive
 
+            from .history_admission import Throttled
+
             require(not sensor["disabled"], "sensor is disabled", 403)
-            return response(receive(st, sensor, request.state.body))
+            try:
+                return response(receive(st, sensor, request.state.body, self.cfg))
+            except Throttled as exc:
+                result = response({"error": {"code": "rate_limited", "message": exc.message}}, 429)
+                result.headers["Retry-After"] = str(exc.retry_after)
+                return result
+        if path == "history/streams":
+            from .history_import import plan
+
+            require(not sensor["disabled"], "sensor is disabled", 403)
+            return response(plan(st, sensor, body(request, 256 << 10)))
         if path == "heartbeat":
             from .sensor_metrics import validate
 
@@ -888,6 +900,16 @@ class Service:
                 from .service_enrollment import status as credit_status
             if str(sensor["tenant_id"]) == self.cfg.tenant_id:
                 result["cloud_protection"] = credit_status(self.cfg)
+            from .history_admission import heartbeat as history_heartbeat
+
+            try:
+                result["history_import"] = history_heartbeat(st, sensor, data, self.cfg)
+            except APIError:
+                # An invalid report never blocks the heartbeat; the setting still applies.
+                result["history_import"] = history_heartbeat(st, sensor, {}, self.cfg)
+            from .downtime_recovery import heartbeat as recovery_heartbeat
+
+            result["downtime_recovery"] = recovery_heartbeat(st, sensor)
             if "project_metadata" in data:
                 from .agent_projects import exchange_metadata
 
@@ -1225,6 +1247,36 @@ class Service:
             from .slack_notifications import queue_test
 
             reply = response(queue_test(st, tenant, data, actor, self.cfg), 202)
+            reply.headers["Cache-Control"] = "no-store"
+            return reply
+        if path == "settings/history-import/progress" and method == "GET":
+            from . import history_admission
+
+            reply = response(history_admission.progress(st, tenant))
+            reply.headers["Cache-Control"] = "no-store"
+            return reply
+        if path == "settings/history-import" and method in ("GET", "PUT"):
+            from . import history_admission
+
+            result = (history_admission.read(st, tenant, self.cfg) if method == "GET"
+                      else history_admission.save(st, tenant, data, actor, self.cfg))
+            reply = response(result)
+            reply.headers["Cache-Control"] = "no-store"
+            return reply
+        if path == "settings/downtime-recovery" and method in ("GET", "PUT"):
+            from . import downtime_recovery
+
+            result = (downtime_recovery.read(st, tenant) if method == "GET"
+                      else downtime_recovery.save(st, tenant, data, actor))
+            reply = response(result)
+            reply.headers["Cache-Control"] = "no-store"
+            return reply
+        if path == "settings/history-scoring" and method in ("GET", "PUT"):
+            from . import history_scoring
+
+            result = (history_scoring.read(st, tenant) if method == "GET"
+                      else history_scoring.save(st, tenant, data, actor))
+            reply = response(result)
             reply.headers["Cache-Control"] = "no-store"
             return reply
         if path == "settings/telemetry-retention" and method in ("GET", "PUT"):
@@ -1702,6 +1754,10 @@ class Service:
                     FROM sensors s JOIN sensor_activity sa ON sa.sensor_id=s.id
                     WHERE s.tenant_id=$1 AND s.deleted_at IS NULL ORDER BY s.hostname,s.id
                 """, tenant)})
+            if len(parts) == 3 and parts[0] == "sensors" and parts[2] == "downtime":
+                from .downtime_recovery import windows
+
+                return response(windows(st, tenant, str(uuid.UUID(uuid_param(parts[1], "sensor id")))))
             if len(parts) == 3 and parts[0] == "sensors" and parts[2] == "metrics":
                 from .sensor_metrics import RANGES, history
 
@@ -1911,6 +1967,8 @@ class Service:
                         filters.get("source", "") in ("", "incident", "policy"),
                         "source must be incident or policy",
                     )
+                    require(filters.get("historical", "") in ("", "true", "false"),
+                            "historical must be true or false")
                     for key in ("username", "account"):
                         require(len(filters.get(key, "")) <= 1024, key + " is too long")
                         require("\x00" not in filters.get(key, ""), "invalid " + key)

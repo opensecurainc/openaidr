@@ -260,7 +260,13 @@ def finalize(st, tenant_id, session_id, *, scheduling_enabled=False, worker_read
             state["selection"] = selection
         reason = selection["reason"] if selection else "risk_threshold"
         if settings["enabled"]:
-            if not ready:
+            if session["history_only"]:
+                # Imported history never starts an automatic investigation; live
+                # activity in the session marks it dirty and evaluates it again.
+                routing.update(status="below_threshold", reason="imported_history")
+                next_at = None
+                state["next_evaluation_at"] = None
+            elif not ready:
                 routing.update(status="waiting_coverage", reason="session_active")
             elif (selection and not reason) or (not selection and (risk_total is None or risk_total <= Decimal(settings["risk_threshold"]))):
                 routing.update(status="below_threshold", reason="outside_selection_budget" if selection else "threshold_not_exceeded")

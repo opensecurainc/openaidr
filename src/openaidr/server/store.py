@@ -1345,12 +1345,17 @@ class Store(PlatformStore):
             RegistrationRejected, lock_sensor_sessions, validate_event_registration,
         )
 
+        from .activity_ingestion import downtime_window
         from .evidence_masking import mask_event
+        from .history_import import Guard, is_history, origin
 
         # Older sensors can send credentials the current rules recognize.
         events = [mask_event(event) for event in events]
+
         self.execute("SELECT ensure_telemetry_partitions($1)", sensor["tenant_id"], conn=conn)
         lock_sensor_sessions(self, sensor, conn)
+        history = Guard(self, sensor, events, conn)
+        first_live = {}
         result = {"accepted": 0, "duplicates": 0}
         for index, event in enumerate(events):
             aid = sid = None
@@ -1372,6 +1377,10 @@ class Store(PlatformStore):
             ):
                 result["duplicates"] += 1
                 continue
+            if not history.admit(e):
+                # Another sensor on the device, or a predecessor, stored this record.
+                result["duplicates"] += 1
+                continue
             session_evidence = "evidence" in e and not validate_evidence(e["evidence"])
             registration = None
             if session.get("id"):
@@ -1386,6 +1395,11 @@ class Store(PlatformStore):
                     continue
             if session.get("id") and (e["kind"] != "sensor" or session_evidence):
                 native_activity = e["kind"] != "sensor"
+                if native_activity and not origin(e):
+                    # Recovered records are transcripts, not live capture, so
+                    # they never move a product's history boundary.
+                    product = agent.get("product", "")
+                    first_live[product] = min(first_live.get(product, t), t)
                 aid = self.scalar(
                     """INSERT INTO agents(id,tenant_id,sensor_id,product,version,hostname,os,arch,username,models,first_seen,last_seen)
                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11)
@@ -1412,8 +1426,9 @@ class Store(PlatformStore):
                 # Gap-only rows use provisional timestamps until native activity arrives.
                 # Later gap metadata must not reopen or extend native session activity.
                 sr = self.one(
-                    """INSERT INTO agent_sessions(id,tenant_id,agent_id,sensor_id,external_id,product,cwd,git_branch,started_at,last_event_at,registration_id)
-                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$11) ON CONFLICT(tenant_id,agent_id,external_id) DO UPDATE SET
+                    """INSERT INTO agent_sessions(id,tenant_id,agent_id,sensor_id,external_id,product,cwd,git_branch,started_at,last_event_at,registration_id,history_only)
+                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$11,$12) ON CONFLICT(tenant_id,agent_id,external_id) DO UPDATE SET
+                history_only=agent_sessions.history_only AND EXCLUDED.history_only,
                 cwd=CASE WHEN EXCLUDED.cwd<>'' THEN EXCLUDED.cwd ELSE agent_sessions.cwd END,
                 git_branch=CASE WHEN EXCLUDED.git_branch<>'' THEN EXCLUDED.git_branch ELSE agent_sessions.git_branch END,
                 started_at=CASE WHEN NOT $10 THEN agent_sessions.started_at WHEN agent_sessions.has_native_activity THEN LEAST(agent_sessions.started_at,EXCLUDED.started_at) ELSE EXCLUDED.started_at END,
@@ -1430,6 +1445,7 @@ class Store(PlatformStore):
                     t,
                     native_activity,
                     registration["id"] if registration else None,
+                    is_history(e),
                     conn=conn,
                 )
                 sid = sr["id"]
@@ -1496,6 +1512,13 @@ class Store(PlatformStore):
                 Jsonb(hook_risk) if hook_risk else None,
                 conn=conn,
             )
+            history.inserted(e)
+            if window := downtime_window(e):
+                self.execute(
+                    """INSERT INTO sensor_downtime_windows(tenant_id,sensor_id,covered_until,resumed_at,event_id)
+                       VALUES($1,$2,$3,$4,$5) ON CONFLICT(sensor_id,covered_until) DO NOTHING""",
+                    sensor["tenant_id"], sensor["id"], *window, e["id"], conn=conn,
+                )
             if hook_risk:
                 self.record_risk_detection({
                     "id": e["id"], "tenant_id": sensor["tenant_id"], "sensor_id": sensor["id"],
@@ -1503,6 +1526,15 @@ class Store(PlatformStore):
                     "product": agent.get("product", ""), "time": t, "body": e,
                 }, hook_risk, conn)
             result["accepted"] += 1
+        history.record()
+        # History import boundaries start at each sensor's first live capture.
+        for product, first in sorted(first_live.items()):
+            self.execute(
+                """INSERT INTO sensor_live_products(sensor_id,tenant_id,product,first_live_at) VALUES($1,$2,$3,$4)
+                   ON CONFLICT(sensor_id,product) DO UPDATE SET first_live_at=EXCLUDED.first_live_at
+                   WHERE EXCLUDED.first_live_at<sensor_live_products.first_live_at""",
+                sensor["id"], sensor["tenant_id"], product, first, conn=conn,
+            )
         self.execute(
             "UPDATE sensor_activity SET events_total=events_total+$2,agents_total=(SELECT count(*) FROM agents WHERE sensor_id=$1) WHERE sensor_id=$1",
             sensor["id"],
@@ -1697,6 +1729,9 @@ class Store(PlatformStore):
                        AND e.kind=ANY($2) AND e.received_at>=now()-interval '24 hours'
                        AND e.body->'source'->>'hook_request_id' IS NULL
                        AND NOT COALESCE(e.risk ? 'hook_check_id',false)
+                       -- Imported history is scored only under its own budget, and
+                       -- recovered records are not scored.
+                       AND COALESCE(e.body->'evidence'->>'origin','live') NOT IN ('history','recovered')
                        AND NOT EXISTS (SELECT 1 FROM agent_sessions s
                            JOIN session_registrations r ON r.id=s.registration_id AND r.tenant_id=s.tenant_id
                            WHERE s.id=e.session_id AND s.tenant_id=e.tenant_id
@@ -1724,7 +1759,7 @@ class Store(PlatformStore):
             )
             return row
 
-    def risk_context(self, row):
+    def risk_context(self, row, conn=None):
         if not row.get("session_id"):
             return [], None
         args = (row["tenant_id"], row["session_id"], row["time"], row["id"])
@@ -1737,11 +1772,11 @@ class Store(PlatformStore):
             + " AND NOT (kind='hook.decision' AND COALESCE(body->'source'->>'collector','')='hook'"
             + " AND body->'hook'->>'decision'='allow'"
             + " AND COALESCE(body->'hook'->>'rule_id','')='')"
-            + " ORDER BY time DESC,id DESC LIMIT 12", *args,
+            + " ORDER BY time DESC,id DESC LIMIT 12", *args, conn=conn,
         )
         prompts = self.many(
             "SELECT " + sql.riskEventColumns + " FROM events WHERE " + where
-            + " AND kind='prompt' ORDER BY time DESC,id DESC LIMIT 1", *args,
+            + " AND kind='prompt' ORDER BY time DESC,id DESC LIMIT 1", *args, conn=conn,
         )
         return list(reversed(context)), prompts[0] if prompts else None
 
@@ -1828,6 +1863,11 @@ class Store(PlatformStore):
                     if finding is not None]
         if not findings:
             return False
+        # A finding on imported history is historical, as rule findings from history replay are.
+        body = row.get("body") if isinstance(row.get("body"), dict) else {}
+        evidence = body.get("evidence") if isinstance(body.get("evidence"), dict) else {}
+        for finding in findings:
+            finding["historical"] = evidence.get("origin") == "history"
         disabled = self.disabled_rules(row["tenant_id"], conn=conn)
         inserted = False
         for finding in findings:
@@ -1875,6 +1915,9 @@ class Store(PlatformStore):
             tenant_id, f, ("kind", "product", "agent_id", "sensor_id", "session_id")
         )
         self._source_condition(f, where)
+        # Imported and recovered records arrive long after they happened; live
+        # views show capture.
+        where.append("COALESCE(body->'evidence'->>'origin','live') NOT IN ('history','recovered')")
         if isinstance(after, str):
             after = decode_live_cursor(after)
         select = "SELECT " + sql.eventColumns + " FROM events WHERE " + " AND ".join(where)
@@ -1998,8 +2041,8 @@ class Store(PlatformStore):
         host = f.get("host") or {}
         return (
             self.execute(
-                """INSERT INTO findings(id,tenant_id,rule_id,category,severity,title,summary,agent_id,session_id,sensor_id,hostname,os,arch,username,product,event_ids,primary_event_id,first_event_at,account)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::uuid[],$17,$18,$19) ON CONFLICT DO NOTHING""",
+                """INSERT INTO findings(id,tenant_id,rule_id,category,severity,title,summary,agent_id,session_id,sensor_id,hostname,os,arch,username,product,event_ids,primary_event_id,first_event_at,account,historical)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::uuid[],$17,$18,$19,$20) ON CONFLICT DO NOTHING""",
                 new_id(),
                 f["tenant_id"],
                 f["rule_id"],
@@ -2019,6 +2062,7 @@ class Store(PlatformStore):
                 f["primary_event_id"],
                 timestamp(f["first_event_at"]),
                 f.get("account", ""),
+                bool(f.get("historical")),
                 conn=conn,
             )
             > 0
@@ -2072,6 +2116,10 @@ class Store(PlatformStore):
         active = filters.get("status") == "active"
         if active:
             del filters["status"]
+        # Matches the Overview summary's critical and high findings headline.
+        critical_high = filters.get("severity") == "critical_high"
+        if critical_high:
+            del filters["severity"]
         where, args = self._filters(
             tenant_id,
             filters,
@@ -2089,10 +2137,17 @@ class Store(PlatformStore):
         )
         if active:
             where.append("f.status IN ('open','triaged')")
+        if critical_high:
+            where.append("f.severity IN ('critical','high')")
         for key in ("username", "account"):
             if key in filters:
                 args.append(filters[key])
                 where.append(f"COALESCE(f.{key},'')=${len(args)}")
+        historical = filters.get("historical")
+        if historical in ("true", "false"):
+            where.append(("" if historical == "true" else "NOT ") + "f.historical")
+        elif historical:
+            raise ValueError("historical must be true or false")
         source = filters.get("source")
         if source == "incident":
             where.append("f.investigation_job_id IS NOT NULL")
