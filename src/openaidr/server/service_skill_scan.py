@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from openaidr.core.redact import redact_string
 from openaidr.core.skill_bundle import validate_files
 from . import skill_scan_local, skill_worker
+from .skill_reports import REVIEW_OUTCOMES
 
 
 def prepare(job, raw):
@@ -73,11 +74,50 @@ def prepare(job, raw):
     return task, names, omitted, skipped, unmapped
 
 
+# Rules whose evidence is deterministic. Model review never removes them from the score.
+ALWAYS_SCORED = frozenset({"SC9", "SC10"})
+# Reports that the scanner could not fully parse a file. Coverage records it; it is not risk.
+COVERAGE_ONLY = frozenset({"AE1"})
+
+
+def scored(issue):
+    """Return whether a finding counts toward an AI-reviewed scan score.
+
+    Pattern matches produce most false positives. A finding the model review
+    rejected stays in the report but adds no risk. CRITICAL findings and
+    deterministic integrity rules always count, so steering the reviewer
+    cannot clear them.
+    """
+    if issue["id"] in COVERAGE_ONLY:
+        return False
+    if issue["severity"] == "CRITICAL" or issue["id"] in ALWAYS_SCORED:
+        return True
+    return (issue.get("evidence") or {}).get("llm_review_outcome") != "disagreed"
+
+
+def _with_review(issue, reviewed):
+    """Copy only the model review outcome from a reviewed seed onto the original local finding."""
+    evidence = reviewed.get("evidence") or {}
+    outcome = evidence.get("llm_review_outcome")
+    if outcome not in REVIEW_OUTCOMES:
+        return issue
+    review = {"llm_review_outcome": outcome}
+    confidence = evidence.get("llm_review_confidence")
+    if type(confidence) in (int, float) and math.isfinite(confidence) and 0 <= confidence <= 1:
+        review["llm_review_confidence"] = confidence
+    return {**issue, "evidence": {**(issue.get("evidence") or {}), **review}}
+
+
 def merge(local, cloud, *, binary, names, unmapped=()):
     """Keep local findings and cloud enrichment; score the union with the pin."""
     reverse = {value: key for key, value in names.items()}
     issues = {item["finding_id"]: item for item in local["issues"]}
     for item in cloud["issues"]:
+        if item["finding_id"] in issues:
+            # Seed review returns each local finding under its original ID. Keep the
+            # original-file evidence and add the review outcome.
+            issues[item["finding_id"]] = _with_review(issues[item["finding_id"]], item)
+            continue
         item = {**item, "location": dict(item.get("location") or {})}
         item["location"]["file"] = reverse.get(item["location"].get("file"), item["location"].get("file"))
         if item["location"]["file"] in unmapped:
@@ -94,8 +134,16 @@ def merge(local, cloud, *, binary, names, unmapped=()):
         identity = (issue["id"], location.get("file"), location.get("start_line"),
                     location.get("end_line"), match)
         unique.setdefault(identity, issue)
-    combined = list(unique.values())
-    payload = json.dumps({"issues": combined, "components": local["components"]}, allow_nan=False).encode()
+    combined = []
+    for issue in unique.values():
+        if not scored(issue):
+            issue = {**issue, "scored": False}
+        if issue["id"] == "TP4" and issue["severity"] in ("HIGH", "CRITICAL"):
+            evidence = {**(issue.get("evidence") or {}), "original_severity": issue["severity"]}
+            issue = {**issue, "severity": "MEDIUM", "evidence": evidence}
+        combined.append(issue)
+    counted = [issue for issue in combined if issue.get("scored") is not False]
+    payload = json.dumps({"issues": counted, "components": local["components"]}, allow_nan=False).encode()
     if len(payload) > 16 << 20:
         raise ValueError("Combined scanner report exceeds limits")
     result = subprocess.run([str(Path(binary).with_name("python")), "-I", skill_scan_local.__file__, "score"],
@@ -154,10 +202,12 @@ def scan(job, *, client, binary, timeout=600):
             raise ValueError("Skill service coverage does not match the request")
         cloud = {**result["report"], "issues": [*result["report"]["issues"], *seed_review["issues"]]}
         combined = merge(raw, cloud, binary=binary, names=names, unmapped=unmapped)
-        report = skill_worker.normalize(combined, job["manifest"], "llm", source_files=validate_files(job["manifest"], job["files"]))
+        report = skill_worker.normalize(combined, job["manifest"], "llm", source_files=validate_files(job["manifest"], job["files"]),
+                                        rule_names=skill_scan_local.rule_names(binary) if combined["issues"] else None)
         deferred = report["complete"] and deferred_only(raw, job, task, names)
         report["complete"] &= ((local["complete"] or deferred) and value.status == "completed"
                                and value.billing.state in ("settled", "disabled") and not omitted and not skipped)
+        report["ai_review_completed"] = value.status == "completed" and value.billing.state in ("settled", "disabled")
         reasons = [*report.get("coverage", {}).get("reasons", []),
                    *(local.get("coverage", {}).get("reasons", []) if not deferred else [])]
         message = "Original files received local static checks. Cloud AI reviewed redacted text in one service request."
@@ -166,13 +216,15 @@ def scan(job, *, client, binary, timeout=600):
         if unmapped:
             message += f" Cloud findings in {len(unmapped)} prepared files have no verified original line."
         reasons.append(dict(code="text_service_scope", message=message, file="", analyzer=""))
-        report["coverage"] = {"reasons": reasons[:50], "truncated": len(reasons) > 50 or local.get("coverage", {}).get("truncated", False)
-                              or report.get("coverage", {}).get("truncated", False)}
+        report["coverage"].update(reasons=reasons[:50], truncated=len(reasons) > 50 or local["coverage"]["truncated"]
+                                  or report["coverage"]["truncated"])
+        if any(key in report["coverage"] for key in ("files_scanned", "files_total", "percent")):
+            report["coverage"]["scope"] = result["scope"]
         return skill_worker.validate_report(report)
     except Exception:
         # Lost or invalid service replies stay held by the tenant's durable intent.
         # Preserve original-file findings even when cloud work cannot complete.
-        local.update(complete=False, mode="llm")
+        local.update(complete=False, mode="llm", ai_review_completed=False)
         coverage = local.setdefault("coverage", {"reasons": [], "truncated": False})
         if len(coverage["reasons"]) < 50:
             coverage["reasons"].append(dict(code="text_service_unavailable", file="", analyzer="",

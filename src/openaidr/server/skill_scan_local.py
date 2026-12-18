@@ -1,8 +1,23 @@
 """Pinned scanner subprocess: unpaid local static checks and final scoring."""
 
+from functools import lru_cache
 import json
+from pathlib import Path
 import socket
+import subprocess
 import sys
+
+
+@lru_cache(maxsize=1)
+def rule_names(binary):
+    """Read the display names from the worker's isolated scanner installation."""
+    try:
+        result = subprocess.run([str(Path(binary).with_name("python")), "-I", __file__, "rule-names"],
+                                capture_output=True, check=True, timeout=10, env={})
+        return json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        # A missing catalog must not discard the scanner's findings.
+        return {}
 
 
 def main():
@@ -15,6 +30,11 @@ def main():
         raise RuntimeError("Local static preparation has no network access")
 
     socket.socket.connect = socket.socket.connect_ex = socket.create_connection = no_network
+    if sys.argv[1:] == ["rule-names"]:
+        from skillspector.nodes.analyzers.pattern_defaults import PATTERN_NAMES
+
+        print(json.dumps(PATTERN_NAMES))
+        return
     if sys.argv[1:] == ["score"]:
         from skillspector.models import Finding
         from skillspector.nodes.report import _compute_risk_score

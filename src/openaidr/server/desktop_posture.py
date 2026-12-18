@@ -28,6 +28,8 @@ def _item(row):
 
 
 def _findings(item, rows, *, skill=False):
+    if skill:
+        rows = [row for row in rows if row.get("scored") is not False]
     item["findings"] = [
         {"title": row.get("title" if skill else "id") or "Assessment finding",
          "detail": row.get("description" if skill else "summary") or ""}

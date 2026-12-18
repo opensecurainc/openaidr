@@ -14,11 +14,13 @@ from dataclasses import replace
 import httpx
 import psutil
 
-from openaidr.core.skill_bundle import canonical, digest, validate_files
+from openaidr.core.redact import redact_string
+from openaidr.core.skill_bundle import MAX_WORKER_REQUEST_BYTES, canonical, digest, validate_files
 from openaidr_api_client.bridges import skill_intel_adapter
 from openaidr_api_client.contracts.errors import APIError
+from . import skill_scan_local
 from .skill_references import reference_details
-from .skill_reports import validate_report
+from .skill_reports import FINDING_DETAIL_LIMITS, REVIEW_OUTCOMES, validate_report
 
 try:
     from openaidr_api_client.contracts.service_skills import REVISION as SCANNER_REVISION
@@ -31,9 +33,21 @@ SCAN_TIMEOUT = 600
 MAX_REPORT_BYTES = 8 << 20
 
 
+def _number(value, limit):
+    return type(value) in (int, float) and 0 <= value <= limit
+
+
 def coverage_diagnostics(coverage, source_files):
     # Keep bounded diagnostics only, never the ledger's content or raw report.
     result = {"reasons": [], "truncated": False}
+    for key, source in (("files_scanned", "fully_inspected_files"), ("files_total", "total_components"),
+                        ("percent", "coverage_percent")):
+        value = coverage.get(source)
+        # Display-only counts: omit a value the report validator would reject.
+        if key == "percent" and _number(value, 100) or key != "percent" and type(value) is int and 0 <= value <= 10_000_000:
+            result[key] = value
+    if result.get("files_scanned", 0) > result.get("files_total", 10_000_000):
+        del result["files_scanned"], result["files_total"]
 
     def add(code, message, file="", analyzer="", *, line=None, target=None):
         entry = {}
@@ -72,7 +86,7 @@ def coverage_diagnostics(coverage, source_files):
     return result, add, output_only
 
 
-def normalize(raw, manifest, mode, *, model="", source_files=None):
+def normalize(raw, manifest, mode, *, model="", source_files=None, rule_names=None):
     if not isinstance(raw, dict) or type(raw.get("execution_successful")) is not bool:
         raise ValueError("Missing scanner execution status")
     metadata, coverage = raw.get("metadata", {}), raw.get("analysis_completeness", {})
@@ -125,6 +139,29 @@ def normalize(raw, manifest, mode, *, model="", source_files=None):
             if len(value) > limit:
                 finding_text_truncated = True
             item[key] = value[:limit]
+        for key, limit in FINDING_DETAIL_LIMITS.items():
+            value = (rule_names or {}).get(item["rule"]) if key == "rule_name" else issue.get(key)
+            # Optional display detail must never discard security findings.
+            if not isinstance(value, str) or "\0" in value:
+                continue
+            value = redact_string(value)[0]
+            if len(value) > limit:
+                finding_text_truncated = True
+            item[key] = value[:limit]
+        evidence = issue.get("evidence")
+        evidence = evidence if isinstance(evidence, dict) else {}
+        if _number(issue.get("confidence"), 1):
+            item["confidence"] = issue["confidence"]
+        if _number(evidence.get("llm_review_confidence"), 1):
+            item["review_confidence"] = evidence["llm_review_confidence"]
+        if isinstance(evidence.get("llm_review_outcome"), str) and evidence["llm_review_outcome"] in REVIEW_OUTCOMES:
+            item["review"] = evidence["llm_review_outcome"]
+        if issue.get("scored") is False:
+            item["scored"] = False
+        if mode == "llm" and item["rule"] == "TP4" and item["severity"] == "MEDIUM":
+            original = evidence.get("original_severity")
+            if original in ("HIGH", "CRITICAL"):
+                item["original_severity"] = original
         findings.append(item)
     result = {
         "complete": complete,
@@ -233,7 +270,8 @@ def scan(job, *, binary, mode="static", model_env=None, timeout=SCAN_TIMEOUT, in
         if raw_report is not None:
             raw_report.update(raw)
         result = normalize(raw, job["manifest"], mode,
-                           model=(model_env or {}).get("SKILLSPECTOR_MODEL", ""), source_files=files)
+                           model=(model_env or {}).get("SKILLSPECTOR_MODEL", ""), source_files=files,
+                           rule_names=skill_scan_local.rule_names(binary) if raw.get("issues") else None)
         if bridge is not None and bridge.expires_at is not None:
             result["intel_expires_at"] = bridge.expires_at.isoformat()
         return validate_report(result)
@@ -254,6 +292,31 @@ def job_connection(job, intel):
             raise ValueError("Scanner Intelligence connection does not match the workspace")
         intel = replace(intel, origin=origin)
     return intel
+
+
+def submit_result(client, result):
+    path = "/internal/v1/skill-scans/complete"
+    request = client.build_request("POST", path, json=result)
+    # Both current and older servers accept at most 6 MiB for this request.
+    # Drop the largest optional field first so the compact facts can still travel.
+    if len(request.content) > MAX_WORKER_REQUEST_BYTES and "report" in result:
+        report = result["report"]
+        already_truncated = report.get("finding_text_truncated") is True
+        report["finding_text_truncated"] = True
+        for issue in report["issues"]:
+            issue.pop("pattern", None)
+        request = client.build_request("POST", path, json=result)
+        if len(request.content) > MAX_WORKER_REQUEST_BYTES:
+            for issue in report["issues"]:
+                for key in (*FINDING_DETAIL_LIMITS, "confidence", "review", "review_confidence"):
+                    issue.pop(key, None)
+            for key in ("files_scanned", "files_total", "percent", "scope"):
+                report.get("coverage", {}).pop(key, None)
+            request = client.build_request("POST", path, json=result)
+            if len(request.content) > MAX_WORKER_REQUEST_BYTES and not already_truncated:
+                report.pop("finding_text_truncated")
+                request = client.build_request("POST", path, json=result)
+    client.send(request).raise_for_status()
 
 
 def run_once(client, profile, *, binary, mode="static", model_env=None, intel=None):
@@ -291,8 +354,7 @@ def run_once(client, profile, *, binary, mode="static", model_env=None, intel=No
         result["error"] = "invalid_report"
     except Exception:
         result["error"] = "scanner_failed"
-    reply = client.post("/internal/v1/skill-scans/complete", json=result)
-    reply.raise_for_status()
+    submit_result(client, result)
     return True
 
 

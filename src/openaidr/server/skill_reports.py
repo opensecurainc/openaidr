@@ -4,6 +4,11 @@ from datetime import datetime, timedelta, timezone
 import re
 
 from openaidr_api_client.contracts.errors import require
+from openaidr.core.redact import redact_string
+
+
+FINDING_DETAIL_LIMITS = {"rule_name": 128, "category": 128, "pattern": 512}
+REVIEW_OUTCOMES = ("confirmed", "disagreed", "low-confidence", "missing", "failed")
 
 
 def validate_report(value):
@@ -43,9 +48,31 @@ def validate_report(value):
                 isinstance(text, str) and len(text) <= limit, "invalid finding text"
             )
             entry[key] = text
+        for key, limit in FINDING_DETAIL_LIMITS.items():
+            if key in issue:
+                text = issue[key]
+                require(isinstance(text, str) and "\0" not in text and len(text) <= limit, "invalid finding text")
+                text = redact_string(text)[0]
+                require(len(text) <= limit, "invalid finding text")
+                entry[key] = text
+        for key in ("confidence", "review_confidence"):
+            if key in issue:
+                number = issue[key]
+                require(type(number) in (int, float) and 0 <= number <= 1, "invalid finding confidence")
+                entry[key] = number
+        if "review" in issue:
+            require(issue["review"] in REVIEW_OUTCOMES, "invalid finding review")
+            entry["review"] = issue["review"]
         line = issue.get("line", 0)
         require(type(line) is int and 0 <= line <= 10000000, "invalid finding line")
         entry["line"] = line
+        if "scored" in issue:
+            require(issue["scored"] is False, "invalid finding scoring")
+            entry["scored"] = False
+        if value["mode"] == "llm" and entry["rule"] == "TP4" and "original_severity" in issue:
+            require(entry["severity"] == "MEDIUM" and issue["original_severity"] in ("HIGH", "CRITICAL"),
+                    "invalid original finding severity")
+            entry["original_severity"] = issue["original_severity"]
         clean.append(entry)
     result = {
         "complete": value["complete"],
@@ -53,8 +80,13 @@ def validate_report(value):
         "score": value["score"],
         "scanner_version": value["scanner_version"],
         "issues": clean,
-        "needs_attention": any(i["severity"] in ("HIGH", "CRITICAL") for i in clean),
+        # Findings excluded from the score (rejected by AI review) do not raise attention.
+        "needs_attention": any(i["severity"] in ("HIGH", "CRITICAL") and "scored" not in i for i in clean),
     }
+    if "ai_review_completed" in value:
+        require(value["mode"] == "llm" and type(value["ai_review_completed"]) is bool,
+                "invalid AI review completion")
+        result["ai_review_completed"] = value["ai_review_completed"]
     if "intel_expires_at" in value:
         stamp = value["intel_expires_at"]
         require(isinstance(stamp, str) and len(stamp) <= 64, "invalid intelligence expiry")
@@ -126,4 +158,18 @@ def validate_report(value):
                 entry["target"] = reason["target"]
             entries.append(entry)
         result["coverage"] = {"reasons": entries, "truncated": coverage["truncated"]}
+        if "scope" in coverage:
+            require(value["mode"] == "llm" and coverage["scope"] == "redacted_text", "invalid coverage scope")
+            result["coverage"]["scope"] = coverage["scope"]
+        for key in ("files_scanned", "files_total"):
+            if key in coverage:
+                count = coverage[key]
+                require(type(count) is int and 0 <= count <= 10_000_000, "invalid coverage count")
+                result["coverage"][key] = count
+        if "files_scanned" in coverage and "files_total" in coverage:
+            require(coverage["files_scanned"] <= coverage["files_total"], "invalid coverage count")
+        if "percent" in coverage:
+            percent = coverage["percent"]
+            require(type(percent) in (int, float) and 0 <= percent <= 100, "invalid coverage percent")
+            result["coverage"]["percent"] = percent
     return result
