@@ -1003,6 +1003,25 @@
         "apps/dashboard/src/components/agent-costs.tsx",
         "apps/dashboard/tests/agent-costs.spec.ts"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "3b6140e9c60ae6c4ff0a2b4373dd90a87fbfccf7",
+      "source_base_commit": "bd0755e612c07356ef17dca97e0f519c70e242ac",
+      "target_base_commit": "fd096c4c73acebc6c7d805aa484b1e8daeda978d",
+      "paths": [
+        "apps/dashboard/src/components/guardrail-flow.tsx",
+        "apps/dashboard/src/components/hook-policy.tsx",
+        "apps/dashboard/src/lib/activity-flow.ts",
+        "apps/dashboard/src/lib/guardrail-flow.ts",
+        "apps/dashboard/tests/activity-flow.spec.ts",
+        "apps/dashboard/tests/fixtures/activity-flow.ts",
+        "src/openaidr/server/guardrail/activity.py",
+        "src/openaidr/server/guardrail/flow.py",
+        "src/openaidr/server/guardrail/inline.py",
+        "tests/test_gateways.py",
+        "tests/test_inline_context.py"
+      ]
     }
   ]
 }

@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -66,7 +67,17 @@ def request(system, registration, **options):
             "context_version": 1}
 
 
-def test_context_scope_is_admin_owned_and_missing_context_never_proves_safety(system):
+def test_context_scope_is_admin_owned_and_missing_context_never_proves_safety(system, monkeypatch):
+    from openaidr.server import knowledge_retrieval
+    from openaidr.server.guardrail import inline, storage
+
+    # Retrieval results must not depend on scheduler pauses in the 50 ms context
+    # budget. The clock advances only when the test overruns that budget.
+    clock = SimpleNamespace(now=time.monotonic())
+    clock.monotonic = lambda: clock.now
+    for module in (inline, knowledge_retrieval, storage):
+        monkeypatch.setattr(module, "time", clock)
+
     approval_settings(system, context_enabled=True, context_required=True, context_failure_action="block")
     publish(system)
     registration = managed(system)
@@ -83,6 +94,19 @@ def test_context_scope_is_admin_owned_and_missing_context_never_proves_safety(sy
     legacy.pop("context_version")
     assert check(system, legacy, expected=409)["error"]["code"] == "context_protocol_required"
     assert bind(system, registration).status_code == 200
+    # Retrieval that overruns the 50 ms context budget is pinned as incomplete
+    # context. It must not leave evidence pinning without time and fail the check.
+    retrieve = knowledge_retrieval.retrieve
+
+    def slow(*args, deadline, **kwargs):
+        clock.now = deadline + 0.020
+        return retrieve(*args, deadline=deadline, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(knowledge_retrieval, "retrieve", slow)
+        late = check(system, request(system, registration))
+    assert late["decision"]["action"] == "block"
+    assert late["assessment"]["knowledge"]["gaps"] == ["retrieval_deadline"]
     complete = check(system, request(system, registration))
     assert complete["decision"]["action"] == "allow"
     assert complete["assessment"]["knowledge"]["status"] == "matched"
@@ -329,7 +353,16 @@ def test_enrichment_lock_timeout_never_dispatches_unpinned_context(system):
 
 
 @pytest.mark.parametrize("changes,expected_calls,executes", [(1, 2, True), (5, 3, False)])
-def test_managed_client_reassesses_with_same_action_and_bounded_retries(system, tmp_path, changes, expected_calls, executes):
+def test_managed_client_reassesses_with_same_action_and_bounded_retries(system, tmp_path, monkeypatch, changes, expected_calls, executes):
+    from openaidr.server import knowledge_retrieval
+    from openaidr.server.guardrail import inline, storage
+
+    # Isolate retry counts from scheduler pauses in the separate 50 ms context budget.
+    now = time.monotonic()
+    clock = SimpleNamespace(monotonic=lambda: now)
+    for module in (inline, knowledge_retrieval, storage):
+        monkeypatch.setattr(module, "time", clock)
+
     approval_settings(system, context_enabled=True, context_required=True)
     publish(system)
     registration = registered(system)

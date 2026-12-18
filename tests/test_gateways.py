@@ -440,6 +440,66 @@ def test_unified_activity_orders_sources_and_preserves_evidence_and_access(syste
     assert expired["consumer_name"] == "" and expired["application_name"] == ""
 
 
+def test_overview_flow_includes_collected_kiro_activity_as_observed(system):
+    from urllib.parse import urlencode
+    from psycopg.types.json import Jsonb
+
+    s = system
+    endpoint, _, _ = sensor(s.db, s.tenant["id"])
+    at = s.db.scalar("SELECT now()").isoformat()
+    base = {"time": at, "agent": {"product": "kiro", "version": "", "model": "auto"},
+            "session": {"id": "sess_kiro", "cwd": "/work/repo"}, "source": {"collector": "kiro"}}
+    command = {"text": "rm -rf build", "cwd": "/work/repo"}
+    s.db.ingest_batch(endpoint, [
+        {**base, "id": new_id(), "kind": "prompt", "text": "clean the build"},
+        {**base, "id": new_id(), "kind": "command", "command": command,
+         "tool": {"name": "execute_bash", "call_id": "c1", "input": {"command": "rm -rf build"}}},
+        {**base, "id": new_id(), "kind": "tool.result", "command": command,
+         "tool": {"name": "execute_bash", "call_id": "c1", "output": "", "is_error": False}},
+        {**base, "id": new_id(), "kind": "response", "text": "Done."},
+        # Another collected agent stays a separate source with its own session.
+        {**base, "id": new_id(), "kind": "prompt", "text": "list files", "agent": {"product": "kiro-cli"},
+         "session": {"id": "cli-session", "cwd": "/work/cli"}},
+    ])
+    s.db.execute("UPDATE events SET risk=$1 WHERE kind='command' AND product='kiro'",
+                 Jsonb({"status": "scored", "category": "destructive_command", "score": 85, "level": "high"}))
+
+    def flow(**query):
+        response = browser(s, "GET", "guardrail/flow?" + urlencode({"range": "1h", **query}))
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    # Live Guardrail shows policy checks only.
+    assert flow()["totals"]["checks"] == 0 and flow()["sources"] == []
+    overview = flow(collected="1")
+    assert overview["totals"]["checks"] == overview["totals"]["observed"] == 4
+    assert overview["totals"]["prompts"] == 2 and overview["totals"]["tool_calls"] == overview["totals"]["tool_results"] == 1
+    assert overview["decisions"] == {"observed": 4}
+    assert overview["risks"] == {"destructive_command": 1, "unassessed": 3} and overview["totals"]["flagged"] == 1
+    assert sorted((row["product_key"], row["checks"], row["sessions"]) for row in overview["sources"]) == [
+        ("endpoint:kiro", 3, 1), ("endpoint:kiro-cli", 1, 1)]
+    sessions = flow(collected="1", view="sessions")
+    assert [(row["product"], row["detail"], row["checks"]) for row in sessions["items"]] == [
+        ("kiro", "/work/repo", 3), ("kiro-cli", "/work/cli", 1)]
+    assert flow(collected="1", decision="observed")["totals"]["checks"] == 4
+    assert flow(collected="1", decision="allow")["totals"]["checks"] == 0
+    assert flow(collected="1", source="gateways")["totals"]["checks"] == 0
+    page = browser(s, "GET", "guardrail/checks?" + urlencode({"range": "1h", "collected": "1"})).json()
+    by_event = {row["hook_event"]: row for row in page["items"] if row["product"] == "kiro"}
+    assert set(by_event) == {"UserPromptSubmit", "PreToolUse", "PostToolUse"}
+    action = by_event["PreToolUse"]
+    assert action["source"] == "endpoint" and action["status"] == action["mode"] == "observed"
+    assert action["evaluated_decision"] is None and action["returned_decision"] is None
+    assert action["actions"][0]["command"]["text"] == "rm -rf build" and action["session_id"] == "sess_kiro"
+    assert action["product"] == "kiro" and action["sensor_username"] == "alice"
+    assert action["assessment"]["category"] == "destructive_command"
+    assert browser(s, "GET", "guardrail/checks?" + urlencode({"range": "1h"})).json()["items"] == []
+    assert flow(collected="1")["totals"] == browser(
+        s, "GET", "guardrail/flow?range=1h&collected=1", user="analyst").json()["totals"]
+    assert browser(s, "GET", "guardrail/flow?collected=1", user="foreign").json()["totals"]["checks"] == 0
+    assert browser(s, "GET", "guardrail/flow?collected=yes").status_code == 400
+
+
 def test_activity_summary_covers_full_window_and_filters_beyond_first_page(system):
     from urllib.parse import urlencode
     from psycopg.types.json import Jsonb

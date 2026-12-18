@@ -19,7 +19,7 @@ export type ActivityGroup = ActivityCounts & {
 export type ActivityCheck = { id: string; source: "endpoint" | "gateway"; product_key: string; risk: string };
 export type ActivitySummary = {
   range: string; source: string; since: string; until: string;
-  totals: ActivityCounts & { prompts: number; tool_calls: number; tool_results: number; gateway_requests: number; shadow: number; enforce: number };
+  totals: ActivityCounts & { prompts: number; tool_calls: number; tool_results: number; gateway_requests: number; shadow: number; enforce: number; observed?: number };
   sources: (Pick<ActivityGroup, "product_key" | "product" | "source"> & Pick<ActivityCounts, "checks" | "identities" | "sessions">)[];
   risks: Record<string, number>; decisions: Record<string, number>; top_identities: ActivityGroup[];
   recent_checks?: ActivityCheck[];

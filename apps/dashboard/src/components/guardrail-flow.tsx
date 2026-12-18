@@ -30,6 +30,7 @@ const riskLabel = (risk: string) => risk === "unassessed" ? "Unassessed" : RISK_
 const DECISIONS = [
   { key: "allow", label: "Allow" }, { key: "ask", label: "Ask" }, { key: "deny", label: "Deny" },
   { key: "warn", label: "Warn" }, { key: "unavailable", label: "Check failed" }, { key: "unknown", label: "Unknown decision" },
+  { key: "observed", label: "Observed · no check" },
 ] as const;
 const RANGES = [["15m", "Last 15 minutes"], ["1h", "Last hour"], ["24h", "Last 24 hours"]] as const;
 type SelectFilter = (key: keyof ActivityFilters, value: string, label: string) => void;
@@ -171,11 +172,11 @@ function Diagram({ data, filters, paused, onFilter, onFind }: {
         <h3 className="text-sm font-semibold">Guardrail</h3><p className="mt-1 text-xs text-muted-foreground">Evaluated policy decisions</p>
         <div className="mt-4 flex min-h-[440px] flex-1 items-center pb-4">
           <FlowGate data-flow-node="guardrail"><p className="flex items-center gap-2 text-xs font-medium"><ShieldCheck aria-hidden="true" className="size-4 text-muted-foreground" />Combined policy result</p>
-            {DECISIONS.filter(item => item.key !== "unknown" || data.decisions.unknown).map(item => <FlowNode compact key={item.key}
+            {DECISIONS.filter(item => !["unknown", "observed"].includes(item.key) || data.decisions[item.key]).map(item => <FlowNode compact key={item.key}
               label={<Status tone={item.key in DECISION_TONES ? DECISION_TONES[item.key as keyof typeof DECISION_TONES] : "neutral"}>{item.label}</Status>}
               count={data.decisions[item.key] || 0} selected={filters.decision?.value === item.key}
               onClick={() => onFilter("decision", filters.decision?.value === item.key ? "" : item.key, item.label)} />)}
-            <div className="space-y-2 border-t pt-3 text-xs text-muted-foreground"><p>Shadow: {number(data.totals.shadow)} · Enforce: {number(data.totals.enforce)}</p><p>Shadow returns Allow. Failed checks allow the action.</p></div>
+            <div className="space-y-2 border-t pt-3 text-xs text-muted-foreground"><p>Shadow: {number(data.totals.shadow)} · Enforce: {number(data.totals.enforce)}</p><p>Shadow returns Allow. Failed checks allow the action.</p>{Boolean(data.totals.observed) && <p>Observed actions were collected from agent session files and had no policy check.</p>}</div>
           </FlowGate>
         </div>
       </div>
@@ -212,6 +213,9 @@ export function GuardrailFlow({ overview = false, devices }: { overview?: boolea
   const [view, setView] = useState<"identities" | "sessions" | "checks">("identities");
   const { dateTime } = useTimeZone();
   const params = new URLSearchParams({ range, source });
+  // The overview also shows activity collected from agent session files (Kiro),
+  // which has no policy check. Live Guardrail shows checks only.
+  if (overview) params.set("collected", "1");
   if (until) params.set("until", until);
   for (const [key, filter] of Object.entries(filters)) if (filter) params.set(key, filter.value);
   const resource = useResource<ActivitySummary>(`guardrail/flow?${params}&view=checks`, 0, Boolean(until));
@@ -261,7 +265,7 @@ export function GuardrailFlow({ overview = false, devices }: { overview?: boolea
       {loading && !data ? <LoadingState label="Loading activity flow" /> : data && <>
         <p className="mb-4 text-xs text-muted-foreground" aria-label="Activity window">{dateTime(data.since)} to {dateTime(data.until)} · {until ? "Fixed time window" : "Live window"}</p>
         <div className="mb-5 grid grid-cols-2 gap-4 border-b pb-4 lg:grid-cols-4" aria-label="Activity summary">
-          {[["Completed checks", data.totals.checks, "stat-decisions"], ["Reported identities", data.totals.identities, "summary-identities"], ["Sessions & routes", data.totals.sessions, "stat-sessions"], ["Flagged checks", data.totals.flagged, "stat-flagged"]].map(([label, count, id]) => <div key={label}><p className="text-xs text-muted-foreground">{label}</p><p className="number mt-1 text-display font-semibold" data-testid={id}>{number(Number(count))}</p></div>)}
+          {[["Completed checks", data.totals.checks - (data.totals.observed || 0), "stat-decisions"], ["Reported identities", data.totals.identities, "summary-identities"], ["Sessions & routes", data.totals.sessions, "stat-sessions"], ["Flagged checks", data.totals.flagged, "stat-flagged"]].map(([label, count, id]) => <div key={label}><p className="text-xs text-muted-foreground">{label}</p><p className="number mt-1 text-display font-semibold" data-testid={id}>{number(Number(count))}</p>{id === "stat-decisions" && Boolean(data.totals.observed) && <p className="mt-1 text-xs text-muted-foreground" data-testid="stat-observed">+ {number(data.totals.observed || 0)} observed actions</p>}</div>)}
         </div>
         {data.totals.checks ? <Diagram key={filterKey} data={data} filters={filters} paused={Boolean(until)} onFilter={onFilter} onFind={openDirectory} /> : <EmptyState title="No matching checks" description="Choose a wider time window or clear the filters to see other activity." />}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t pt-3 text-xs text-muted-foreground"><span>{number(data.totals.checks)} matching checks · All represented</span><span>{number(data.totals.failed)} failed checks</span></div>
@@ -272,7 +276,7 @@ export function GuardrailFlow({ overview = false, devices }: { overview?: boolea
       </div>
       {measurements.error && <ErrorState message={`Guardrail measurements unavailable: ${measurements.error}`} onRetry={measurements.reload} />}
       <PageNotice collapsible title="Flow scope and Guardrail measurements">
-        <p>The flow includes all completed backend checks in the selected time window and filters. Each check counts once per source, decision, and risk category. Identity counts are distinct; one identity can use several agents. Selecting a filter keeps live updates running. Searching or paging the detail lists fixes the time window; late assessments can update between requests. The identity directory holds its own window while the flow stays live.</p>
+        <p>The flow includes all completed backend checks in the selected time window and filters.{overview ? " The overview also includes actions collected from agent session files, such as Kiro, shown as Observed: they had no policy check, and their risk comes from the activity assessment." : ""} Each check counts once per source, decision, and risk category. Identity counts are distinct; one identity can use several agents. Selecting a filter keeps live updates running. Searching or paging the detail lists fixes the time window; late assessments can update between requests. The identity directory holds its own window while the flow stays live.</p>
         <p>Dots show newly received checks from the latest 100 matching checks, with up to 24 dots at once. Initial history and filter changes do not replay. Counts include every matching check. Dots pause with the view and respect reduced motion.</p>
         <p>Reported accounts, device-scoped OS users, and gateway callers are not verified people. Different identifiers remain distinct, even when labels or initials match. Gateway callers remain separate from endpoint identities. Checks that never reach the backend are not included.</p>
         <p>Connections show associated activity, not evaluation order. Shadow returns Allow; Enforce returns supported decisions. Failed checks allow the action. A failed assessment adds no restriction; valid rule decisions still apply. Unassessed means the assessment is unavailable, not that the action was allowed. A returned restriction does not prove enforcement.</p>

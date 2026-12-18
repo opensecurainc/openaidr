@@ -21,6 +21,8 @@ export function activityFixture(records: Record<string, unknown>[], query: URLSe
       detail: gateway ? `${record.gateway_name} · Route: ${record.route_id || "Not reported"} · Node: ${record.node_id}` : record.actions[0]?.session?.cwd || record.sensor_hostname,
       boundary: gateway ? "GatewayRequest" : record.hook_event };
   }).filter(item => item.record.created_at >= since && item.record.created_at < until &&
+    // Collected (observed) activity is included only on request, as the overview does.
+    (item.decision !== "observed" || query.get("collected") === "1") &&
     (!query.get("source") || query.get("source") === "all" || item.source === (query.get("source") === "gateways" ? "gateway" : "endpoint")) &&
     [["identity", item.identityKey], ["product", item.productKey], ["session", item.sessionKey], ["risk", item.risk], ["decision", item.decision], ["boundary", item.boundary]].every(([key, value]) => !query.get(key) || query.get(key) === value));
   function totals(items: typeof mapped) {
@@ -43,7 +45,8 @@ export function activityFixture(records: Record<string, unknown>[], query: URLSe
   const result: ActivitySummary = {
     range, since, until, source: query.get("source") || "all", totals: { ...totals(mapped), prompts: mapped.filter(item => item.boundary === "UserPromptSubmit").length,
       tool_calls: mapped.filter(item => item.boundary === "PreToolUse").length, tool_results: mapped.filter(item => item.boundary.startsWith("PostToolUse")).length,
-      gateway_requests: mapped.filter(item => item.source === "gateway").length, shadow: mapped.filter(item => item.record.mode === "shadow").length, enforce: mapped.filter(item => item.record.mode === "enforce").length },
+      gateway_requests: mapped.filter(item => item.source === "gateway").length, shadow: mapped.filter(item => item.record.mode === "shadow").length, enforce: mapped.filter(item => item.record.mode === "enforce").length,
+      observed: mapped.filter(item => item.decision === "observed").length },
     sources: [...new Set(mapped.map(item => item.productKey))].map(key => {
       const items = mapped.filter(item => item.productKey === key);
       return { ...totals(items), product_key: key, product: items[0].product, source: items[0].source as "endpoint" | "gateway" };
