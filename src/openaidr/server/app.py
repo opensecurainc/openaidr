@@ -1229,6 +1229,20 @@ class Service:
             reply = response(result)
             reply.headers["Cache-Control"] = "no-store"
             return reply
+        if parts[:2] == ["inventory", "supply-chain"]:
+            from . import supply_chain
+
+            if len(parts) == 2 and method == "GET":
+                result = supply_chain.overview(st, tenant, request.query_params, self.cfg.osv_assessment)
+            elif len(parts) == 3 and method == "GET":
+                result = supply_chain.details(st, tenant, parts[2], self.cfg.osv_assessment)
+            elif len(parts) == 4 and parts[3] == "approval" and method == "PUT":
+                from .supply_chain_decisions import save
+
+                result = save(st, tenant, parts[2], data, actor)
+            else:
+                raise APIError(404, "not found")
+            return JSONResponse(jsonable_encoder(result), headers={"Cache-Control": "no-store"})
         if path == "inventory/application-review" and method == "GET":
             from .application_review import overview
 

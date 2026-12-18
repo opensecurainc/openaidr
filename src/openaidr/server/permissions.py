@@ -84,6 +84,8 @@ ACCESS = (
     (ROLES, "POST", r"chat|overview/summary|audit/page-views|session-registrations/confirm"),
     (ROLES, "GET", r"me/sessions(?:/[^/]+/evidence)?"),
     (ROLES, "GET", r"inventory/(?:ai-applications|components|roots|relationships|applications|sources|categories|attention-history)"),
+    (ROLES, "GET", r"inventory/supply-chain(?:/[0-9a-f]{64})?"),
+    (("it_admin", "security_analyst"), "PUT", r"inventory/supply-chain/[0-9a-f]{64}/approval"),
     (ROLES, "GET", r"inventory/skills(?:/[^/]+(?:/devices)?)?"),
     (("it_admin", "security_analyst"), "PUT", r"inventory/skills/[^/]+/approval"),
     (("it_admin",), "PUT", r"inventory/skills/llm"),
