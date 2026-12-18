@@ -38,20 +38,21 @@ def reviewed(st, tenant_id, session_id, signature, settings, conn):
     )
 
 
-def admit(st, job, settings, conn):
-    """Caller holds the tenant admission lock. Count distinct actual selections."""
+def admission_status(st, job, settings, conn):
+    """Read the same selection gate used by admission, without reserving work."""
     if job["routing_reason"] == "benchmark":
-        return _benchmark_all(st, conn)
+        return {"allowed": _benchmark_all(st, conn), "reason": "benchmark"}
     if job["routing_reason"] == "sample":
-        return False
-    if job["routing_reason"] == "urgent_risk":
-        return True
+        return {"allowed": False, "reason": "not_selected"}
+    if job["routing_reason"] in ("urgent_risk", "analyst_request"):
+        # Neither counts against the risk-budget selection slots.
+        return {"allowed": True, "reason": job["routing_reason"]}
     row = st.one(
         """WITH selected AS (
            SELECT DISTINCT COALESCE(j.session_id,s.id) AS id
            FROM session_investigation_jobs j
            LEFT JOIN agent_sessions s ON s.registration_id=j.registration_id AND s.tenant_id=j.tenant_id
-           WHERE j.tenant_id=$1 AND j.attempts>0 AND j.routing_reason<>'urgent_risk'
+           WHERE j.tenant_id=$1 AND j.attempts>0 AND j.routing_reason NOT IN ('urgent_risk','analyst_request')
              AND EXISTS(SELECT 1 FROM session_investigation_attempts a WHERE a.job_id=j.id
                         AND a.created_at>=now()-$2*interval '1 day')
          ), population AS (
@@ -77,7 +78,13 @@ def admit(st, job, settings, conn):
         Decimal(settings["investigation_percent"]), job.get("session_id"), job.get("registration_id"),
         conn=conn,
     )
-    return row["reused"] or row["selected"] < row["slots"]
+    allowed = row["reused"] or row["selected"] < row["slots"]
+    return {**row, "allowed": allowed, "reason": "queued" if allowed else "selection_capacity"}
+
+
+def admit(st, job, settings, conn):
+    """Caller holds the tenant admission lock. Count distinct actual selections."""
+    return admission_status(st, job, settings, conn)["allowed"]
 
 
 def select(st, tenant_id, session_id, settings, conn):

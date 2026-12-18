@@ -42,10 +42,15 @@ export type InvestigationRef = {
   snapshot_current: boolean;
   configuration_current: boolean;
 };
+/** An analyst's latest request to investigate an ordinary session; job_id is null until queued. */
+export type AnalystRequest = { requested_at: string | null; job_id: string | null };
 export type SessionSummary = {
   eligibility?: DetectionEligibility;
   session: {
     id: string; agent_id: string; sensor_id: string; external_id: string;
+    /** Every event was imported from agent history. Absent from older backends. */
+    history_only?: boolean;
+    analyst_request?: AnalystRequest | null;
     product: string; cwd: string; git_branch: string;
     started_at: string | null; last_event_at: string | null; ended_at: string | null;
     events_total: number; tool_calls: number; commands: number;
@@ -146,6 +151,18 @@ export type InvestigationScope = {
 };
 export type InvestigationOutcome = "actionable_findings" | "no_actionable_findings" | "inconclusive";
 export type InvestigationVerdict = "true_positive" | "false_positive" | "true_positive_non_malicious";
+export type InvestigationInputUpload = {
+  input_bytes: number; batches: number; received: number[]; complete: boolean; request_bytes: number;
+  runtime_seconds?: number;
+};
+
+export function investigationUploadLabel(upload: InvestigationInputUpload): string {
+  const size = (upload.input_bytes / 1048576).toFixed(1);
+  const limit = (upload.request_bytes / 1048576).toFixed(0);
+  const runtime = upload.runtime_seconds ? ` Time limit: ${Math.ceil(upload.runtime_seconds / 60)} minutes.` : "";
+  return `${upload.complete ? "Evidence uploaded" : "Evidence upload"}: ${upload.received.length} of ${upload.batches} batches · ${size} MiB total · ${limit} MiB per request. All evidence retained.${runtime}`;
+}
+
 export type InvestigationReportListItem = {
   id: string; job_id: string; session_id: string | null; snapshot_id: string; report_attempt_id: string | null;
   state: string; created_at: string; completed_at: string | null; title: string; summary: string;
@@ -154,7 +171,13 @@ export type InvestigationReportListItem = {
   subject: { name: string | null; email: string | null; reported_user: string | null; hostname: string | null; ownership_verified: boolean };
   snapshot_current: boolean; configuration_current: boolean;
 };
+export type ExerciseContext = {
+  assessment: "expected_test" | "possible_test" | "unknown"; scope: "matched" | "outside_scope" | "unknown";
+  rationale: string; authorization_evidence_indices: number[]; scope_evidence_indices: number[];
+  execution_evidence_indices: number[]; counter_evidence_indices: number[]; missing_evidence: string[];
+};
 export type InvestigationReport = {
+  exercise_context?: ExerciseContext;
   status: string; summary: string; findings: InvestigationFinding[]; gaps: string[]; reason?: string;
   title?: string; conclusion?: string; confidence?: string; outcome?: InvestigationOutcome;
   verdict?: InvestigationVerdict | null;
@@ -174,6 +197,7 @@ export type InvestigationReport = {
   [key: string]: unknown;
 };
 export type InvestigationAttempt = {
+  input_upload?: InvestigationInputUpload | null;
   id: string; ordinal: number; state: string; created_at: string; dispatched_at: string | null; completed_at: string | null;
   reserved_tokens: number | null; reserved_cost_usd: string | null; actual_tokens: number | null;
   actual_cost_usd: string | null; runtime: JsonObject | null; target_item_count: number | null;

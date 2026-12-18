@@ -115,11 +115,14 @@ def test_restore_current_policy_and_blocked_raw(db, configured):
 def test_investigation_scope_cascades(db, configured):
     cfg, _ = configured
     data = investigation(db, cfg.tenant_id, age=1)
+    db.execute('INSERT INTO analyst_investigation_requests(session_id, tenant_id, job_id) VALUES($1,$2,$3)',
+               new_id(), cfg.tenant_id, data['job'])
     preview, payload = submission(db, cfg, 'investigations', [data['job']])
     assert preview['plan']['snapshots'] == [data['snapshot']]
     assert preview['plan']['cases']
     life.request(db, cfg, cfg.tenant_id, payload, {})
-    for table in ('session_investigation_jobs', 'session_investigation_attempts', 'session_investigation_submissions', 'risk_cases'):
+    for table in ('session_investigation_jobs', 'session_investigation_attempts', 'session_investigation_submissions',
+                  'analyst_investigation_requests', 'risk_cases'):
         assert db.scalar(f'SELECT count(*) FROM {table} WHERE tenant_id=$1', cfg.tenant_id) == 0
 
 

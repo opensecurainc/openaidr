@@ -8,7 +8,7 @@ import time
 from psycopg.errors import LockNotAvailable, QueryCanceled, SerializationFailure
 from psycopg.types.json import Jsonb
 
-from . import detection_history, detection_selection, session_aggregation as aggregation, session_ownership
+from . import analyst_requests, detection_history, detection_selection, session_aggregation as aggregation, session_ownership
 from .httpx import APIError
 from .store import NotFound, new_id
 
@@ -259,8 +259,12 @@ def finalize(st, tenant_id, session_id, *, scheduling_enabled=False, worker_read
         if selection:
             state["selection"] = selection
         reason = selection["reason"] if selection else "risk_threshold"
+        # An analyst request bypasses selection, not readiness or budgets.
+        requested = analyst_requests.pending(st, tenant_id, session_id, conn)
+        if requested:
+            reason = "analyst_request"
         if settings["enabled"]:
-            if session["history_only"]:
+            if session["history_only"] and not requested:
                 # Imported history never starts an automatic investigation; live
                 # activity in the session marks it dirty and evaluates it again.
                 routing.update(status="below_threshold", reason="imported_history")
@@ -268,7 +272,7 @@ def finalize(st, tenant_id, session_id, *, scheduling_enabled=False, worker_read
                 state["next_evaluation_at"] = None
             elif not ready:
                 routing.update(status="waiting_coverage", reason="session_active")
-            elif (selection and not reason) or (not selection and (risk_total is None or risk_total <= Decimal(settings["risk_threshold"]))):
+            elif not requested and ((selection and not reason) or (not selection and (risk_total is None or risk_total <= Decimal(settings["risk_threshold"])))):
                 routing.update(status="below_threshold", reason="outside_selection_budget" if selection else "threshold_not_exceeded")
                 if selection:
                     finished = selection.get("reviewed_evidence") or selection["signals"].get("outside_history_window")
@@ -299,8 +303,16 @@ def finalize(st, tenant_id, session_id, *, scheduling_enabled=False, worker_read
                         job = jobs[0]
                         aggregation.require(job["protocol_version"] == protocol_version, "retained investigation contract conflict", 409)
                         routing.update(status=job["state"], reason=reason, job_id=job["id"])
+                        if requested:
+                            analyst_requests.fulfilled(st, tenant_id, session_id, job["id"], conn)
                     else:
-                        routing.update(status='erased', reason='data_deleted')
+                        if requested:
+                            st.execute("""DELETE FROM analyst_investigation_requests
+                                WHERE tenant_id=$1 AND session_id=$2 AND job_id IS NULL""",
+                                tenant_id, session_id, conn=conn)
+                        routing.update(status="erased", reason="data_deleted")
+                        next_at = None
+                        state["next_evaluation_at"] = None
                 if routing["status"] in ("disabled", "waiting_worker"):
                     next_at = now + timedelta(seconds=30)
                     state["next_evaluation_at"] = next_at.isoformat()

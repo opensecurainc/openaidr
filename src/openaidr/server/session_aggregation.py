@@ -1871,6 +1871,9 @@ def _locked_settings(st, tenant_id, conn):
 def _threshold_matches(st, job, settings, conn):
     if job["routing_reason"] == "sample":
         return False
+    if job["routing_reason"] == "analyst_request":
+        # An analyst asked for this session; selection does not apply.
+        return True
     if settings["selection_policy"] == "risk_budget":
         from . import detection_selection
 
@@ -2070,7 +2073,8 @@ def claim_job(
                       AND ((j.session_id IS NOT NULL AND snap.session_id=j.session_id
                             AND d.snapshot_id=j.snapshot_id AND d.input_version=snap.input_version
                             AND d.settings_version=g.version AND d.state->>'lifecycle'='incomplete'
-                            AND (g.selection_policy='risk_budget' OR snap.risk_total>g.risk_threshold)
+                            AND (g.selection_policy='risk_budget' OR snap.risk_total>g.risk_threshold
+                                 OR j.routing_reason='analyst_request')
                             AND NOT EXISTS(SELECT 1 FROM ordinary_session_input_dirty i
                                            WHERE i.tenant_id=j.tenant_id AND i.session_id=j.session_id))
                       OR (r.verified_at IS NOT NULL AND u.id IS NOT NULL
