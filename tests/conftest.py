@@ -64,6 +64,26 @@ def intelligence_environments(db, monkeypatch):
 
 
 @pytest.fixture
+def idle_overview_refresh(monkeypatch):
+    """Start the app without scheduled Overview summaries.
+
+    They share chat's slots, rate budget, and provider. A pass that is still
+    running when a fixture enables chat would change what the test observes.
+    Request this before the fixture that starts the app. It returns the real
+    scheduler for tests that start another app to exercise it.
+    """
+    from openaidr.server import overview_summary
+
+    scheduled = overview_summary.run
+
+    async def idle(_service, stop):
+        await stop.wait()
+
+    monkeypatch.setattr(overview_summary, "run", idle)
+    return scheduled
+
+
+@pytest.fixture
 def backend_hook():
     """An external policy service stub with the ordinary hook wire contract."""
     import uuid

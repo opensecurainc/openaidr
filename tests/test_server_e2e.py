@@ -1333,7 +1333,7 @@ def test_query_source_requests_workers_and_database_errors(system, monkeypatch, 
 
 
 @pytest.fixture
-def chat_system(system, monkeypatch, tmp_path):
+def chat_system(idle_overview_refresh, system, monkeypatch, tmp_path):
     client, st, app, unique = system
     tenant = st.bootstrap_tenant("Private tenant name", unique)["tenant"]["id"]
     user = st.create_user(tenant, unique + "@chat.test", "Private user name", "unused", "viewer")
