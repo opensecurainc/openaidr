@@ -15,14 +15,25 @@ from .httpx import require
 
 KINDS = {'findings': 'findings', 'investigations': 'session_investigation_jobs', 'cases': 'risk_cases'}
 PUBLISHERS = 'findings,session_investigation_jobs,risk_cases,overview_summaries,summary_report_outbox,slack_outbox'
-SCHEMA_VERSION = 158
+# Public releases can skip migration numbers. Check the entire reviewed range
+# so a later backfill in a gap cannot silently introduce another raw copy.
+LIFECYCLE_MIGRATIONS = {
+    158: '0158_customer_data_lifecycle.sql',
+    160: '0160_supply_chain_decisions.sql',
+    189: '0189_agent_price_catalog.sql',
+    191: '0191_skill_labels.sql',
+    192: '0192_skill_daily_summary.sql',
+    193: '0193_skill_label_roles.sql',
+    194: '0194_skill_rescans.sql',
+    195: '0195_investigation_submission_status.sql',
+    196: '0196_investigation_create_started.sql',
+}
 
 
 def require_supported_schema(st):
-    # A newer storage schema can introduce raw copies this cleanup cannot see.
     # Update this contract only after inventorying the corresponding migrations.
-    if not st.scalar('''SELECT max(version)=$1 AND bool_or(version=$1 AND name=$2)
-        FROM schema_migrations''', SCHEMA_VERSION, '0158_customer_data_lifecycle.sql'):
+    rows = st.many('SELECT version,name FROM schema_migrations WHERE version>=$1', min(LIFECYCLE_MIGRATIONS))
+    if {row['version']: row['name'] for row in rows} != LIFECYCLE_MIGRATIONS:
         raise ValueError('Lifecycle storage inventory does not cover this database schema')
 
 
