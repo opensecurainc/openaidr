@@ -258,6 +258,25 @@ const responses: Record<string, unknown> = {
     automatic: false, available: false, version: 0, destination: null, next_report_at: null,
     delivery: { pending: 0, failed: 0, last_sent_at: null },
   },
+  "settings/history-import": {
+    enabled: true, lookback_days: 30, paused: false, version: 1, updated_at: "2026-11-15T08:00:00Z",
+    max_lookback_days: 90, deployment_paused: false,
+  },
+  "settings/downtime-recovery": { enabled: true, version: 1, updated_at: "2026-11-15T08:00:00Z" },
+  "settings/history-scoring": {
+    enabled: true, weekly_credits: "50", version: 2, updated_at: "2026-11-15T08:00:00Z", spent_credits: "12.5",
+  },
+  "settings/history-import/progress": {
+    sensors: [{
+      sensor_id: "00000000-0000-7000-8000-000000000101", hostname: "alice-laptop", username: "alice", os: "darwin",
+      version: "2026.11.12+490b03d", last_heartbeat_at: "2026-11-15T08:00:00Z", state: "running", error: "",
+      queued_bytes: 4096, reported_at: "2026-11-15T08:00:00Z",
+      lease: { home: "/Users/alice", expires_at: "2026-11-15T08:10:00Z" },
+      scopes: [{ home: "/Users/alice", product: "claude-code", files: 1, files_total: 2, events: 10, limited: false }],
+    }],
+    truncated: false,
+    totals: { sensors: 1, states: { running: 1 }, files: 1, files_total: 2, events: 10 },
+  },
   "settings/session-detection": {
     enabled: true, version: 0, max_cost_usd_per_attempt: "2", hourly_cost_usd: "10", availability: { reason: "ready" },
   },

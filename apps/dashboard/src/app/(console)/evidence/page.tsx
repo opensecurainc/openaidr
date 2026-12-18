@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { ArrowLeft, RefreshCw, Search } from "lucide-react";
-import { ActivityCategoryFilters, ActivitySessionButton, ActivityTimelineButton } from "@/components/activity-presentation";
+import { ActivityCategoryFilters, ActivitySessionButton, ActivityTimelineButton, RecoveredBadge } from "@/components/activity-presentation";
 import { useTimeZone } from "@/components/time-zone-context";
 import { EventContent } from "@/components/event-content";
 import { EventSourceBadge, ExportDetailDialog, OpenTelemetryRecordButton } from "@/components/telemetry-panels";
@@ -43,6 +43,7 @@ function EvidenceRow({ event, expanded, onToggle, onRaw, onExport }: { event: Ag
       aria-expanded={expanded} aria-controls={`evidence-${event.id}`}
       aria-label={`Open event ${event.id}: ${summary.line || event.kind}`} title={summary.line || undefined}
     >
+      <RecoveredBadge event={event} />
       <span className="hidden shrink-0 xl:inline-flex"><EventSourceBadge event={event} /></span>
     </ActivityTimelineButton>
     {expanded && <section id={`evidence-${event.id}`} aria-label="Activity details" className="mt-3 min-w-0 space-y-4 rounded-md bg-muted/30 p-3">

@@ -145,6 +145,8 @@ export type AgentEvent = {
   host?: { hostname?: string; user?: string };
   agent?: { product?: string; version?: string; model?: string; account?: string };
   session?: { id?: string; cwd?: string };
+  /** Transcript evidence; `origin` is `history` or `recovered` for records read after the fact. */
+  evidence?: { origin?: string; gaps?: string[] } | null;
   /** Prompt, response, or sensor message text when the collector kept it. */
   text?: string;
   /** Length-only prompt evidence from native telemetry, which never carries text. */

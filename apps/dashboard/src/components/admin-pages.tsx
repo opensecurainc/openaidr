@@ -24,6 +24,7 @@ import { useDashboard } from "@/components/dashboard-context";
 import { DatabaseHealthPanel } from "@/components/database-health";
 import { HostMetricsPanel } from "@/components/host-metrics";
 import { DatabaseDiagnosticsPanel, WorkloadWarning, type Diagnostics } from "@/components/database-diagnostics";
+import { HistoryImport } from "@/components/history-import";
 import { TelemetryRetention } from "@/components/telemetry-retention";
 import { SlackNotifications } from "@/components/slack-notifications";
 import { SupportSettings } from "@/components/support";
@@ -1284,6 +1285,7 @@ export function SettingsPage() {
       <SessionDetectionToggle />
       <ModelApiKeys />
       <TelemetryRetention />
+      <HistoryImport />
       <SummaryReportSharing />
     </div>
   );

@@ -33,6 +33,17 @@ test.describe("evidence search", () => {
     });
   }
 
+  test("activity recovered after a sensor restart is marked Recovered", async ({ page }) => {
+    const recovered: AgentEvent = { ...command, id: "event-3", evidence: { origin: "recovered", gaps: [] } };
+    await auth(page);
+    await page.route("**/api/v1/events?*", route => route.fulfill({ json: { items: [prompt, recovered], next_cursor: "" } }));
+    await page.goto("/evidence");
+    const rows = page.getByRole("button", { name: /Open event event-/ });
+    await expect(rows).toHaveCount(2);
+    await expect(page.getByRole("button", { name: /Open event event-3:/ }).getByText("Recovered", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: /Open event event-2:/ })).not.toContainText("Recovered");
+  });
+
   test("raw evidence copy stays reachable while scrolling and reports clipboard failures", async ({ page }, info) => {
     const retained = { ...command, tool: { input: {
       command: "  /usr/local/bin/jev --label '日本語 <>&'\r\n",

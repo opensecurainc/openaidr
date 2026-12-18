@@ -32,7 +32,7 @@ const thresholds = [
   { value: "", label: "Turn off" },
 ];
 
-function RetentionControl({ label, choices, value, onChange, disabled }: {
+export function SegmentedControl({ label, choices, value, onChange, disabled }: {
   label: string;
   choices: { value: string; label: string; disabled?: boolean }[];
   value: string;
@@ -99,8 +99,8 @@ function RetentionForm({ settings, saved }: { settings: Retention; saved: (value
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap gap-x-8 gap-y-4">
-        <RetentionControl label="Retention period" choices={choices} value={mode} onChange={setMode} disabled={!permitted || busy} />
-        <RetentionControl label="Auto-clean when disk usage reaches"
+        <SegmentedControl label="Retention period" choices={choices} value={mode} onChange={setMode} disabled={!permitted || busy} />
+        <SegmentedControl label="Auto-clean when disk usage reaches"
           choices={thresholds.map((choice) => ({ ...choice, disabled: choice.value !== "" && !settings.automatic_available }))}
           value={threshold === null ? "" : String(threshold)}
           onChange={(value) => setThreshold(value === "" ? null : Number(value))} disabled={!permitted || busy} />
