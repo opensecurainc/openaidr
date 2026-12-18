@@ -690,6 +690,19 @@
         "tests/test_skill_review.py",
         "tests/test_skill_scanning.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "a3d726a410e6ccab61312ae229f3cb42cbf289f4",
+      "source_base_commit": "4a78cef40d0deb6167d1c0a86a98cac65c4b4ac3",
+      "target_base_commit": "cc4f4bb70b46db05db6ce8ea1c342ac763542fe3",
+      "paths": [
+        "src/openaidr/server/app.py",
+        "src/openaidr/server/inventory_history.py",
+        "src/openaidr/server/migrations/0192_skill_daily_summary.sql",
+        "src/openaidr/server/skill_history.py",
+        "tests/test_skill_history.py"
+      ]
     }
   ]
 }

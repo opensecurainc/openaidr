@@ -66,12 +66,12 @@ def tick(st, tenant=""):
             log.warning("Inventory attention snapshot unavailable")
 
 
-async def run(st, stop, tenant=""):
+async def run(st, stop, tenant="", *, sweep=tick):
     while not stop.is_set():
         try:
-            await run_in_threadpool(tick, st, tenant)
+            await run_in_threadpool(sweep, st, tenant)
         except Exception:
-            log.warning("Inventory attention history unavailable")
+            log.warning("Inventory history sweep unavailable (%s)", sweep.__module__)
         try:
             await asyncio.wait_for(stop.wait(), timeout=INTERVAL)
         except TimeoutError:
