@@ -21,6 +21,8 @@ def native_response(product, event, action, reason, payload):
             raise ValueError("unsupported hook decision")
         if product == "github-copilot":
             return action, {"permissionDecision": action, "permissionDecisionReason": reason}
+        if product == "grok-build":
+            return action, {"decision": action, "reason": reason}
         if product == "antigravity":
             return action, {"decision": "force_ask" if action == "ask" else "deny", "reason": reason}
         if product == "hermes-agent":

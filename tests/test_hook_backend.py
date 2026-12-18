@@ -134,7 +134,7 @@ def test_backend_decisions_at_native_boundaries(tmp_path, backend_hook, product,
 
 
 @pytest.mark.parametrize("failure", ["missing", "exception", "mode", "version", "identity", "deadline", "unknown_result", "failed_tool"])
-@pytest.mark.parametrize("product", ["claude-code", "workbuddy"])
+@pytest.mark.parametrize("product", ["claude-code", "workbuddy", "kiro", "grok-build"])
 def test_unavailable_backend_never_becomes_native_restriction(tmp_path, backend_hook, failure, product):
     reply = backend_hook(action="deny")
 
@@ -503,10 +503,22 @@ def pooled_hook_backend(tmp_path, backend_hook):
         worker.join(2)
 
 
-def test_hook_pool_bounds_deadlines_and_shutdown(pooled_hook_backend):
+def test_hook_pool_bounds_deadlines_and_shutdown(pooled_hook_backend, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
     sensor, state = pooled_hook_backend
+    release_stage, staged = threading.Event(), threading.Event()
+    original_stage = sensor.pending_hook_decisions.stage
+
+    def stage(event):
+        if event.get("session", {}).get("id") == "overflow":
+            release_stage.wait()
+            original_stage(event)
+            staged.set()
+        else:
+            original_stage(event)
+
+    monkeypatch.setattr(sensor.pending_hook_decisions, "stage", stage)
     payload = dict(hook_event_name="UserPromptSubmit", prompt="Explain a socket")
     for i in range(8):
         state.hold[str(i)] = threading.Event()
@@ -525,10 +537,15 @@ def test_hook_pool_bounds_deadlines_and_shutdown(pooled_hook_backend):
             sensor.pending_hook_decisions.complete({"hook": {
                 "execution_id": execution, "outcome": "failed", "exit_code": 22,
             }})
+            # A receipt can precede background evaluation. Pair it after staging.
+            release_stage.set()
+            assert staged.wait(1)
+            sensor.pending_hook_decisions.flush()
             receipts = [e for e in sensor.spool.read()["events"] if e["source"]["collector"] == "hook-delivery"]
             assert len(receipts) == 1
             assert receipts[0]["hook"] == {"delivery_status": "timed_out", "delivered_decision": "allow"}
         finally:
+            release_stage.set()
             for hold in state.hold.values():
                 hold.set()
         assert all(request.result(timeout=2)["decision"] == "deny" for request in pending)

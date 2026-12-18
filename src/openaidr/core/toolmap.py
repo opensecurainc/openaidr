@@ -282,6 +282,36 @@ APP_TOOLS = {
         "edits": {"edit": ("filePath", "path"), "multiedit": ("filePath", "path")},
         "fetches": {"webfetch": "url"},
     },
+    # Kiro IDE 1.x and Kiro CLI built-in tools; the IDE runs commands with
+    # execute_pwsh on Windows, and the Kiro CLI V2 engine names its tools read,
+    # write and shell. fs_read, read, read_files, read_code, fs_write, write and
+    # str_replace are handled in map_app_tool: they can name several files, and
+    # a write's own command says whether it creates or edits.
+    "kiro": {
+        "commands": {name: ("command", "working_dir") for name in (
+            "execute_bash", "execute_cmd", "execute_pwsh", "execute_shell", "run_command", "shell")},
+        "reads": {name: ("path",) for name in ("grep", "glob", "read_file", "list_directory")},
+        "writes": {name: ("path",) for name in ("write_file", "write")},
+        "edits": {name: ("path",) for name in ("fs_append", "edit_code", "replace_text", "append_lines")},
+        "deletes": {"delete_file": ("path", "targetFile")},
+        "fetches": {"web_fetch": "url"},
+    },
+    # Grok Build's toolsets (grok-build, concise, hashline, codex and opencode
+    # presets) name tools and arguments differently; apply_patch is handled in
+    # map_app_tool because one patch can change several files.
+    "grok-build": {
+        "commands": {name: ("command", "workdir") for name in (
+            "run_terminal_command", "run_terminal_cmd", "bash", "monitor")},
+        "reads": {
+            **{name: ("target_file", "file_path") for name in ("read_file", "hashline_read")},
+            "read": ("filePath",), "lsp": ("file_path",),
+            "list_dir": ("target_directory", "dir_path"),
+            **{name: ("path",) for name in ("grep", "hashline_grep", "grep_files", "glob")},
+        },
+        "writes": {"write": ("file_path", "filePath")},
+        "edits": {"search_replace": ("file_path",), "hashline_edit": ("file_path",), "edit": ("filePath",)},
+        "fetches": {"web_fetch": "url"},
+    },
     "hermes-agent": {
         "commands": {"terminal": ("command", "cwd")},
         "reads": {"read_file": ("path",), "search_files": ("path",)},
@@ -300,16 +330,28 @@ def map_app_tool(product, name, args):
                 if isinstance(urls, list) else []) or [{"kind": "tool.call"}]
     if product == "hermes-agent" and name == "patch" and args.get("mode") == "patch":
         return [{"kind": "file.write", "file": f} for f in parse_patch_files(first(args, "patch"))] or [{"kind": "tool.call"}]
+    if product == "kiro" and name in ("fs_read", "read", "read_files", "read_code", "str_replace"):
+        # fs_read and str_replace list operations, read_files paths, read_code files.
+        items = args.get("operations") or args.get("files") or args.get("paths")
+        items = items if isinstance(items, list) else [args]
+        paths = [item if isinstance(item, str) else first(item, "path") for item in items
+                 if isinstance(item, (str, dict))]
+        op, kind = ("edit", "file.write") if name == "str_replace" else ("read", "file.read")
+        return [{"kind": kind, "file": {"path": path, "op": op}} for path in paths if path] or [{"kind": "tool.call"}]
+    if product == "kiro" and name in ("fs_write", "write") and (path := first(args, "path")):
+        return [{"kind": "file.write", "file": {"path": path, "op": "create" if args.get("command") == "create" else "edit"}}]
     if name in tools["commands"]:
         command, cwd = tools["commands"][name]
         if text := first(args, command):
-            return [{"kind": "command", "command": {"text": text, "cwd": first(args, cwd)}}]
+            # Kiro CLI names the directory working_dir; other Kiro shells use cwd.
+            return [{"kind": "command", "command": {"text": text, "cwd": first(args, cwd, *(("cwd",) if product == "kiro" else ()))}}]
     for category, op in (("reads", "read"), ("writes", "create"), ("edits", "edit"), ("deletes", "delete")):
         if name in tools.get(category, {}):
             if path := first(args, *tools[category][name]):
                 return [{"kind": "file.read" if op == "read" else "file.write", "file": {"path": path, "op": op}}]
     if name in tools["fetches"] and (url := first(args, tools["fetches"][name])):
         return [network(url)]
-    if product == "opencode" and name == "apply_patch":
-        return [{"kind": "file.write", "file": f} for f in parse_patch_files(first(args, "patchText"))] or [{"kind": "tool.call"}]
+    if product in ("opencode", "grok-build") and name == "apply_patch":
+        text = first(args, "patchText" if product == "opencode" else "patch")
+        return [{"kind": "file.write", "file": f} for f in parse_patch_files(text)] or [{"kind": "tool.call"}]
     return [{"kind": "tool.call"}]

@@ -484,6 +484,33 @@ def test_workbuddy_profiles_discover_only_existing_component_locations(
     assert not (home / "absent").exists()
 
 
+@pytest.mark.parametrize("override", ["", "relative/kiro", "home", "custom"])
+def test_kiro_ide_and_cli_skills_and_mcp_follow_kiro_home(tmp_path, monkeypatch, override):
+    home = tmp_path.resolve() / "home"
+    default, custom = home / ".kiro", tmp_path.resolve() / "work-kiro"
+    for root in (default, custom):
+        (root / "skills/review").mkdir(parents=True)
+        (root / "settings").mkdir(parents=True)
+        (root / "settings/mcp.json").write_text('{"mcpServers":{}}')
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(inventory.sys, "platform", "darwin")
+    # Kiro ignores relative values and the home directory or its ancestors.
+    monkeypatch.setenv("KIRO_HOME", {"custom": str(custom), "home": str(home)}.get(override, override))
+    expand = inventory._Scan.expand
+    monkeypatch.setattr(inventory._Scan, "expand", lambda self, base, pattern: (
+        expand(self, base, pattern) if Path(base).is_relative_to(tmp_path.resolve()) else []
+    ))
+    roots = inventory._discover(options(include_default_roots=True), (), inventory._Scan())
+    # The default directory stays covered: sessions without KIRO_HOME still use it.
+    selected = (default, custom) if override == "custom" else (default,)
+    expected = {(inventory.SOURCES[kind], str(root / child)) for root in selected
+                for kind, child in (("skills", "skills"), ("mcp", "settings/mcp.json"))}
+    found = {(r["source"], r["root"]) for r in roots
+             if any(Path(r["root"]).is_relative_to(p) for p in (default, custom))}
+    assert found == expected
+    assert all(r["scope"] == "user" for r in roots if (r["source"], r["root"]) in expected)
+
+
 @pytest.mark.parametrize(
     "folder", ["Documents", "Library/Application Support/Google/Chrome"]
 )

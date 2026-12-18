@@ -15,6 +15,7 @@ from openaidr.core.event import now
 from .hostinfo import user_from_path
 from .osquery_runtime import OsqueryError, inventory_rows
 from .privacy import PrivacyGuard, PrivacySkip, SKIPPED
+from .kiro import config_roots as kiro_roots
 from .workbuddy import config_roots as workbuddy_roots
 
 SOURCES = {
@@ -313,6 +314,10 @@ def _discover(options, previous, scan):
             expand("skills", ("skills",), "user", home_user, base=root)
             expand("plugins", ("plugins/cache", "plugins/marketplaces"), "user", home_user, base=root)
             configs((root / "mcp.json",), "user", home_user)
+        # Kiro IDE and Kiro CLI share these user-level skills and MCP servers.
+        for root in kiro_roots(home):
+            expand("skills", ("skills",), "user", home_user, base=root)
+            configs((root / "settings/mcp.json",), "user", home_user)
         for path in (
             "/Applications",
             "/System/Applications",
@@ -371,14 +376,14 @@ def _discover(options, previous, scan):
         configs(
             (
                 Path(project) / name
-                for name in (".mcp.json", ".cursor/mcp.json", ".codex/config.toml")
+                for name in (".mcp.json", ".cursor/mcp.json", ".codex/config.toml", ".kiro/settings/mcp.json")
             ),
             "project",
             environment=project,
         )
         expand(
             "skills",
-            (".agents/skills", ".claude/skills", ".codex/skills"),
+            (".agents/skills", ".claude/skills", ".codex/skills", ".kiro/skills"),
             "project",
             environment=project,
             base=project,

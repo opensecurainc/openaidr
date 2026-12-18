@@ -838,6 +838,50 @@
         "tests/test_hook_runtime_windows.py",
         "tests/test_hooks_setup.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "d7e2a94dd8ff293cc9a489c1d2c612ea0b3d4f9b",
+      "source_base_commit": "bee88fdc6243e006e8cead4e64be2057ba00dd2b",
+      "target_base_commit": "ca261b2ad38102ccc35635b93f14f490ab7c6d01",
+      "paths": [
+        "packages/windows-hook/src/windows.rs",
+        "src/openaidr/core/ai_software.py",
+        "src/openaidr/core/hook_protocol.py",
+        "src/openaidr/core/toolmap.py",
+        "src/openaidr/guardrail/hooks.py",
+        "src/openaidr/sensor/bridge.py",
+        "src/openaidr/sensor/cli.py",
+        "src/openaidr/sensor/collectors.py",
+        "src/openaidr/sensor/component_inventory.py",
+        "src/openaidr/sensor/hook_kiro.py",
+        "src/openaidr/sensor/hook_runtime.py",
+        "src/openaidr/sensor/hooks.py",
+        "src/openaidr/sensor/kiro.py",
+        "src/openaidr/sensor/kiro_trust.py",
+        "src/openaidr/sensor/removal.py",
+        "src/openaidr/sensor/runtime.py",
+        "src/openaidr/sensor/windows_layout.py",
+        "src/openaidr/server/ai_inventory.py",
+        "src/openaidr/server/detect_constants.py",
+        "src/openaidr/server/detect_paths.py",
+        "src/openaidr/server/hook_policy.py",
+        "src/openaidr/server/migrations/0163_grok_build_hooks.sql",
+        "tests/conftest.py",
+        "tests/test_app_inventory_server.py",
+        "tests/test_component_inventory.py",
+        "tests/test_desktop_guardrail_bridge.py",
+        "tests/test_detect.py",
+        "tests/test_hook_apps.py",
+        "tests/test_hook_backend.py",
+        "tests/test_hook_runtime_windows.py",
+        "tests/test_hooks_setup.py",
+        "tests/test_kiro_trust.py",
+        "tests/test_mcp_inventory.py",
+        "tests/test_sensor.py",
+        "tests/test_telemetry_dashboard.py",
+        "tests/test_telemetry_sensor.py"
+      ]
     }
   ]
 }

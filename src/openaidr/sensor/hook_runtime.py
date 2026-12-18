@@ -307,8 +307,14 @@ exit 0
 """.strip()
 
 
-def directory(settings_path):
-    return Path(settings_path).parent / "openaidr-hook-health"
+def directory(settings_path, agent=None):
+    """Launchers and measurements beside the agent's settings file.
+
+    Kiro loads every JSON file in its hooks folder, so its directory sits
+    beside that folder: Windows launcher descriptors are JSON files.
+    """
+    parent = Path(settings_path).parent
+    return (parent.parent if agent == "kiro" else parent) / "openaidr-hook-health"
 
 
 def registered_directories(config):

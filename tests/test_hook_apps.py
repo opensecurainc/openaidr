@@ -34,7 +34,19 @@ PAYLOADS = {
                "tool_input": {"command": "echo café"}, "extra": {"tool_call_id": "call-1"}},
     "opencode": {"session_id": "s", "cwd": "/project", "tool_name": "bash",
                  "tool_input": {"command": "echo café"}, "tool_use_id": "call-1"},
+    "kiro": {"hook_event_name": "PreToolUse", "session_id": "s", "cwd": "/project",
+             "tool_name": "execute_bash", "tool_input": {"command": "echo café"}},
+    # Grok Build sends camelCase fields with snake_case copies of some of them.
+    "grok": {"hookEventName": "pre_tool_use", "hook_event_name": "PreToolUse", "sessionId": "s", "session_id": "s",
+             "cwd": "/project", "workspaceRoot": "/project", "timestamp": "2026-11-12T00:00:00Z",
+             "toolName": "run_terminal_command", "tool_name": "run_terminal_command",
+             "toolUseId": "call-1", "tool_use_id": "call-1", "toolInputTruncated": False,
+             "toolInput": {"command": "echo café"}, "tool_input": {"command": "echo café"}},
 }
+# Each of these adapters owns its whole file rather than editing shared settings.
+OWNED = {"opencode": "openaidr.js"}
+# Apps that still get hooks; Kiro is recorded from its session files instead.
+INSTALLED_APPS = [agent for agent in APP_EVENTS if agent not in hooks.RETIRED]
 
 
 def installed_command(path, agent, event="PreToolUse"):
@@ -44,14 +56,14 @@ def installed_command(path, agent, event="PreToolUse"):
     return next(handler["command"] for entry in entries for handler in entry["hooks"] if hooks.our_handler(handler))
 
 
-@pytest.mark.parametrize("agent", APP_EVENTS)
+@pytest.mark.parametrize("agent", INSTALLED_APPS)
 def test_install_repair_remove_preserves_user_hooks(tmp_path, sensor_executable, agent):
-    path = tmp_path / ("openaidr.js" if agent == "opencode" else "hooks.json")
+    path = tmp_path / OWNED.get(agent, "hooks.json")
     other = {"type": "command", "command": "user-validator", "timeout": 20}
     original = ({"personal": {"PreToolUse": [{"hooks": [other]}]},
                  "openaidr": {"PreToolUse": [{"matcher": "Read", "hooks": [other]}]}}
                 if agent == "antigravity" else {"version": 1, "hooks": {"preToolUse": [other], "otherEvent": [other]}})
-    if agent != "opencode":
+    if agent not in OWNED:
         path.write_text(json.dumps(original))
     hooks.install(path, sensor_executable, agent)
     first = path.read_text()
@@ -73,7 +85,7 @@ def test_install_repair_remove_preserves_user_hooks(tmp_path, sensor_executable,
         assert json.loads(path.read_text()) == original
 
 
-@pytest.mark.parametrize("agent", APP_EVENTS)
+@pytest.mark.parametrize("agent", INSTALLED_APPS)
 @pytest.mark.parametrize("decision", ["allow", "deny", "ask", "warn", "shadow", "unavailable"])
 @pytest.mark.parametrize("transport", ["tcp", "socket"])
 def test_installed_launcher_uses_actual_listener(local_hook_sensor, tmp_path, backend_hook, monkeypatch, agent, decision, transport):
@@ -83,7 +95,7 @@ def test_installed_launcher_uses_actual_listener(local_hook_sensor, tmp_path, ba
     monkeypatch.setattr(hooks, "native_socket", lambda _: str(server.socket_path) if transport == "socket" else None)
     executable = Path(sys.executable).with_name("openaidr.exe" if os.name == "nt" else "openaidr")
     assert executable.is_file()
-    path = tmp_path / ("openaidr.js" if agent == "opencode" else "hooks.json")
+    path = tmp_path / OWNED.get(agent, "hooks.json")
     hooks.install(path, str(executable), agent, config_path=config.path)
     backend = backend_hook(action="deny" if decision == "shadow" else decision,
                            mode="shadow" if decision == "shadow" else "enforce")
@@ -105,6 +117,8 @@ def test_installed_launcher_uses_actual_listener(local_hook_sensor, tmp_path, ba
         elif agent == "workbuddy":
             assert output == {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                               "permissionDecision": decision, "permissionDecisionReason": "Test policy reason"}}
+        elif agent == "grok":
+            assert output == {"decision": decision, "reason": "Test policy reason"}
         else:
             assert output["decision"] == ("force_ask" if agent == "antigravity" and decision == "ask" else "deny")
     if decision != "unavailable":
@@ -127,8 +141,11 @@ def test_observation_boundaries_cannot_restrict(tmp_path, backend_hook, agent):
     server = hooks.HookServer("127.0.0.1:0", tmp_path / "sock", lambda _: None, lambda: {}, {}, check=check)
     p = {**PAYLOADS[agent], "hook_event_name": "PostToolUse"}
     assert server.evaluate(p, PRODUCTS[agent], result_supported=True)["output"] == {}
-    if agent in ("copilot", "opencode", "hermes", "workbuddy"):
+    if agent in ("copilot", "opencode", "hermes", "workbuddy", "kiro", "grok"):
         p.update(hook_event_name="UserPromptSubmit", prompt="inspect files")
+        assert server.evaluate(p, PRODUCTS[agent])["output"] == {}
+    if agent == "kiro":
+        p.update(hook_event_name="PreToolUse")
         assert server.evaluate(p, PRODUCTS[agent])["output"] == {}
 
 
@@ -161,6 +178,31 @@ def test_observation_boundaries_cannot_restrict(tmp_path, backend_hook, agent):
     ("opencode", "apply_patch", {"patchText": "*** Begin Patch\n*** Delete File: /old\n*** End Patch"}, "file.write", "/old"),
     ("antigravity", "read_url_content", {"Url": "https://example.test/a"}, "network", "https://example.test/a"),
     ("opencode", "webfetch", {"url": "https://example.test/a"}, "network", "https://example.test/a"),
+    ("grok-build", "run_terminal_command", {"command": "echo test", "description": "Print"}, "command", "echo test"),
+    ("grok-build", "run_terminal_cmd", {"command": "echo test"}, "command", "echo test"),
+    ("grok-build", "bash", {"command": "echo test", "workdir": "/src"}, "command", "/src"),
+    ("grok-build", "monitor", {"command": "tail -f log"}, "command", "tail -f log"),
+    ("grok-build", "read_file", {"target_file": "/secret"}, "file.read", "/secret"),
+    ("grok-build", "read_file", {"file_path": "/secret"}, "file.read", "/secret"),
+    ("grok-build", "hashline_read", {"target_file": "/secret"}, "file.read", "/secret"),
+    ("grok-build", "read", {"filePath": "/secret"}, "file.read", "/secret"),
+    ("grok-build", "list_dir", {"target_directory": "/src"}, "file.read", "/src"),
+    ("grok-build", "list_dir", {"dir_path": "/src"}, "file.read", "/src"),
+    ("grok-build", "grep", {"pattern": "key", "path": "/src"}, "file.read", "/src"),
+    ("grok-build", "write", {"file_path": "/new", "content": "x"}, "file.write", "/new"),
+    ("grok-build", "search_replace", {"file_path": "/existing", "old_string": "a", "new_string": "b"}, "file.write", "/existing"),
+    ("grok-build", "hashline_edit", {"file_path": "/existing", "edits": []}, "file.write", "/existing"),
+    ("grok-build", "edit", {"filePath": "/existing"}, "file.write", "/existing"),
+    ("grok-build", "apply_patch", {"patch": "*** Begin Patch\n*** Delete File: /old\n*** End Patch"}, "file.write", "/old"),
+    ("grok-build", "web_fetch", {"url": "https://example.test/a"}, "network", "https://example.test/a"),
+    ("kiro", "execute_bash", {"command": "echo test", "summary": "Print"}, "command", "echo test"),
+    ("kiro", "execute_cmd", {"command": "dir"}, "command", "dir"),
+    ("kiro", "fs_read", {"operations": [{"mode": "Line", "path": "/secret"}]}, "file.read", "/secret"),
+    ("kiro", "fs_read", {"mode": "Line", "path": "/secret"}, "file.read", "/secret"),
+    ("kiro", "fs_write", {"command": "create", "path": "/new", "file_text": "x"}, "file.write", "/new"),
+    ("kiro", "fs_write", {"command": "str_replace", "path": "/existing"}, "file.write", "/existing"),
+    ("kiro", "grep", {"pattern": "key", "path": "/src"}, "file.read", "/src"),
+    ("kiro", "web_fetch", {"url": "https://example.test/a"}, "network", "https://example.test/a"),
 ])
 def test_native_tools_preserve_targets(product, name, args, kind, target):
     original = copy.deepcopy(args)
@@ -351,7 +393,162 @@ def test_app_homes_detection_and_disabled_settings(tmp_path, monkeypatch, sensor
     assert json.loads(path.read_text())["openaidr"]["enabled"] is True
 
 
-@pytest.mark.parametrize("agent", APP_EVENTS)
+def test_grok_build_homes_detection_disablement_and_removal(tmp_path, monkeypatch, sensor_executable):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(hooks, "settings_path", native_settings_path)
+    monkeypatch.setattr(hooks, "profile_homes", native_profile_homes)
+    default = tmp_path.resolve() / ".grok/hooks/openaidr.json"
+    assert native_settings_path("grok") == tmp_path / ".grok/hooks/openaidr.json"
+    # Grok resolves a relative GROK_HOME per session, so only ~/.grok is known.
+    monkeypatch.setenv("GROK_HOME", "relative")
+    assert hooks.agent_paths("grok") == [tmp_path / ".grok/hooks/openaidr.json"]
+    monkeypatch.setenv("GROK_HOME", str(tmp_path / "custom"))
+    assert hooks.agent_paths("grok") == [tmp_path.resolve() / "custom/hooks/openaidr.json", default]
+    monkeypatch.delenv("GROK_HOME")
+    # Other Grok clients also use ~/.grok; only Grok Build's own binary counts.
+    (tmp_path / ".grok/hooks").mkdir(parents=True)
+    assert not detect_apps()["grok"]
+    binary = tmp_path / ".grok/bin" / ("grok.exe" if os.name == "nt" else "grok")
+    binary.parent.mkdir()
+    binary.write_bytes(b"")
+    binary.chmod(0o755)
+    assert detect_apps()["grok"]
+
+    path = native_settings_path("grok")
+    hooks.install(path, sensor_executable, "grok")
+    settings = json.loads(path.read_text())
+    assert list(settings) == ["hooks"] and list(settings["hooks"]) == list(hooks.managed_events("grok"))
+    group, = settings["hooks"]["PreToolUse"]
+    assert "matcher" not in group and group["hooks"][0]["timeout"] == hooks.hook_timeout("PreToolUse", "grok")
+    assert hooks.installed(path, "grok")
+    # Launchers live in a subdirectory; Grok loads only *.json directly in hooks/.
+    assert [p.name for p in path.parent.glob("*.json")] == ["openaidr.json"]
+    # A hook turned off in Grok's /hooks browser stays off during automatic setup.
+    disabled = tmp_path / ".grok/disabled-hooks"
+    disabled.write_text("# mine\nglobal/review:pre_tool_use[0].hooks[0]\nglobal/openaidr:pre_tool_use[0].hooks[0]\n")
+    assert hooks.file_disabled(path, "grok") and not hooks.installed(path, "grok")
+    hooks.install(path, sensor_executable, "grok")
+    assert hooks.file_disabled(path, "grok")
+    hooks.install(path, sensor_executable, "grok", explicit=True)
+    assert disabled.read_text() == "# mine\nglobal/review:pre_tool_use[0].hooks[0]\n"
+    assert hooks.installed(path, "grok")
+    hooks.uninstall(path, "grok")
+    assert not path.exists() and not hooks.present(path, "grok")
+
+
+@pytest.mark.parametrize("product", ["claude-code", "cursor"])
+def test_grok_runs_claude_and_cursor_hooks_without_recording_twice(tmp_path, backend_hook, product):
+    """Grok Build also runs ~/.claude/settings.json and ~/.cursor/hooks.json hooks."""
+    backend, emitted = backend_hook(action="deny"), []
+    server = hooks.HookServer("127.0.0.1:0", tmp_path / "sock", emitted.append, lambda: {}, {},
+                              emit_actions=True, check=backend)
+    allow = {"decision": "allow", "claude_code": {}, "output": {}}
+    assert server.evaluate(copy.deepcopy(PAYLOADS["grok"]), product) == allow
+    assert not backend.requests and not emitted
+    assert server.evaluate(copy.deepcopy(PAYLOADS["grok"]), "grok-build")["output"] == {
+        "decision": "deny", "reason": "Test policy reason"}
+    assert [request["product"] for request in backend.requests] == ["grok-build"]
+    own = PAYLOADS["cursor"] if product == "cursor" else {**PAYLOADS["workbuddy"], "hook_event_name": "PreToolUse"}
+    server.evaluate(copy.deepcopy(own), product)
+    assert [request["product"] for request in backend.requests] == ["grok-build", product]
+
+
+def test_grok_build_normalizes_camel_case_fields():
+    p = normalize("grok-build", {"hookEventName": "stop", "hook_event_name": "Stop", "sessionId": "s",
+                                 "workspaceRoot": "/project", "lastAssistantMessage": "done", "modelId": "grok-4"})
+    assert (p["session_id"], p["cwd"], p["last_assistant_message"], p["model"]) == ("s", "/project", "done", "grok-4")
+    p = normalize("grok-build", {"hook_event_name": "PostToolUse", "toolName": "read_file", "toolResult": "text",
+                                 "cwd": "/elsewhere", "workspaceRoot": "/project"})
+    assert (p["tool_name"], p["tool_response"], p["cwd"]) == ("read_file", "text", "/elsewhere")
+
+
+def old_kiro_hook_file(path, executable, config_path):
+    """A hook file as earlier versions wrote it, for retirement tests."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"version": "v1", "hooks": [
+        {"name": "OpenAIDR " + event, "trigger": event, "timeout": hooks.hook_timeout(event, "kiro"), "enabled": True,
+         "action": {"type": "command", "command": hooks.command_line(
+             executable, event, "kiro", config_path, health_dir=hook_runtime.directory(path, "kiro"))}}
+        for event in hooks.managed_events("kiro")]}))
+
+
+def test_kiro_hooks_are_retired_and_workspace_trust_restored(tmp_path, monkeypatch, sensor_executable):
+    from test_hooks_setup import sensor_config
+    from openaidr.sensor import kiro_trust
+
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(hooks, "settings_path", native_settings_path)
+    monkeypatch.setattr(hooks, "profile_homes", native_profile_homes)
+    custom = tmp_path / "work-kiro"
+    monkeypatch.setenv("KIRO_HOME", str(custom))
+    config = sensor_config(tmp_path)
+    default, selected = home / ".kiro/hooks/openaidr.json", custom.resolve() / "hooks/openaidr.json"
+    assert hooks.agent_paths("kiro", config) == [selected, default]
+    with pytest.raises(ValueError, match="session files"):
+        hooks.install(default, sensor_executable, "kiro", explicit=True)
+    assert not default.exists() and not hooks.retire_pending(config)
+
+    old_kiro_hook_file(default, sensor_executable, config.path)
+    personal = default.with_name("lint.json")
+    personal.write_text('{"version": "v1", "hooks": []}')
+    # Hooks of another sensor configuration are left to that sensor.
+    old_kiro_hook_file(selected, sensor_executable, tmp_path / "other" / "sensor.yaml")
+    settings = kiro_trust.settings_path()
+    settings.parent.mkdir(parents=True)
+    settings.write_text('{\n    "security.workspace.trust.enabled": false,\n    "editor.fontSize": 14\n}\n')
+    kiro_trust.marker_path().write_text('{"previous": null}\n')
+    state = hooks.status(config=config)["kiro"]
+    assert state["retired"] and state["installed"]
+    assert hooks.retire_pending(config)
+
+    hooks.retire(config)
+    assert not default.exists() and personal.exists() and hooks.present(selected, "kiro")
+    assert settings.read_text() == '{\n    "editor.fontSize": 14\n}\n'
+    assert not kiro_trust.marker_path().exists()
+    hooks.retire(config)
+    assert hooks.present(selected, "kiro")
+
+
+def test_setup_retires_kiro_hooks_instead_of_installing_them(tmp_path, monkeypatch, sensor_executable):
+    from openaidr.sensor import bridge, service
+    from test_hooks_setup import sensor_config
+
+    config = sensor_config(tmp_path)
+    monkeypatch.setattr(service, "staged_executable", lambda: sensor_executable)
+    monkeypatch.setattr(service, "manage", lambda *_, **__: "running")
+    monkeypatch.setattr(hooks, "local_request", lambda *_: {"version": bridge.app_version()})
+    monkeypatch.setattr(hooks, "detect_apps", lambda config=None: {name: name == "kiro" for name in APP_EVENTS})
+    monkeypatch.setattr(bridge.integrations, "detect", lambda **_: {"claude_available": False, "codex_available": False})
+    path = hooks.settings_path("kiro")
+    old_kiro_hook_file(path, sensor_executable, config.path)
+    result = bridge.handle({"action": "setup", "config_path": str(config.path)})
+    assert [step for step in result["steps"] if step["step"].startswith("hooks.")] == [
+        {"step": "hooks.retire", "ok": True, "agents": ["kiro"]}]
+    assert not path.exists() and result["hooks"]["kiro"]["available"] and not result["hooks"]["kiro"]["installed"]
+    assert bridge.handle({"action": "setup", "config_path": str(config.path)})["steps"] == []
+
+
+def test_kiro_detection_uses_install_locations(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("KIRO_HOME", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    monkeypatch.setattr(os, "access", lambda *_: False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+    assert not detect_apps()["kiro"]
+    (tmp_path / "Local/Programs/Kiro").mkdir(parents=True)
+    assert detect_apps()["kiro"]
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert not detect_apps()["kiro"]
+    (tmp_path / "Applications/Kiro.app").mkdir(parents=True)
+    assert detect_apps()["kiro"]
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/local/bin/kiro-cli" if name == "kiro-cli" else None)
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert detect_apps()["kiro"]
+
+
+@pytest.mark.parametrize("agent", INSTALLED_APPS)
 def test_setup_installs_new_apps_once_and_respects_opt_out(tmp_path, monkeypatch, sensor_executable, agent):
     from openaidr.sensor import bridge, service
     from test_hooks_setup import sensor_config

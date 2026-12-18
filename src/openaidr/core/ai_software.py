@@ -6,6 +6,14 @@ inferred from descriptions, publishers, or partial names, so an unlisted AI
 product is reported as an ordinary application rather than guessed at.
 """
 
+# Grok Bot's Windows uninstall keys: electron-builder derives each from the app
+# ID (com.anysphere.sand, .lab, .dev), so every installation shares it.
+GROK_BOT_WINDOWS = (
+    "8db316bb-b3e2-5dd2-9554-ecccb62be362",
+    "063d8338-c651-527d-9bef-2a21e6662420",
+    "a04c7a5c-fb20-5dd9-9c9a-201aa36aa292",
+)
+
 # Bundle or package identifier prefixes owned by AI vendors or products.
 IDENTIFIER_PREFIXES = (
     "com.anthropic.",  # Claude, Claude Code
@@ -16,6 +24,9 @@ IDENTIFIER_PREFIXES = (
     "ai.elementlabs.lmstudio",  # LM Studio
     "ai.perplexity.",  # Perplexity
     "com.workbuddy.workbuddy-ai",  # WorkBuddy AI for macOS
+    "dev.kiro.",  # Kiro IDE (dev.kiro.desktop) and the retired Kiro CLI app (dev.kiro.cli)
+    "com.anysphere.sand",  # Grok Bot for macOS, including its .lab and .dev editions
+    *GROK_BOT_WINDOWS,
 )
 
 # Exact product names, compared case-insensitively. Covers package managers and
@@ -29,6 +40,11 @@ NAMES = (
     "cursor",
     "github copilot",
     "gpt4all",
+    "grok bot",
+    "grok-bot",  # the Linux package
+    "kiro",
+    "kiro cli",
+    "kiro-cli",
     "lm studio",
     "ollama",
     "perplexity",
@@ -54,6 +70,7 @@ GENERAL_PURPOSE_IDENTIFIERS = frozenset({
 
 APP_NAMES = {name: name.replace(" ", "-") for name in NAMES}
 APP_NAMES["workbuddy ai"] = "workbuddy"
+APP_NAMES["kiro cli"] = "kiro-cli"
 APP_IDENTIFIERS = {
     "com.openai.chat": "chatgpt",
     "com.openai.codex": "codex",
@@ -66,6 +83,10 @@ APP_IDENTIFIERS = {
     "com.exafunction.windsurf": "windsurf",
     "ai.elementlabs.lmstudio": "lm-studio",
     "com.workbuddy.workbuddy-ai": "workbuddy",
+    "dev.kiro.desktop": "kiro",
+    "dev.kiro.cli": "kiro-cli",
+    **{identifier: "grok-bot" for identifier in (
+        "com.anysphere.sand", "com.anysphere.sand.lab", "com.anysphere.sand.dev", *GROK_BOT_WINDOWS)},
 }
 PACKAGE_PRODUCTS = {
     "npm": {

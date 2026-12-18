@@ -157,7 +157,7 @@ def migrate(*, environ=None):
     executable = windows_runtime.console(selected)
     if previous["installed"]:
         windows_task.relocate(legacy / "sensor.yaml", config.path, executable, previous)
-    for agent in hooks.AGENTS:
+    for agent in hooks.INSTALLABLE:
         for path in hooks.agent_paths(agent, config):
             settings = {} if agent == "opencode" else hooks.load_settings(path)
             # The old executable disappeared with the rename, so availability

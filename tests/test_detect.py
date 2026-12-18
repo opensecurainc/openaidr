@@ -117,11 +117,17 @@ def test_scope_and_config():
                 "/Users/pan/.claude/settings.json",
                 "/Users/pan/repo/.claude/skills/x/SKILL.md",
                 "/Users/pan/repo/CLAUDE.md",
+                "/Users/pan/.kiro/settings/mcp.json",
+                "/Users/pan/repo/.kiro/hooks/format.json",
+                "/Users/pan/repo/.kiro/steering/tech.md",
             ],
             1,
         )
     ]
     assert [h["severity"] for h in hits(events, "unknown-tool-install")] == [
+        "high",
+        "medium",
+        "high",
         "high",
         "medium",
     ]

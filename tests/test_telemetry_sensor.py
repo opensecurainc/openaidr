@@ -1415,9 +1415,10 @@ def test_bridge_strict_protocol_and_no_credentials(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("collectors, expected", [
-    ({}, ["cowork"]),
-    ({"codex_cli": {"enabled": True}}, ["codex-cli", "cowork"]),
-    ({"cowork": {"enabled": False}}, []),
+    ({}, ["cowork", "kiro"]),
+    ({"codex_cli": {"enabled": True}}, ["codex-cli", "cowork", "kiro"]),
+    ({"cowork": {"enabled": False}}, ["kiro"]),
+    ({"cowork": {"enabled": False}, "kiro": {"enabled": False}}, []),
 ])
 def test_native_collection_default_and_legacy_explicit_opt_in(tmp_path, collectors, expected):
     from openaidr.sensor.runtime import Sensor

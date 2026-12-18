@@ -164,6 +164,9 @@ def isolated_hook_paths(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(hooks, "codex_config_path", lambda config=None: hook_dir / "codex-config.toml")
     monkeypatch.setattr(hooks, "profile_homes", lambda agent, config=None: [])
+    # Kiro IDE's user settings, which setup edits for Workspace Trust.
+    from openaidr.sensor import kiro_trust
+    monkeypatch.setattr(kiro_trust, "settings_path", lambda home=None: hook_dir / "kiro-user" / "settings.json")
     monkeypatch.setattr(hooks, "codex_paths", lambda config=None: {
         hooks.settings_path("codex", config): hooks.codex_config_path(config)})
     return hook_dir
