@@ -14,7 +14,7 @@ imported action at a time per tenant to Guardrail:
   marks the session for aggregation. Guardrail and link findings on it are
   historical, so they send no notifications.
 - Spend comes from the tenant's receipt copies of these requests over seven
-  days. Each request carries the remaining cap as ``max_credits``. Scoring
+  days. Each request carries a limit within the remaining cap as ``max_credits``. Scoring
   stops at the cap, while the credit ledger refuses the tenant's key or reports
   its credits exhausted, and as soon as the setting is turned off. After a
   failed request the tenant waits. Stored assessments are kept.
@@ -120,10 +120,10 @@ def next_event(st, tenant_id, conn):
     return None
 
 
-def claim(st, tenant_id, select):
+def claim(st, tenant_id, select, rate_version=None):
     """Reserve the next event under the cap and record its request.
 
-    Returns (event, operation, state, policy, remaining microcredits), "skip"
+    Returns (event, operation, state, policy, request limit in microcredits), "skip"
     when an event was set aside, or None when nothing may be sent now.
     """
     with st.transaction() as conn:
@@ -143,9 +143,9 @@ def claim(st, tenant_id, select):
         if not st.scalar("SELECT EXISTS(SELECT FROM history_scoring_sessions WHERE tenant_id=$1)",
                          tenant_id, conn=conn):
             return None
-        spent, price, pending = history_scoring.spend(st, tenant_id, conn)
+        spent, price, _ = history_scoring.spend(st, tenant_id, conn, rate_version=rate_version)
         remaining = setting["weekly_microcredits"] - spent
-        if pending or remaining <= 0 or remaining < price:
+        if remaining <= 0 or remaining < price:
             return None
         event = next_event(st, tenant_id, conn)
         if event is None:
@@ -163,17 +163,19 @@ def claim(st, tenant_id, select):
             calls.begin(operation, scope, state, policy.get("prompt", ""), conn=conn)
         except Unavailable:
             # An earlier request for this event has an unknown outcome.
-            _record(st, tenant_id, event, operation, "unresolved", conn)
+            _record(st, tenant_id, event, operation, "unresolved", 0, conn)
             return "skip"
-        _record(st, tenant_id, event, operation, "dispatched", conn)
-        return event, operation, state, policy, remaining
+        # After the first receipt, a lost response can hold at most one known action price.
+        limit = price or remaining
+        _record(st, tenant_id, event, operation, "dispatched", limit, conn)
+        return event, operation, state, policy, limit
 
 
-def _record(st, tenant_id, event, operation, state, conn):
+def _record(st, tenant_id, event, operation, state, limit, conn):
     st.execute(
-        """INSERT INTO history_scoring_calls(tenant_id,event_id,request_id,session_id,origin,state,completed_at)
-           VALUES($1,$2,$3,$4,$5,$6,CASE WHEN $6='dispatched' THEN NULL ELSE clock_timestamp() END)""",
-        tenant_id, event["id"], operation.id, event["session_id"], operation.connection.origin, state, conn=conn,
+        """INSERT INTO history_scoring_calls(tenant_id,event_id,request_id,session_id,origin,state,admitted_microcredits,completed_at)
+           VALUES($1,$2,$3,$4,$5,$6,$7,CASE WHEN $6='dispatched' THEN NULL ELSE clock_timestamp() END)""",
+        tenant_id, event["id"], operation.id, event["session_id"], operation.connection.origin, state, limit, conn=conn,
     )
 
 
@@ -253,7 +255,7 @@ class HistoryScorer:
         log.info("History scoring for a tenant waits %ds after %s", delay, code)
 
     def _ready(self, tenant):
-        """Whether the tenant's credit ledger answers with its key and has credits.
+        """Return credit availability and the current rate version from the tenant ledger.
 
         The Guardrail client reports an invalid key, exhausted credits, and an
         outage alike, without a receipt, so such a request has an unknown
@@ -261,14 +263,15 @@ class HistoryScorer:
         revoked key or exhausted credits from setting aside one event per retry.
         """
         if self.credits is None:
-            return True
+            return True, None
         checked = self.credit_checked.get(tenant)
         if checked is not None and time.monotonic() - checked[0] < CREDIT_CHECK_SECONDS:
             return checked[1]
         try:
-            ready = self.credits(tenant).get("status") not in ("exhausted", "unavailable")
+            snapshot = self.credits(tenant)
+            ready = (snapshot.get("status") not in ("exhausted", "unavailable"), snapshot.get("rate_version"))
         except Exception:
-            ready = False
+            ready = (False, None)
         self.credit_checked[tenant] = (time.monotonic(), ready)
         return ready
 
@@ -279,9 +282,10 @@ class HistoryScorer:
             if time.monotonic() < self.retry_at.get(tenant, 0):
                 continue
             await self.run_sync(queue_sessions, self.st, tenant)
-            if not await self.run_sync(self._ready, tenant):
+            ready, rate_version = await self.run_sync(self._ready, tenant)
+            if not ready:
                 continue
-            claimed = await self.run_sync(claim, self.st, tenant, partial(self.select, tenant))
+            claimed = await self.run_sync(claim, self.st, tenant, partial(self.select, tenant), rate_version)
             if claimed is None:
                 continue
             worked = True

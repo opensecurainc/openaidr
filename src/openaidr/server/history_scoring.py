@@ -27,25 +27,27 @@ _RECEIPTS = """FROM history_scoring_calls c LEFT JOIN service_credit_receipts r
     ON r.tenant_id=c.tenant_id AND r.request_id=c.request_id AND r.service='guardrail' AND r.origin=c.origin"""
 
 
-def spend(st, tenant_id, conn=None):
+def spend(st, tenant_id, conn=None, *, rate_version=None):
     """Microcredits history scoring spent or holds in the last seven days, and the latest price.
 
     A settled charge counts for seven days from settlement. A reservation still
     open counts until it settles or is released. A request without a receipt
-    may have cost up to the remaining cap, even when no price is known yet.
-    Report that uncertainty separately so the scorer waits for a receipt.
+    holds exactly its dispatch limit. No funds are held for a skipped action.
     """
     row = st.one(f"""SELECT COALESCE(sum(CASE
           WHEN r.state='settled' AND r.updated_at>clock_timestamp()-interval '7 days' THEN r.charged_microcredits
           WHEN r.state IN ('reserved','pending') THEN r.reserved_microcredits
-          ELSE 0 END),0) AS known,
-        count(*) FILTER (WHERE r.request_id IS NULL AND c.created_at>clock_timestamp()-interval '7 days') AS unknown
+          WHEN r.request_id IS NULL AND c.created_at>clock_timestamp()-interval '7 days' THEN c.admitted_microcredits
+          ELSE 0 END),0) AS spent,
+        count(*) FILTER (WHERE r.request_id IS NULL AND c.admitted_microcredits>0
+                         AND c.created_at>clock_timestamp()-interval '7 days') AS unknown
         {_RECEIPTS} WHERE c.tenant_id=$1""", tenant_id, conn=conn)
     prices = st.many(f"""SELECT COALESCE(r.charged_microcredits,r.reserved_microcredits) AS price
-        {_RECEIPTS} WHERE c.tenant_id=$1 AND COALESCE(r.charged_microcredits,r.reserved_microcredits) IS NOT NULL
-        ORDER BY r.updated_at DESC LIMIT 1""", tenant_id, conn=conn)
+        {_RECEIPTS} WHERE c.tenant_id=$1 AND COALESCE(r.charged_microcredits,r.reserved_microcredits)>0
+            AND r.updated_at>clock_timestamp()-interval '7 days' AND ($2::text IS NULL OR r.rate_version=$2)
+        ORDER BY r.updated_at DESC LIMIT 1""", tenant_id, rate_version, conn=conn)
     price = prices[0]["price"] if prices else 0
-    return int(row["known"]), price, bool(row["unknown"])
+    return int(row["spent"]), price, bool(row["unknown"])
 
 
 def stored(st, tenant_id, conn=None):

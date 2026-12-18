@@ -25,6 +25,8 @@ CREATE TABLE history_scoring_calls (
     request_id uuid NOT NULL UNIQUE,
     session_id uuid,
     origin text NOT NULL,
+    -- The limit sent with the request. No dispatch means no possible charge.
+    admitted_microcredits bigint NOT NULL CHECK (admitted_microcredits BETWEEN 0 AND 9007199254740991),
     state text NOT NULL CHECK (state IN ('dispatched', 'scored', 'failed', 'unresolved')),
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     completed_at timestamptz,

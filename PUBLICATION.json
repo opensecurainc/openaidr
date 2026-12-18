@@ -1129,6 +1129,7 @@
         "src/openaidr/server/guardrail/clients.py",
         "src/openaidr/server/history_scorer.py",
         "src/openaidr/server/history_scoring.py",
+        "src/openaidr/server/migrations/0180_history_scorer.sql",
         "tests/test_detection_rankings.py",
         "tests/test_history_detection.py",
         "tests/test_risk_store.py"
