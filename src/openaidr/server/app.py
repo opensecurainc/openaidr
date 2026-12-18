@@ -1625,6 +1625,10 @@ class Service:
                 reply = response(ingest_evidence.public(retained))
                 reply.headers["Cache-Control"] = "no-store"
                 return reply
+            if path == "inventory/skills/history":
+                from .skill_history import history
+
+                return JSONResponse(jsonable_encoder(history(st, tenant)), headers={"Cache-Control": "no-store"})
             if path == "inventory/skills" or (len(parts) == 3 and parts[:2] == ["inventory", "skills"]):
                 from .skill_scanning import overview, details
 
@@ -2895,7 +2899,7 @@ def create_app(cfg, st, *, customer=False):
         cleanup = AsyncExitStack()
         cleanup.callback(dashboard_mcp.close)
         intelligence = None
-        task = credit_task = risk_task = cost_task = osv_task = inventory_history_task = None
+        task = credit_task = risk_task = cost_task = osv_task = inventory_history_task = skill_history_task = None
         investigator_task = telemetry_task = retention_task = slack_task = diagnostics_task = None
         summary_report_task = feedback_task = overview_summary_task = risk_activity_task = None
         session_summary_task = classification_task = skill_content_task = statistics_task = upload_task = None
@@ -3001,10 +3005,16 @@ def create_app(cfg, st, *, customer=False):
                 if cfg.osv_assessment and cfg.enabled("detect") else None
             )
             from .inventory_history import run as record_inventory_history
+            from .skill_history import tick as record_skill_counts
 
             inventory_history_task = (
                 cancellable(source_job("Inventory attention history", record_inventory_history(st, risk_stop, cfg.tenant_id)))
                 if cfg.osv_assessment and cfg.enabled("detect") else None
+            )
+            skill_history_task = (
+                cancellable(source_job("Skill history", record_inventory_history(
+                    st, risk_stop, cfg.tenant_id, sweep=record_skill_counts)))
+                if cfg.enabled("api") else None
             )
             platform_tasks = []
             if PLATFORM_AVAILABLE:
@@ -3068,7 +3078,7 @@ def create_app(cfg, st, *, customer=False):
         finally:
             risk_stop.set()
             tasks = [running for running in (task, credit_task, risk_task, cost_task, osv_task,
-                inventory_history_task, investigator_task, telemetry_task, retention_task, slack_task,
+                inventory_history_task, skill_history_task, investigator_task, telemetry_task, retention_task, slack_task,
                 diagnostics_task, summary_report_task, feedback_task, *platform_tasks, overview_summary_task,
                 risk_activity_task, session_summary_task, classification_task, skill_content_task,
                 statistics_task, upload_task) if running]
