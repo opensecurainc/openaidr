@@ -607,6 +607,16 @@
         "src/openaidr/server/risk_activity.py",
         "tests/test_store.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "462f333b1f5ca87cd9b386d254923d70ee6a90c5",
+      "source_base_commit": "700c03952a8c08bdf7c53bd08ecbe4f5defb95f0",
+      "target_base_commit": "ce163578b92db1897163c2dc5fbfe2d756e3a4fb",
+      "paths": [
+        "apps/dashboard/src/components/application-review.tsx",
+        "apps/dashboard/tests/app-inventory.spec.ts"
+      ]
     }
   ]
 }

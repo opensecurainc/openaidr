@@ -91,7 +91,7 @@ function research(
     },
     controls: {
       reason:
-        "Approval prompts and sandbox controls are available; their enabled state is unknown.",
+        "Approval prompts and sandbox controls are available; Available safeguards are not necessarily turned on.",
       sources: ["https://example.com/controls"],
     },
   };
@@ -755,18 +755,21 @@ test("monitoring classifications and risk scores stay compact while review cards
       await page.screenshot({ path: info.outputPath("monitoring-risk-layout.png"), animations: "disabled" });
       await monitoring.screenshot({ path: info.outputPath("monitoring-risk-table.png"), animations: "disabled" });
     }
-    const scoreBox = (await score.boundingBox())!;
-    const bandBox = (await band.boundingBox())!;
-    const confidenceBox = (await confidence.boundingBox())!;
-    // Inline font metrics differ across engines; a wrapped line must not overlap.
-    expect(Math.max(scoreBox.y, bandBox.y), `${width}px: score and band share a line`).toBeLessThan(Math.min(scoreBox.y + scoreBox.height, bandBox.y + bandBox.height));
-    expect(confidenceBox.height, `${width}px: confidence uses one line`).toBeLessThanOrEqual(16);
-    // Allow one pixel for fractional text metrics in the 20px + 16px lines.
-    expect(confidenceBox.y + confidenceBox.height - scoreBox.y, `${width}px: risk uses at most two lines`).toBeLessThanOrEqual(37);
-    for (const value of await monitoring.locator('[aria-label^="Risk score"]').all()) {
-      const box = (await value.boundingBox())!;
-      expect(Math.abs(box.x + box.width - scoreBox.x - scoreBox.width), `${width}px: risk values align across bands`).toBeLessThanOrEqual(1);
-    }
+    // WebKit can still reposition the table between measurements after a resize.
+    await expect(async () => {
+      const scoreBox = (await score.boundingBox())!;
+      const bandBox = (await band.boundingBox())!;
+      const confidenceBox = (await confidence.boundingBox())!;
+      // Inline font metrics differ across engines; a wrapped line must not overlap.
+      expect(Math.max(scoreBox.y, bandBox.y), `${width}px: score and band share a line`).toBeLessThan(Math.min(scoreBox.y + scoreBox.height, bandBox.y + bandBox.height));
+      expect(confidenceBox.height, `${width}px: confidence uses one line`).toBeLessThanOrEqual(16);
+      // Allow one pixel for fractional text metrics in the 20px + 16px lines.
+      expect(confidenceBox.y + confidenceBox.height - scoreBox.y, `${width}px: risk uses at most two lines`).toBeLessThanOrEqual(37);
+      for (const value of await monitoring.locator('[aria-label^="Risk score"]').all()) {
+        const box = (await value.boundingBox())!;
+        expect(Math.abs(box.x + box.width - scoreBox.x - scoreBox.width), `${width}px: risk values align across bands`).toBeLessThanOrEqual(1);
+      }
+    }).toPass({ timeout: 3000 });
     if (width === 2048 || width === 1280) {
       expect((await provisionalRow.boundingBox())!.height, `${width}px: provisional row stays compact`).toBeLessThanOrEqual(56);
     }
@@ -1011,32 +1014,45 @@ test("application report pairs concise harms with likelihood and keeps evidence 
   await column(page, "Monitoring").getByRole("button", { name: "Ollama", exact: true }).click();
   const drawer = page.getByRole("dialog", { name: "Ollama", exact: true });
   const report = drawer.getByRole("region", { name: "Risk assessment", exact: true });
-  const harms = report.getByRole("table", { name: "Potential harm and likelihood" });
-  await expect(report.getByRole("heading", { name: "What it does", exact: true })).toBeVisible();
-  await expect(report.getByText(assessment.report.purpose.reason, { exact: true })).toBeVisible();
-  await expect(harms.getByRole("columnheader")).toHaveText(["What could go wrong?", "How likely?"]);
-  for (const [index, harm] of assessment.report.harms.entries())
-    await expect(harms.locator("tbody tr").nth(index).getByRole("cell")).toHaveText([harm.damage, harm.likelihood]);
+  await expect(drawer.getByText("Runs AI models on the computer", { exact: true })).toBeVisible();
+  await expect(drawer.getByText("Estimated moderate risk", { exact: true })).toBeVisible();
+  await expect(drawer.getByText(/settings not checked/)).toBeVisible();
+  const abilities = report.getByRole("list", { name: "Possible harms" });
+  await expect(abilities.getByRole("listitem")).toHaveCount(2);
+  await expect(abilities).toContainText("Opens files you pick");
+  await expect(abilities).toContainText("Could expose files you share");
+  await abilities.getByText("Opens files you pick").click();
+  await expect(abilities.locator("details[open]").getByText(assessment.file_access.reason, { exact: true })).toBeVisible();
+  await abilities.getByText("Opens files you pick").click();
   await expect(report.getByText(assessment.risk!.reason, { exact: true })).not.toBeVisible();
   await expect(report.getByText(assessment.summary, { exact: true })).not.toBeVisible();
-  await expect(report).toContainText("not a probability of harm");
-  const evidence = report.locator("summary").filter({ hasText: "Evidence and available controls" });
+  await expect(report).toContainText("does not give the probability of harm");
+  const evidence = report.locator("summary").filter({ hasText: /^Evidence$/ });
+  await evidence.scrollIntoViewIfNeeded();
   await expect(evidence).toBeInViewport({ ratio: 1 });
-  await page.evaluate(() => document.fonts.ready);
   await drawer.screenshot({ path: info.outputPath("application-report.png"), animations: "disabled" });
   await evidence.focus();
   await page.keyboard.press("Enter");
+  await expect(report.getByRole("heading", { name: "What it does", exact: true })).toBeVisible();
+  await expect(report.getByText(assessment.report.purpose.reason, { exact: true })).toBeVisible();
   await expect(report.getByText(assessment.risk!.reason, { exact: true })).toBeVisible();
   await expect(report.getByText(assessment.summary, { exact: true })).toBeVisible();
-  await expect(report.getByRole("link", { name: /https:\/\/docs.ollama.com\/api\/authentication/ })).toHaveAttribute("href", "https://docs.ollama.com/api/authentication");
   await evidence.click();
+  await report.getByText("Researched scenarios (3)").click();
+  const harms = report.getByRole("list", { name: "Researched scenarios" });
+  await expect(harms.getByRole("link", { name: /https:\/\/docs.ollama.com\/api\/authentication/ })).toHaveAttribute("href", "https://docs.ollama.com/api/authentication");
+  for (const harm of assessment.report.harms) {
+    const row = harms.getByRole("listitem").filter({ hasText: harm.damage });
+    await expect(row).toContainText(harm.likelihood);
+    await expect(row.getByRole("link").first()).toHaveAttribute("href", harm.sources[0]);
+  }
   await page.setViewportSize({ width: 390, height: 420 });
   const scroll = drawer.locator(".overflow-y-auto").first();
   expect(await scroll.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
   expect(await scroll.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
   expect(await harms.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
-  await harms.locator("tbody tr").last().scrollIntoViewIfNeeded();
-  await expect(harms.locator("tbody tr").last()).toBeInViewport();
+  await harms.locator(":scope > li").last().scrollIntoViewIfNeeded();
+  await expect(harms.locator(":scope > li").last()).toBeInViewport();
   await expect(drawer.getByRole("button", { name: "Done", exact: true })).toBeInViewport({ ratio: 1 });
   await drawer.screenshot({ path: info.outputPath("application-report-mobile.png"), animations: "disabled" });
   await evidence.scrollIntoViewIfNeeded();
@@ -1053,9 +1069,8 @@ test("application report pairs concise harms with likelihood and keeps evidence 
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
   await expect(column(page, "Monitoring")).toContainText("Refresh delayed");
   await column(page, "Monitoring").getByRole("button", { name: "Ollama", exact: true }).click();
-  await expect(harms).toContainText("Not established by the available evidence.");
-  await expect(harms).toContainText("Unknown.");
-  await expect(report).toContainText("Refresh delayed");
+  await expect(report.getByText(/Researched scenarios/)).toHaveCount(0);
+  await expect(report).toContainText("Research refresh is delayed.");
 });
 
 test("risk research exposes evidence and confidence while supporting partial capability evidence", async ({
@@ -1143,18 +1158,18 @@ test("risk research exposes evidence and confidence while supporting partial cap
   });
   await expect(assessment).toContainText("Risk score 75/100 · Critical risk");
   await expect(assessment).toContainText("Research confidence: high");
-  await expect(assessment.getByRole("table", { name: "Potential harm and likelihood" })).toContainText("Not assessed in this report yet.");
-  await expect(assessment.getByRole("table", { name: "Potential harm and likelihood" })).toContainText("Unknown.");
+  await expect(assessment.getByText(/Researched scenarios/)).toHaveCount(0);
+  await expect(assessment.getByRole("region", { name: "Possible harms" })).toBeVisible();
   await expect(assessment.getByText(supported.risk!.reason, { exact: true })).not.toBeVisible();
   await assessment
-    .getByText("Evidence and available controls", { exact: true })
+    .getByText("Evidence", { exact: true })
     .click();
   for (const name of [
     "Code execution",
     "File access",
     "External data transmission",
     "Autonomy",
-    "Available controls",
+    "Safeguards",
     "Security history and community reputation",
   ])
     await expect(
@@ -1165,7 +1180,7 @@ test("risk research exposes evidence and confidence while supporting partial cap
     "href",
     "https://example.com/security",
   );
-  await expect(assessment).toContainText("their enabled state is unknown");
+  await expect(assessment).toContainText("Available safeguards are not necessarily turned on");
   await assessment.scrollIntoViewIfNeeded();
   await page.screenshot({
     path: info.outputPath("application-assessment-evidence.png"),
@@ -1311,8 +1326,8 @@ test("provisional risk estimates cover every confidence level and preserve resea
   const sourcedDrawer = page.getByRole("dialog", { name: "Documented capabilities", exact: true });
   await expect(sourcedDrawer).toContainText("Risk score 65/100");
   await expect(sourcedDrawer).toContainText("Risk confidence: low · Capability confidence: high");
-  await sourcedDrawer.getByText("Evidence and available controls", { exact: true }).click();
-  await expect(sourcedDrawer.getByText("Code execution · 3/3", { exact: true })).toBeVisible();
+  await sourcedDrawer.getByText("Evidence", { exact: true }).click();
+  await expect(sourcedDrawer.getByText("Code execution · Yes", { exact: true })).toBeVisible();
   await sourcedDrawer.getByRole("button", { name: "Done", exact: true }).click();
   const unknownRow = monitoring.locator('[data-application="unknown"]');
   await expect(unknownRow).toContainText("Classification inconclusive");
@@ -1500,11 +1515,11 @@ test("risk similarity flags use supported capabilities and update with unapprove
   await expect(risk).toContainText("Risk score 82/100");
   await expect(risk).toContainText("Research confidence: medium");
   await risk
-    .getByText("Evidence and available controls", { exact: true })
+    .getByText("Evidence", { exact: true })
     .click();
-  await expect(risk).toContainText("File access · Unverified");
+  await expect(risk).toContainText("File access · Unknown");
   await expect(risk).toContainText("community allegations are unconfirmed");
-  await risk.getByText("Evidence and available controls", { exact: true }).click();
+  await risk.getByText("Evidence", { exact: true }).click();
   await drawer.getByRole("button", { name: "Approve", exact: true }).scrollIntoViewIfNeeded();
   await page.screenshot({
     path: info.outputPath("application-risk-evidence.png"),
