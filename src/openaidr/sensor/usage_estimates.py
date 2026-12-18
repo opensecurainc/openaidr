@@ -1,9 +1,28 @@
 """Display-only estimates for retained calls that have no recorded cost."""
 
+from datetime import datetime, timezone
 from pathlib import Path
 
-from openaidr.core.agent_usage import text
-from .model_pricing import TIERS, Catalog, token_cost
+from openaidr.core.agent_usage import GPT_62_RATES, codex_cost, service_tier
+from openaidr.core.model_pricing import TIERS, rates_at, token_cost
+from .model_pricing import Catalog
+
+
+# Antigravity's model selector and transcripts append thinking levels to these model IDs.
+# https://antigravity.google/docs/models
+ANTIGRAVITY_PRICE_IDS = {
+    f"{alias}-{effort}": price_id
+    for alias, price_id, efforts in (
+        ("gemini-4-carbon", "gemini/gemini-4-carbon", ("low", "medium", "high")),
+        ("gemini-4-hydrogen", "gemini/gemini-4-hydrogen", ("low", "medium", "high", "xhigh")),
+        ("gemini-4-hydrogen-tiered", "gemini/gemini-4-hydrogen", ("low", "medium", "high", "xhigh")),
+        ("gemini-4-neon", "gemini/gemini-4-neon", ("low", "medium", "high", "xhigh")),
+        ("claude-opus-5-5", "claude-opus-5-5", ("low", "medium", "high")),
+        ("claude-sonnet-5-5", "claude-sonnet-5-5", ("low", "medium", "high")),
+    )
+    for effort in efforts
+}
+CARBON_PRICE_CHANGE = datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp()
 
 
 def initialize(db):
@@ -47,10 +66,10 @@ def remember(db, events):
             continue
         attrs = event.get("attributes", {})
         written = counts["cache_write_tokens"]
-        tier, retention = text(attrs, "service_tier"), text(attrs, "prompt_cache_retention")
-        tier = tier if tier in TIERS else "unsupported"
-        retention = retention if retention in ("", "30m", "12h") else "unsupported"
-        if written or tier:
+        tier, retention = service_tier(attrs), attrs.get("prompt_cache_retention")
+        tier = (tier or "default") if tier in TIERS else "unsupported"
+        retention = (retention or "") if retention in (None, "", "30m", "12h") else "unsupported"
+        if "attributes" in event and event.get("has_event_time", True):
             hour_writes = attrs.get("hour_writes", 0) if event["name"] == "claude_code.api_request" else 0
             if type(hour_writes) is not int or not 0 <= hour_writes <= written:
                 hour_writes = -1
@@ -74,7 +93,7 @@ def compact(db, original):
     db.execute(f"""
         INSERT OR IGNORE INTO usage_price_inputs
         SELECT u.event_key,u.happened_at,u.model,u.effort,coalesce(a.application,'unknown'),
-            t.cached_input_tokens,t.uncached_input_tokens,t.output_tokens,0,'','',0
+            t.cached_input_tokens,t.uncached_input_tokens,t.output_tokens,0,'unknown_original','',0
         FROM usage_calls u JOIN usage_tokens t USING(scope,event_key) LEFT JOIN usage_apps a USING(scope,event_key)
         WHERE {original} AND u.cost_usd IS NULL AND u.tokens>0
             AND u.tokens=t.cached_input_tokens+t.uncached_input_tokens+t.output_tokens
@@ -90,25 +109,62 @@ def cache_key(config):
         return None
 
 
+def historical_quote(catalog):
+    """Snapshot the local catalog for a consistent batch of per-request quotes."""
+    checked, revision, legacy = catalog.checked, catalog.revision, catalog.legacy
+    rates = dict(catalog.other_models)
+    rates.update((model, row[1]) for model, row in catalog.rows.items())
+
+    rows = {model: (catalog.other_effective.get(model, 0), row) for model, row in catalog.other_models.items()}
+    rows.update(catalog.rows)
+    history = {**catalog.other_history, **catalog.history}
+
+    def estimate(model, application, when, tier, cached, incoming, outgoing, written, retention, hour_writes):
+        offline = legacy and when < legacy["until"]
+        current = legacy["rates"] if offline else rates
+        price_id = model
+        if application == "antigravity" and model not in current and (offline or model not in history):
+            price_id = ANTIGRAVITY_PRICE_IDS.get(model, model)
+        prices = current.get(price_id)
+        price_date = legacy["checked"] if offline else checked
+        if revision and not offline:
+            record = rates_at(rows, history, price_id, when, revision)
+            if record is None or tier == "unknown_original":
+                return None, None
+            price_date, prices, _ = record
+        if tier == "unknown_original":
+            tier = ""
+        if (prices is None or not any((cached, incoming, outgoing)) or min(cached, incoming, outgoing, written) < 0
+                or written > incoming or not 0 <= hour_writes <= written or (hour_writes and retention)):
+            return None, None
+        counts = (incoming - written, cached, written, outgoing)
+        attrs = {"service_tier": tier, "prompt_cache_retention": retention or None}
+        if price_id != model and price_id == "gemini/gemini-4-carbon" and (
+            (price_date < CARBON_PRICE_CHANGE) != (when < CARBON_PRICE_CHANGE)
+        ):
+            # A retained catalog can straddle Google's published end of the introductory rate.
+            # https://ai.google.dev/gemini-api/docs/pricing#gemini-4-carbon
+            prices = (dict(input_cost_per_token=2e-6, cache_read_input_token_cost=1e-7, output_cost_per_token=1e-5)
+                      if when < CARBON_PRICE_CHANGE else
+                      dict(input_cost_per_token=4e-6, cache_read_input_token_cost=2e-7, output_cost_per_token=2e-5))
+            price_date = CARBON_PRICE_CHANGE if when >= CARBON_PRICE_CHANGE else None
+        if application == "codex" and model in GPT_62_RATES and tier in ("ultrafast", "flex"):
+            cost = codex_cost(model, attrs, counts, datetime.fromtimestamp(when, timezone.utc), None)
+        else:
+            cost = token_cost(prices, tier, counts, attrs, hour_writes=hour_writes)
+        return (None, None) if cost is None or cost is NotImplemented else (float(cost), price_date)
+
+    return estimate
+
+
 def configure(db, config, tables):
     """Create a connection-local view. The shared usage database stays read-only."""
     catalog = Catalog(config)
-    rates = dict(catalog.other_models)
-    rates.update((model, row[1]) for model, row in catalog.rows.items())
     db.execute("DROP VIEW IF EXISTS temp.display_price_inputs")
-    if not rates or "usage_tokens" not in tables:
+    if not (catalog.rows or catalog.other_models) or "usage_tokens" not in tables:
         return False
-
-    def estimate(model, tier, cached, incoming, outgoing, written, retention, hour_writes):
-        prices = rates.get(model)
-        if (prices is None or not any((cached, incoming, outgoing)) or min(cached, incoming, outgoing, written) < 0
-                or written > incoming or not 0 <= hour_writes <= written or (hour_writes and retention)):
-            return None
-        cost = token_cost(prices, tier, (incoming - written, cached, written, outgoing),
-                          {"prompt_cache_retention": retention or None}, hour_writes=hour_writes)
-        return None if cost is None or cost is NotImplemented else float(cost)
-
-    db.create_function("display_price", 8, estimate, deterministic=True)
+    quote = historical_quote(catalog)
+    db.create_function("display_price", 10, lambda *args: quote(*args)[0], deterministic=True)
     has_inputs = "usage_price_inputs" in tables
     has_receipts = "usage_recovered" in tables
     has_compacted = "usage_compacted" in tables
@@ -120,10 +176,13 @@ def configure(db, config, tables):
         joins.append("LEFT JOIN usage_price_inputs p ON p.event_key=u.event_key")
     if has_receipts:
         joins.append("LEFT JOIN usage_recovered r ON r.event_key=u.event_key")
-    tier = "r.service_tier" if has_receipts else "''"
+    legacy = "1" if not catalog.revision else None
+    if catalog.legacy:
+        legacy = f"r.happened_at < {catalog.legacy['until']}"
+    tier = f"CASE WHEN {legacy} THEN r.service_tier END" if has_receipts and legacy else "NULL"
     if has_inputs:
-        tier = f"coalesce(nullif(p.tier,''),{tier})"
-    tier = f"coalesce({tier},'')"
+        tier = f"coalesce(nullif(p.tier,''),{tier},CASE WHEN p.written>0 THEN 'default' END)"
+    tier = f"coalesce({tier},'unknown_original')"
     written = "coalesce(p.written,0)" if has_inputs else "0"
     retention = "coalesce(p.retention,'')" if has_inputs else "''"
     hour_writes = "coalesce(p.hour_writes,0)" if has_inputs else "0"
@@ -140,10 +199,10 @@ def configure(db, config, tables):
             parts.append(f"""SELECT p.event_key,p.happened_at,p.model,p.effort,p.application,
                 p.cached,p.incoming,p.outgoing,p.written,{tier},p.retention,p.hour_writes,1
                 FROM usage_price_inputs p JOIN usage_compacted c USING(event_key) {receipt_join}""")
-        if has_receipts:
-            part = """SELECT r.event_key,r.happened_at,r.model,r.effort,r.application,r.cached_input_tokens,
+        if has_receipts and legacy:
+            part = f"""SELECT r.event_key,r.happened_at,r.model,r.effort,r.application,r.cached_input_tokens,
                 r.uncached_input_tokens,r.output_tokens,0,r.service_tier,'',0,1 FROM usage_recovered r
-                JOIN usage_compacted c USING(event_key) WHERE r.cost_usd IS NULL
+                JOIN usage_compacted c USING(event_key) WHERE {legacy} AND r.cost_usd IS NULL
                 AND r.tokens=r.cached_input_tokens+r.uncached_input_tokens+r.output_tokens"""
             if has_inputs:
                 part += " AND NOT EXISTS (SELECT 1 FROM usage_price_inputs p WHERE p.event_key=r.event_key)"
@@ -156,7 +215,7 @@ def groups(db, since, until, bucket, params, slot, hourly):
     rows = db.execute(f"""
         WITH quotes AS MATERIALIZED (
             SELECT {bucket} AS bucket,model,effort,application,compacted{slot},
-                display_price(model,tier,cached,incoming,outgoing,written,retention,hour_writes) AS cost
+                display_price(model,application,happened_at,tier,cached,incoming,outgoing,written,retention,hour_writes) AS cost
             FROM display_price_inputs u WHERE happened_at>=? AND happened_at<? {'AND compacted=0' if hourly else ''}
         )
         SELECT bucket,model,effort,application,compacted,{('hour_bucket,' if slot else '')}

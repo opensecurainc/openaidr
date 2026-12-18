@@ -11,6 +11,8 @@ def initialize(db):
         partial INTEGER NOT NULL,PRIMARY KEY(event_key,legacy_key)
     ) WITHOUT ROWID""")
     db.execute("CREATE INDEX IF NOT EXISTS usage_request_aliases_expiry ON usage_request_aliases(happened_at)")
+    db.execute("""CREATE INDEX IF NOT EXISTS usage_request_aliases_exact
+        ON usage_request_aliases(legacy_key) WHERE partial=0""")
 
 
 def bind(db, scope, application, item, legacy_key, *, partial=False):

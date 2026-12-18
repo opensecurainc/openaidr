@@ -117,19 +117,22 @@ def recover(db, scope, application, events):
             continue
         if previous:
             receipt = db.execute("SELECT * FROM usage_recovered WHERE event_key=?", (key,)).fetchone()
-            if previous[0] == "legacy" and receipt is not None:
+            if previous[0] not in {"recovered", "legacy"} or receipt is None:
+                continue
+            if previous[0] == "legacy":
                 event = dict(event, time=usage.datetime.fromtimestamp(receipt["happened_at"], usage.timezone.utc))
             counts = event["usage"]
-            if previous[0] not in {"recovered", "legacy"} or receipt is None or not (
-                counts["tokens"] > receipt["tokens"] or (
-                    receipt["cost_usd"] is None and counts["cost"] is not None and (
-                        event["time"].timestamp(), event["model"], event["reasoning_effort"], counts["tokens"],
-                        counts["cache_read_tokens"], counts["input_tokens"] + counts["cache_write_tokens"],
-                        counts["output_tokens"], text(event.get("attributes", {}), "service_tier")
-                    ) == (receipt["happened_at"], receipt["model"], receipt["effort"], receipt["tokens"],
-                          receipt["cached_input_tokens"], receipt["uncached_input_tokens"],
-                          receipt["output_tokens"], receipt["service_tier"])
-                )
+            tier = text(event.get("attributes", {}), "service_tier")
+            matching_usage = (event["time"].timestamp(), event["model"], event["reasoning_effort"], counts["tokens"],
+                              counts["cache_read_tokens"], counts["input_tokens"] + counts["cache_write_tokens"],
+                              counts["output_tokens"]) == (
+                                  receipt["happened_at"], receipt["model"], receipt["effort"], receipt["tokens"],
+                                  receipt["cached_input_tokens"], receipt["uncached_input_tokens"], receipt["output_tokens"])
+            missing_quote = receipt["cost_usd"] is None and tier == receipt["service_tier"]
+            old_quote = (previous[0] == "recovered" and tier != receipt["service_tier"]
+                         and "previous_cost" in event and event["previous_cost"] == receipt["cost_usd"])
+            if counts["tokens"] <= receipt["tokens"] and not (
+                matching_usage and counts["cost"] is not None and (missing_quote or old_quote)
             ):
                 continue
             _withdraw(db, scope, key=key)

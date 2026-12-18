@@ -356,6 +356,106 @@ def context():
     }}
 
 
+def codex_speed(tier, thread="thread-one"):
+    return {"type": "event_msg", "payload": {"type": "thread_settings_applied", "thread_id": thread,
+            "thread_settings": {"service_tier": tier}}}
+
+
+@pytest.fixture
+def old_codex_import(monkeypatch):
+    from contextlib import contextmanager
+
+    settings = usage_import.codex_settings
+
+    @contextmanager
+    def old_import():
+        with monkeypatch.context() as old:
+            old.setattr(usage_import, "CODEX_IMPORT_REVISION", 0)
+            old.setattr(usage_import, "codex_settings", lambda kind, payload, state:
+                        settings(kind, payload, state) if payload.get("type") != "thread_settings_applied" else True)
+            yield
+
+    return old_import
+
+
+@pytest.mark.parametrize("storage", ["detail", "rollup", "alias", "alias rollup", "unverified rollup"])
+def test_codex_history_upgrade_reprices_the_exact_legacy_contribution(
+        tmp_path, clock, history_home, old_codex_import, monkeypatch, storage):
+    cfg = config(tmp_path)
+    when = clock.current - timedelta(days=2)
+    request = request_record(when)
+    counts = request["payload"]["usage"]
+    request["payload"]["thread_token_usage"] = counts
+    rows = [{"type": "session_meta", "payload": {"id": "thread-one", "timestamp": when.isoformat(),
+                                                  "forked_from_id": "parent"}},
+            {"type": "session_meta", "payload": {"id": "parent"}},
+            codex_speed("ultrafast"), codex_speed("priority", thread="parent"), context(), request,
+            {"type": "event_msg", "timestamp": when.isoformat(), "payload": {
+                "type": "token_count", "info": {"total_token_usage": counts, "last_token_usage": counts}}}]
+    write_history(history_home / ".codex/sessions/one.jsonl", rows)
+    stop = threading.Event()
+    telemetry = Telemetry(cfg)
+    try:
+        queue = telemetry.queue
+        with old_codex_import():
+            assert usage_import.history_once(cfg, queue, stop)
+            if storage.startswith("alias"):
+                assert usage_import.requests_once(cfg, queue, stop)
+            if storage.endswith("rollup"):
+                with queue.db:
+                    usage._compact(queue.db, clock.current.timestamp(), 1)
+        before = read(cfg)["summary"]
+        assert before["cost_usd"] == pytest.approx(.00286)
+        if storage == "unverified rollup":
+            with queue.db:
+                queue.db.execute("UPDATE usage_rollups SET cost_usd=.12")
+        assert usage_import.run_once(cfg, queue, stop)
+        after = read(cfg)["summary"]
+        assert after == {**before, "cost_usd": pytest.approx(.12 if storage == "unverified rollup" else .01716)}
+        monkeypatch.setattr(usage_import, "CODEX_IMPORT_REVISION", usage_import.CODEX_IMPORT_REVISION + 1)
+        assert usage_import.run_once(cfg, queue, stop)
+        assert read(cfg)["summary"] == after
+    finally:
+        telemetry.close()
+
+
+def test_codex_request_import_applies_catalog_tiers_across_settings_changes(
+        tmp_path, clock, history_home, old_codex_import):
+    cfg = config(tmp_path)
+    telemetry = Telemetry(cfg)
+    try:
+        queue = telemetry.queue
+        stop = threading.Event()
+        rates = {"input_cost_per_token": .000002, "cache_read_input_token_cost": .0000001,
+                 "output_cost_per_token": .00001}
+        queue.pricing.rows["gpt-6.1-sol"] = (0, {**rates,
+            **{f"{field}_priority": rate * 2 for field, rate in rates.items()},
+            **{f"{field}_ultrafast": rate * 3 for field, rate in rates.items()}})
+        with old_codex_import():
+            assert usage_import.history_once(cfg, queue, stop)
+            clock.current += timedelta(minutes=1)
+            when = clock.current - timedelta(seconds=2)
+            path = write_history(history_home / ".codex/sessions/one.jsonl", [
+                context(), codex_speed("priority"), request_record(when, "fast"),
+                codex_speed("ultrafast"), request_record(when, "ultrafast"),
+                request_record(when, "billed"),
+                codex_speed(None), request_record(when, "standard")])
+            telemetry.accept("logs", body(when, event("billed", cost_usd=".50")), "application/json")
+            assert usage_import.requests_once(cfg, queue, stop)
+        assert read(cfg)["summary"]["cost_usd"] == pytest.approx(.50 + .00286 * 3)
+        assert usage_import.run_once(cfg, queue, stop)
+        assert read(cfg)["summary"]["cost_usd"] == pytest.approx(.50 + .00286 * (2 + 3 + 1))
+        with path.open("a") as stream:
+            stream.write(json.dumps(codex_speed("ultrafast")) + "\n")
+        assert usage_import.requests_once(cfg, queue, stop)
+        with path.open("a") as stream:
+            stream.write(json.dumps(request_record(when, "resumed")) + "\n")
+        assert usage_import.requests_once(cfg, queue, stop)
+        assert read(cfg)["summary"]["cost_usd"] == pytest.approx(.50 + .00286 * (2 + 3 + 1 + 3))
+    finally:
+        telemetry.close()
+
+
 @pytest.mark.parametrize("shared_config", [False, True])
 @pytest.mark.parametrize("record_format", ["legacy", "request"])
 def test_codex_profiles_import_separate_history_with_shared_settings(

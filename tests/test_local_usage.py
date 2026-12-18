@@ -1618,6 +1618,12 @@ def test_local_windows_retention_and_clock_changes(tmp_path, clock, local_timezo
             queue.close()
 
 
+def mirrored_feed(data, effective=None):
+    stamp = (effective or datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+    return {"schema_version": 1, "license": "MIT test notice", "upstream_commit": "f" * 40, "published_at": stamp,
+            "effective_from": {key: stamp for key in data}, "models": data}
+
+
 def test_codex_catalog_refresh_and_offline_costs(tmp_path, monkeypatch):
     from openaidr.sensor import model_pricing
 
@@ -1629,14 +1635,14 @@ def test_codex_catalog_refresh_and_offline_costs(tmp_path, monkeypatch):
                input_cost_per_token_above_272k_tokens=16e-6, output_cost_per_token_above_272k_tokens=60e-6,
                cache_creation_input_token_cost_above_12hr=20e-6)
     data = {model: row, "gpt-6-astra": row, "azure/" + model: {**row, "litellm_provider": "azure"}}
-    replies = iter([httpx.Response(200, json=data, headers={"ETag": '"prices"'}),
+    replies = iter([httpx.Response(200, json=mirrored_feed(data), headers={"ETag": '"prices"'}),
                     httpx.Response(304), httpx.Response(200, json={"error": "unavailable"}),
                     httpx.Response(429, headers={"Retry-After": "7200"})])
     requests = []
 
     def serve(request):
         requests.append(request)
-        assert str(request.url) == model_pricing.URL and not request.content
+        assert str(request.url) == "https://api.opensecura.ai/v1/pricing/models" and not request.content
         assert "Authorization" not in request.headers and "Cookie" not in request.headers
         return next(replies)
 
@@ -1690,13 +1696,213 @@ def test_codex_catalog_refresh_and_offline_costs(tmp_path, monkeypatch):
         telemetry.close()
 
 
-def test_missing_prices_follow_current_catalog_per_request_through_compaction(tmp_path, clock, monkeypatch):
+def test_sensor_uses_pinned_litellm_prices_only_on_mirror_401(tmp_path, monkeypatch):
+    from openaidr.sensor import model_pricing
+
+    cfg = config(tmp_path)
+    when = datetime.now(timezone.utc) - timedelta(minutes=2)
+    model = "gpt-new-astra"
+    row = dict(mode="chat", litellm_provider="openai", input_cost_per_token=8e-6,
+               output_cost_per_token=40e-6, input_cost_per_token_priority=16e-6,
+               cache_read_input_token_cost_priority=.8e-6, output_cost_per_token_priority=80e-6)
+    revision = "a" * 40
+    commit = {"sha": revision, "commit": {"committer": {"date": when.isoformat()}}}
+    mirror = "https://api.opensecura.ai/v1/pricing/models"
+    feed = "model_prices_and_context_window.json"
+    commits = f"https://api.github.com/repos/BerriAI/litellm/commits?path={feed}&sha=main&per_page=1"
+    raw = f"https://raw.githubusercontent.com/BerriAI/litellm/{revision}/{feed}"
+    replies = iter([
+        (mirror, httpx.Response(200, json=mirrored_feed({"old": row}, when - timedelta(hours=1)),
+                                headers={"etag": '"mirror"'})),
+        (mirror, httpx.Response(401)),
+        (commits, httpx.Response(200, json=[commit])),
+        (raw, httpx.Response(200, json={model: row}, headers={"etag": '"raw"'})),
+        (mirror, httpx.Response(403)),
+        (mirror, httpx.Response(401)),
+        (commits, httpx.Response(200, json=[{**commit, "sha": "../main"}])),
+        (mirror, httpx.Response(401)),
+        (commits, httpx.Response(200, json=[{**commit, "sha": "b" * 40}])),
+        (raw.replace(revision, "b" * 40), httpx.Response(200, json={"error": "invalid"})),
+        (mirror, httpx.Response(200, json=mirrored_feed({model: row}, when), headers={"etag": '"back"'})),
+    ])
+
+    def serve(request):
+        url, response = next(replies)
+        assert request.method == "GET" and str(request.url) == url and not request.content
+        assert "authorization" not in request.headers and "cookie" not in request.headers
+        expected = catalog.etag if url == mirror else ""
+        assert request.headers.get("if-none-match", "") == expected
+        return response
+
+    telemetry = Telemetry(cfg)
+    monkeypatch.setattr(model_pricing.network_proxy, "transport_options",
+                        lambda config, verify: {"transport": httpx.MockTransport(serve)})
+    try:
+        catalog = telemetry.queue.pricing
+        catalog.refresh()
+        for ident, delta in (("early", -1), ("eligible", 1)):
+            item = event(ident, model=model, service_tier="priority", cached_token_count=900)
+            telemetry.accept("logs", body(when + timedelta(seconds=delta), item), "application/json")
+        assert read(cfg, 1)["summary"]["priced_calls"] == 0
+        catalog.refresh()
+        summary = read(cfg, 1)["summary"]
+        assert (summary["calls"], summary["priced_calls"], summary["estimated_calls"]) == (2, 1, 1)
+        assert summary["cost_usd"] == pytest.approx(.01832)
+        offline = model_pricing.Catalog(cfg)
+        assert offline.revision == revision and not offline.etag
+        assert float(offline.quote(model, "", (1, 0, 0, 0), {}, when)) == 8e-6
+        assert float(offline.quote("old", "", (1, 0, 0, 0), {}, when - timedelta(hours=1))) == 8e-6
+        cached = catalog.path.read_bytes()
+        with pytest.raises(httpx.HTTPStatusError):
+            catalog.refresh()
+        with pytest.raises(ValueError, match="revision"):
+            catalog.refresh()
+        with pytest.raises(ValueError):
+            catalog.refresh()
+        assert catalog.path.read_bytes() == cached
+        catalog.refresh()
+        assert catalog.etag == '"back"' and catalog.revision == "f" * 40
+    finally:
+        telemetry.close()
+
+
+def test_litellm_fallback_preserves_pre_mirror_display_estimates(tmp_path, monkeypatch):
+    from openaidr.sensor import model_pricing
+
+    cfg = config(tmp_path)
+    when = datetime.now(timezone.utc) - timedelta(hours=1)
+    checked = when.timestamp() - 60
+    row = dict(input_cost_per_token=.001, output_cost_per_token=.002)
+    queue = ExportQueue(Path(cfg["data_dir"]) / "telemetry.sqlite3", usage_scope=usage.identity(cfg))
+    catalog = model_pricing.Catalog(cfg)
+    catalog.path.write_text(json.dumps(dict(checked=checked, etag='"legacy"', models={"old": [checked, row]},
+                                            other_models={"other": row})))
+    try:
+        for model in ("old", "other", "new"):
+            queue.confirm(queue.append("logs", body(when, event(model, model=model)), "application/json", 1))
+        with queue.db:
+            usage._compact(queue.db, time.time(), 10)
+        before = read(cfg)["summary"]
+        assert before["estimated_calls"] == 2
+        commit = {"sha": "c" * 40, "commit": {"committer": {"date": (when + timedelta(seconds=1)).isoformat()}}}
+        feed = {"new": dict(row, mode="chat", litellm_provider="openai")}
+        replies = iter([httpx.Response(401), httpx.Response(200, json=[commit]), httpx.Response(200, json=feed),
+                        httpx.Response(401), httpx.Response(200, json=[commit])])
+        monkeypatch.setattr(model_pricing.network_proxy, "transport_options",
+                            lambda *_: {"transport": httpx.MockTransport(lambda _: next(replies))})
+        catalog.refresh()
+        catalog.refresh()
+        assert read(cfg)["summary"] == before
+    finally:
+        queue.close()
+
+
+def test_litellm_refresh_keeps_unchanged_rates_between_commits(tmp_path, clock, monkeypatch):
+    from openaidr.sensor import model_pricing, usage_estimates
+
+    cfg = config(tmp_path)
+    clock.current = datetime.now(timezone.utc) - timedelta(days=1)
+    monkeypatch.setattr(model_pricing, "datetime", clock)
+    row = dict(mode="chat", litellm_provider="openai", input_cost_per_token=.001, output_cost_per_token=.002)
+    feed = {"stable": row, "changing": row, "other": dict(row, litellm_provider="anthropic")}
+    revision = "a" * 40
+
+    def serve(request):
+        if request.url.host == "api.opensecura.ai":
+            return httpx.Response(401)
+        if request.url.host == "api.github.com":
+            stamp = (clock.current - timedelta(minutes=5)).isoformat()
+            return httpx.Response(200, json=[{"sha": revision, "commit": {"committer": {"date": stamp}}}])
+        return httpx.Response(200, json=feed)
+
+    monkeypatch.setattr(model_pricing.network_proxy, "transport_options",
+                        lambda *_: {"transport": httpx.MockTransport(serve)})
+    catalog = model_pricing.Catalog(cfg)
+    catalog.refresh()
+    between = clock.current + timedelta(hours=1)
+    clock.current += timedelta(hours=23)
+    revision = "b" * 40
+    feed["changing"] = dict(row, input_cost_per_token=.003)
+    catalog.refresh()
+    quote = usage_estimates.historical_quote(model_pricing.Catalog(cfg))
+    for model in ("stable", "other"):
+        assert quote(model, "codex", between.timestamp(), "default", 0, 1, 0, 0, "", 0)[0] == .001
+    assert catalog.quote("changing", "", (1, 0, 0, 0), {}, between) is NotImplemented
+    assert float(catalog.quote("changing", "", (1, 0, 0, 0), {}, clock.current)) == .003
+
+
+def test_catalog_rollback_keeps_older_rates_and_gaps_offline(tmp_path, monkeypatch):
+    from openaidr.sensor import model_pricing
+
+    cfg = config(tmp_path)
+    now = datetime.now(timezone.utc) - timedelta(minutes=1)
+
+    def feed(revision, hours, rate):
+        row = dict(mode="chat", litellm_provider="openai", input_cost_per_token=rate, output_cost_per_token=rate)
+        data = mirrored_feed({"test": row, "other": dict(row, litellm_provider="anthropic")}, now - timedelta(hours=hours))
+        return dict(data, upstream_commit=revision * 40)
+
+    first, second, third = feed("a", 3, .01), feed("b", 2, .02), feed("c", 1, .03)
+    responses = iter([first, second, third, second])
+    monkeypatch.setattr(model_pricing.network_proxy, "transport_options", lambda *_: {
+        "transport": httpx.MockTransport(lambda _: httpx.Response(200, json=next(responses)))})
+    catalog = model_pricing.Catalog(cfg)
+    for _ in range(4):
+        catalog.refresh()
+
+    restored = model_pricing.Catalog(cfg)
+    assert restored.revision == second["upstream_commit"]
+    for source, model in ((restored.history, "test"), (restored.other_history, "other")):
+        assert [interval[3] for interval in source[model]] == [first["upstream_commit"]]
+    assert float(restored.quote("test", "", (1, 0, 0, 0), {}, now - timedelta(hours=3))) == .01
+    assert restored.quote("test", "", (1, 0, 0, 0), {}, now - timedelta(minutes=150)) is NotImplemented
+    assert float(restored.quote("test", "", (1, 0, 0, 0), {}, now)) == .02
+
+
+def test_catalog_bounds_history_and_restores_latest_rates_offline(tmp_path, monkeypatch):
+    from openaidr.sensor import model_pricing
+
+    cfg = config(tmp_path)
+    when = datetime.now(timezone.utc) - timedelta(minutes=2)
+    models = {f"model-{i}": {"mode": "chat", "litellm_provider": "openai", "input_cost_per_token": .01,
+                             "output_cost_per_token": .02} for i in range(20)}
+    reply = mirrored_feed(models, when)
+    first = json.loads(json.dumps(reply))
+    def options(*_):
+        return {"transport": httpx.MockTransport(lambda _: httpx.Response(
+            200, json=reply, headers={"etag": reply["upstream_commit"]}))}
+    monkeypatch.setattr(model_pricing.network_proxy, "transport_options", options)
+    catalog = model_pricing.Catalog(cfg)
+    catalog.refresh()
+    limit = catalog.path.stat().st_size + 250
+    monkeypatch.setattr(model_pricing, "MAX_BYTES", limit)
+    when += timedelta(minutes=1)
+    for row in models.values():
+        row["input_cost_per_token"] = .03
+    reply = {**mirrored_feed(models, when), "upstream_commit": "b" * 40}
+    catalog.refresh()
+    assert catalog.path.stat().st_size <= limit
+    restored = model_pricing.Catalog(cfg)
+    assert restored.rows == catalog.rows and len(restored.rows) == 20
+    assert set(restored.history) == set(json.loads(catalog.path.read_bytes())["history"])
+    assert len(restored.history) < 20
+    assert float(restored.quote("model-0", "", (1, 0, 0, 0), {}, when)) == .03
+    from test_telemetry_dashboard import concurrent_catalog_rollback
+    rollback = concurrent_catalog_rollback(first, reply, lambda: model_pricing.Catalog(cfg).refresh())
+    monkeypatch.setattr(model_pricing.network_proxy, "transport_options", lambda *_: {"transport": rollback})
+    restored.refresh()
+    assert restored.revision == first["upstream_commit"]
+    assert float(restored.quote("model-0", "", (1, 0, 0, 0), {}, when)) == .01
+
+
+def test_missing_prices_respect_catalog_effective_dates_through_compaction(tmp_path, clock, monkeypatch):
     from openaidr.sensor import model_pricing
 
     cfg = config(tmp_path)
     queue = ExportQueue(Path(cfg["data_dir"]) / "telemetry.sqlite3", usage_scope=usage.identity(cfg))
     reader = usage.UsageReader()
     model = "exact-model"
+    clock.current = datetime.now(timezone.utc)
     when = clock.current - timedelta(days=2)
     rates = dict(input_cost_per_token=.001, output_cost_per_token=.002,
                  input_cost_per_token_priority=.003, output_cost_per_token_priority=.004,
@@ -1707,7 +1913,8 @@ def test_missing_prices_follow_current_catalog_per_request_through_compaction(tm
 
     def serve(request):
         requests.append(request)
-        return httpx.Response(200, json=feed, headers={"ETag": '"new"'})
+        effective = when if len(requests) == 1 else when + timedelta(seconds=1)
+        return httpx.Response(200, json=mirrored_feed(feed, effective), headers={"ETag": '"new"'})
 
     monkeypatch.setattr(model_pricing.network_proxy, "transport_options",
                         lambda config, verify: {"transport": httpx.MockTransport(serve)})
@@ -1715,9 +1922,12 @@ def test_missing_prices_follow_current_catalog_per_request_through_compaction(tm
         for ident, attrs in (("short", {}), ("priority", {"service_tier": "priority"}),
                              ("long", {"input_token_count": 1500}), ("reported", {"cost_usd": .25}),
                              ("free", {"cost_usd": 0}), ("absent", {"model": "another-model"}),
-                             ("unsupported", {"service_tier": "custom"})):
+                             ("unsupported", {"service_tier": "custom"}),
+                             ("legacy-missing-tier", {"service_tier": "fast", "output_token_count": 201})):
             packet = body(when, event(ident, **{"model": model, **attrs}))
             queue.confirm(queue.append("logs", packet, "application/json", 1))
+        with queue.db:
+            queue.db.execute("DELETE FROM usage_price_inputs WHERE outgoing=201")
         assert usage.overview(cfg, 30, reader)["summary"]["priced_calls"] == 2
         # Earlier installations have only direct OpenAI rates and their old ETag.
         checked = time.time() - 60
@@ -1728,7 +1938,7 @@ def test_missing_prices_follow_current_catalog_per_request_through_compaction(tm
         assert "If-None-Match" not in requests[0].headers
         report = usage.overview(cfg, 30, reader)
         summary = report["summary"]
-        assert (summary["calls"], summary["priced_calls"], summary["estimated_calls"]) == (7, 5, 3)
+        assert (summary["calls"], summary["priced_calls"], summary["estimated_calls"]) == (8, 5, 3)
         assert summary["cost_usd"] == pytest.approx(1.4 + 3.8 + 19 + .25)
         # A reported zero arriving after the first read replaces the estimate.
         queue.confirm(queue.append("logs", body(when, event("short", model=model, cost_usd=0)),
@@ -1743,8 +1953,8 @@ def test_missing_prices_follow_current_catalog_per_request_through_compaction(tm
         cache.refresh()
         after = usage.overview(cfg, 30, reader)
         assert after == read(cfg)
-        assert after["summary"]["cost_usd"] == pytest.approx(5.8 + 19 + .25)
-        assert (after["summary"]["calls"], after["summary"]["tokens"]) == (7, summary["tokens"])
+        assert after == before  # Earlier witnessed rates still price these late calls.
+        assert (after["summary"]["calls"], after["summary"]["tokens"]) == (8, summary["tokens"])
         assert queue.db.execute("SELECT sum(priced_calls) FROM usage_rollups").fetchone()[0] == 3
     finally:
         reader.close()
@@ -1782,6 +1992,13 @@ def test_estimates_for_recovered_claude_history_with_and_without_original_write_
         older = usage.overview(cfg, 30, reader)["summary"]
         assert older["cost_usd"] == pytest.approx(30 * .005 + 30 * .01 + 100 * .001)
         assert older["estimated_calls"] == 1 and older["tokens"] == 160
+        # A first-party quote needs the original split between ordinary input
+        # and cache writes, even when the receipt still has its service tier.
+        cached.update(upstream_commit="c" * 40, published_at=cached["checked"],
+                      other_effective={"claude-current": when.timestamp()})
+        cache.write_text(json.dumps(cached))
+        covered = usage.overview(cfg, 30, reader)["summary"]
+        assert covered.get("estimated_calls", 0) == 0 and covered["tokens"] == 160
     finally:
         reader.close()
         telemetry.close()

@@ -15,7 +15,7 @@ from stat import S_ISREG
 
 from pydantic_core import SchemaValidator, core_schema
 
-from openaidr.core.agent_usage import text, token, usage as measure
+from openaidr.core.agent_usage import codex_cost, text, token, usage as measure
 from openaidr.core.hook_estimates import price
 from openaidr.core.reasoning import reasoning_effort
 from . import hooks, usage
@@ -26,6 +26,12 @@ DOCUMENT_LIMIT = 32 << 20
 BATCH_SIZE = 1000
 # Advance when import parsing or prices change so retained history is revisited.
 IMPORT_VERSION = 1
+# Codex tier recovery needs to replay Codex without rescanning other agents.
+CODEX_IMPORT_REVISION = 1
+
+
+def import_version(application):
+    return IMPORT_VERSION + (CODEX_IMPORT_REVISION if application == "codex" else 0)
 
 
 def fields(names, **nested):
@@ -43,7 +49,8 @@ GEMINI_RECORD = fields(("type", "timestamp", "id", "model", "tokens"))
 READERS = {
     "codex": SchemaValidator(fields(("type", "timestamp"), payload=fields(
         ("type", "id", "timestamp", "forked_from_id", "model", "service_tier", "turn_id", "info",
-         "response_id", "thread_id", "usage", "thread_token_usage", *EFFORT_FIELDS)))),
+         "response_id", "thread_id", "usage", "thread_token_usage", *EFFORT_FIELDS),
+        thread_settings=fields(("service_tier",))))),
     "claude_code": SchemaValidator(fields(("type", "timestamp", "requestId", *EFFORT_FIELDS),
         message=fields(("id", "model", "usage")))),
     "gemini": SchemaValidator(GEMINI_RECORD),
@@ -161,21 +168,49 @@ def codex_counts(value):
     return counts if all(count is not None for count in counts.values()) else None
 
 
-def codex(record, state, catalog=None):
+def codex_settings(kind, payload, state):
+    if kind == "session_meta":
+        if thread := text(payload, "id"):
+            # Forks can replay the parent's session_meta after their own header.
+            state.setdefault("settings_thread", thread)
+        return True
+    if kind == "event_msg" and payload.get("type") == "thread_settings_applied":
+        settings = payload.get("thread_settings")
+        thread = text(payload, "thread_id")
+        owner = state.get("settings_thread")
+        if isinstance(settings, dict) and (not thread or not owner or thread == owner):
+            state["tier"] = state["thread_tier"] = text(settings, "service_tier")
+        return True
+    if kind == "turn_context":
+        tier = text(payload, "service_tier")
+        state.update(turn=text(payload, "turn_id"), model=text(payload, "model"),
+                     effort=reasoning_effort(payload), turn_tier=tier,
+                     tier=tier or state.get("thread_tier", ""))
+        return True
+    return False
+
+
+def remember_previous_codex_quote(item, turn_tier, catalog):
+    if item is None or item["usage"]["cost"] is None or item["attributes"]["service_tier"] == turn_tier:
+        return
+    counts = item["usage"]
+    inputs = tuple(counts[key] for key in ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens"))
+    previous = codex_cost(item["model"], {"service_tier": turn_tier}, inputs, item["time"], catalog)
+    if previous is not None:
+        item["previous_cost"] = float(previous)
+
+
+def codex(record, state, catalog=None, *, replay=False):
     payload = record.get("payload")
     if not isinstance(payload, dict):
         return None
-    if record.get("type") == "session_meta":
+    kind = record.get("type")
+    if kind == "session_meta":
         state["session"] = text(payload, "id")
         state["forked_at"] = timestamp(payload.get("timestamp")) if payload.get("forked_from_id") else None
+    if codex_settings(kind, payload, state):
         return None
-    if record.get("type") == "turn_context":
-        state["model"] = text(payload, "model")
-        state["effort"] = reasoning_effort(payload)
-        state["tier"] = text(payload, "service_tier")
-        state["turn"] = text(payload, "turn_id")
-        return None
-    if record.get("type") != "event_msg" or payload.get("type") != "token_count":
+    if kind != "event_msg" or payload.get("type") != "token_count":
         return None
     info = payload.get("info")
     when = timestamp(record.get("timestamp"))
@@ -200,7 +235,10 @@ def codex(record, state, catalog=None):
     if not ident:
         return None
     attrs = dict(counts, model=state.get("model", ""), service_tier=state.get("tier", ""))
-    return event("codex", [ident, record["timestamp"], total], when, attrs, state.get("effort"), catalog)
+    item = event("codex", [ident, record["timestamp"], total], when, attrs, state.get("effort"), catalog)
+    if replay:
+        remember_previous_codex_quote(item, state.get("turn_tier", ""), catalog)
+    return item
 
 
 def gemini(record):
@@ -367,33 +405,51 @@ def metadata(item):
 def staged_events(rows):
     for key, application, when, model, effort, tokens, cached, incoming, outgoing, cost, *pricing in rows:
         # Previously saved request-link checkpoints contain only the first ten fields.
-        written, tier, hour_writes = pricing or (0, "", 0)
-        yield dict(key=key, name=application + ".api_request", time=datetime.fromtimestamp(when, timezone.utc),
+        written, tier, hour_writes = pricing[:3] or (0, "", 0)
+        item = dict(key=key, name=application + ".api_request", time=datetime.fromtimestamp(when, timezone.utc),
                    model=model, reasoning_effort=effort, attributes={"service_tier": tier, "hour_writes": hour_writes},
                    usage=dict(tokens=tokens, cache_read_tokens=cached, input_tokens=incoming - written,
                               cache_write_tokens=written, output_tokens=outgoing, cost=cost))
+        if not pricing:
+            item.pop("attributes")  # Legacy checkpoints retained only combined input tokens.
+        if len(pricing) == 4 and pricing[3] is not None and pricing[3] != cost:
+            item["previous_cost"] = pricing[3]
+        yield item
+
+
+def create_stage(db):
+    db.execute("""CREATE TABLE history (
+        event_key TEXT PRIMARY KEY, application TEXT, happened_at REAL,
+        model TEXT, effort TEXT, tokens INTEGER, cached INTEGER, incoming INTEGER,
+        outgoing INTEGER, cost REAL, written INTEGER, tier TEXT, hour_writes INTEGER, previous_cost REAL)""")
 
 
 def stage(db, events):
-    db.executemany("""INSERT INTO history VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+    rows = []
+    for item in events:
+        row = metadata(item)
+        attrs = item.get("attributes", {})
+        rows.append((*row, item["usage"]["cache_write_tokens"], text(attrs, "service_tier"),
+                     attrs.get("hour_writes", 0), item.get("previous_cost", row[-1])))
+    db.executemany("""INSERT INTO history VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(event_key) DO UPDATE SET
             application=excluded.application,happened_at=excluded.happened_at,
             model=excluded.model,effort=excluded.effort,tokens=excluded.tokens,
             cached=excluded.cached,incoming=excluded.incoming,outgoing=excluded.outgoing,cost=excluded.cost,
-            written=excluded.written,tier=excluded.tier,hour_writes=excluded.hour_writes
+            written=excluded.written,tier=excluded.tier,hour_writes=excluded.hour_writes,
+            previous_cost=excluded.previous_cost
         WHERE excluded.tokens>tokens OR (cost IS NULL AND excluded.cost IS NOT NULL
             AND happened_at=excluded.happened_at AND model=excluded.model AND effort=excluded.effort
             AND tokens=excluded.tokens AND cached=excluded.cached
             AND incoming=excluded.incoming AND outgoing=excluded.outgoing)""",
-        ((*metadata(item), item["usage"]["cache_write_tokens"], text(item.get("attributes", {}), "service_tier"),
-          item.get("attributes", {}).get("hour_writes", 0)) for item in events))
+        rows)
 
 
 def history_once(config, queue, stop, paused=lambda: False):
     if not (config.get("telemetry") or {}).get("enabled", True) or stop.is_set() or paused():
         return False
     fingerprints = {application: hashlib.sha256(json.dumps(
-        [IMPORT_VERSION, *map(str, roots(config, application))]).encode()).hexdigest()
+        [import_version(application), *map(str, roots(config, application))]).encode()).hexdigest()
         for application in ("codex", "claude_code", "gemini")}
     with queue.lock, queue.db:
         first = queue.db.execute("SELECT scope,started_at FROM usage_history ORDER BY rowid LIMIT 1").fetchone()
@@ -431,10 +487,7 @@ def history_once(config, queue, stop, paused=lambda: False):
     # A private temporary database bounds memory and retains only accounting
     # fields. It is deleted on close, including cancellation and failed scans.
     with closing(sqlite3.connect("")) as history:
-        history.execute("""CREATE TABLE history (
-            event_key TEXT PRIMARY KEY, application TEXT, happened_at REAL,
-            model TEXT, effort TEXT, tokens INTEGER, cached INTEGER,
-            incoming INTEGER, outgoing INTEGER, cost REAL, written INTEGER, tier TEXT, hour_writes INTEGER)""")
+        create_stage(history)
 
         def flush(application, batch):
             stage(history, batch)
@@ -460,7 +513,10 @@ def history_once(config, queue, stop, paused=lambda: False):
                     # Codex cumulative counters and fork metadata need source
                     # order. Defer old writes instead of reversing that input.
                     for record in records(path, stop, paused, application):
-                        item = codex(record, state, queue.pricing) if application == "codex" else gemini(record) if application == "gemini" else claude(record)
+                        if application == "codex":
+                            item = codex(record, state, queue.pricing, replay=True)
+                        else:
+                            item = gemini(record) if application == "gemini" else claude(record)
                         if item and since <= item["time"].timestamp() < cutoff:
                             batch.append(item)
                         if len(batch) >= BATCH_SIZE:
@@ -476,6 +532,12 @@ def history_once(config, queue, stop, paused=lambda: False):
             flush(application, batch)
             if complete:
                 completed.append(application)
+
+        if "codex" in completed:
+            from . import codex_history_pricing
+
+            if not codex_history_pricing.replay(queue, history, stop, paused):
+                return False
 
         cursor = history.execute("SELECT * FROM history ORDER BY happened_at DESC,event_key")
         while rows := cursor.fetchmany(BATCH_SIZE):
@@ -521,9 +583,7 @@ def request_record(record, application, state, cutoff, sensor_id="", catalog=Non
         if not isinstance(payload, dict):
             return None, None, 0, 0
         kind = record.get("type")
-        if kind == "turn_context":
-            state.update(turn=text(payload, "turn_id"), model=text(payload, "model"),
-                         effort=reasoning_effort(payload), tier=text(payload, "service_tier"))
+        if codex_settings(kind, payload, state):
             return None, None, 0, 0
         if kind != "token_usage_record":
             return None, None, 0, 0
@@ -539,6 +599,8 @@ def request_record(record, application, state, cutoff, sensor_id="", catalog=Non
             item = event(application, ident, when, dict(counts, model=state.get("model", "") if same_turn else "",
                          service_tier=state.get("tier", "") if same_turn else ""),
                          state.get("effort") if same_turn else None, catalog)
+            if same_turn:
+                remember_previous_codex_quote(item, state.get("turn_tier", ""), catalog)
     # This is the existing core.agent_usage.extract identity for both providers.
     key = hashlib.sha256(json.dumps((application, ident)).encode()).hexdigest()
     if item is not None:
@@ -644,9 +706,7 @@ def requests_once(config, queue, stop, paused=lambda: False):
         allowed = {app: usage_recovery.allowed(queue.db, app) for app in generations}
     plans, sources, current_roots = {}, {}, {}
     with closing(sqlite3.connect("")) as staged:
-        staged.execute("""CREATE TABLE history (event_key TEXT PRIMARY KEY, application TEXT,
-            happened_at REAL,model TEXT,effort TEXT,tokens INTEGER,cached INTEGER,incoming INTEGER,
-            outgoing INTEGER,cost REAL,written INTEGER,tier TEXT,hour_writes INTEGER)""")
+        create_stage(staged)
         staged.execute("CREATE TABLE proof (application TEXT,event_key TEXT,PRIMARY KEY(application,event_key))")
         staged.execute("CREATE TABLE aliases (application TEXT,event_key TEXT,legacy_key TEXT,accounting TEXT,tier TEXT,partial INTEGER,PRIMARY KEY(event_key,legacy_key))")
 
@@ -739,7 +799,7 @@ def requests_once(config, queue, stop, paused=lambda: False):
                 state["pending"] = [entry for entry in state["pending"] if entry["event"][2] >= since]
             return dict(application=app, path=str(path), device=stat.st_dev, inode=stat.st_ino,
                         size=stat.st_size, mtime_ns=stat.st_mtime_ns, offset=offset, anchor=anchor,
-                        state=json.dumps(state, default=lambda value: value.isoformat()), generation=generations[app], version=IMPORT_VERSION, blocked=0,
+                        state=json.dumps(state, default=lambda value: value.isoformat()), generation=generations[app], version=import_version(app), blocked=0,
                         invalid=invalid, unsupported=unsupported, inaccessible=0, scanned_at=now)
 
         try:
@@ -809,7 +869,7 @@ def requests_once(config, queue, stop, paused=lambda: False):
                                 same = previous and (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns) == (
                                     previous["device"], previous["inode"], previous["size"], previous["mtime_ns"])
                                 replay = previous and (previous["blocked"] or previous["generation"] != generations[app])
-                                revised = previous and previous["version"] != IMPORT_VERSION
+                                revised = previous and previous["version"] != import_version(app)
                                 newly_blocked = previous and not previous["blocked"] and not allowed[app]
                                 if same and not previous["inaccessible"] and not revised and not newly_blocked and not (replay and allowed[app]):
                                     if replay or not allowed[app]:
@@ -822,7 +882,7 @@ def requests_once(config, queue, stop, paused=lambda: False):
                                 raise
                             except OSError:
                                 plans[key] = {**(previous or dict(application=app, path=str(path), device=0, inode=0,
-                                    size=0, mtime_ns=0, offset=0, anchor="", state="{}", generation=generations[app], version=IMPORT_VERSION,
+                                    size=0, mtime_ns=0, offset=0, anchor="", state="{}", generation=generations[app], version=import_version(app),
                                     blocked=0, invalid=0, unsupported=0, scanned_at=now)), "inaccessible": 1}
                 for key, previous in saved.items():
                     if key[0] == app and key not in seen and under_roots(key[1], tuple(app_roots)):
