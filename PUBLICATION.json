@@ -418,6 +418,30 @@
         "apps/dashboard/package.json",
         "pnpm-lock.yaml"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "c1b7e49adf1730f2d67b82dbf09def170973e79e",
+      "source_base_commit": "dcf192392884f3c3985823eebb045b507d097997",
+      "target_base_commit": "361b57f395f65088c0b284e3120ee4c2da739398",
+      "paths": [
+        "apps/dashboard/src/components/agent-costs.tsx",
+        "apps/dashboard/src/components/chart-readout.tsx",
+        "apps/dashboard/src/lib/navigation.ts",
+        "apps/dashboard/tests/agent-costs.spec.ts",
+        "apps/dashboard/tests/fixtures/agent-costs-server.py",
+        "apps/dashboard/tests/navigation-layout.spec.ts",
+        "apps/desktop/src-tauri/src/main.rs",
+        "docs/guide.md",
+        "src/openaidr/sensor/bridge.py",
+        "src/openaidr/sensor/workspace_usage.py",
+        "src/openaidr/server/agent_cost_summaries.py",
+        "src/openaidr/server/app.py",
+        "src/openaidr/server/device_cost_report.py",
+        "src/openaidr/server/permissions.py",
+        "tests/test_agent_cost_summaries.py",
+        "tests/test_desktop_usage.py"
+      ]
     }
   ]
 }

@@ -165,7 +165,7 @@ export const navigation = [
       {
         path: "/costs/agents",
         title: "AI Agent Costs",
-        description: "Track AI spend over time and by user, model, project, activity, and reasoning effort.",
+        description: "Rolling cost estimates for agent requests reported to this workspace. Select a device to see its reported usage.",
         icon: CircleDollarSign,
       },
       {

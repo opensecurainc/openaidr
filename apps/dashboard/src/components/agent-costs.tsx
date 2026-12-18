@@ -44,7 +44,7 @@ import {
 import { number } from "@/lib/api";
 import { costTick, money } from "@/lib/cost";
 import { displayModel } from "@/lib/display";
-import { useResource } from "@/lib/use-resource";
+import { usePagedResource, useResource } from "@/lib/use-resource";
 
 type Totals = {
   cost_usd: number | null;
@@ -56,6 +56,7 @@ type Totals = {
   demo_calls: number;
   tokens: number;
 };
+type ReportCounts = Pick<Totals, "cost_usd" | "tokens" | "calls" | "priced_calls" | "unpriced_calls">;
 type Row = Totals & { name: string };
 type Sample = Totals & { time: string };
 type UserSeries = Totals & { name: string | null; series: Sample[] };
@@ -84,6 +85,7 @@ type CostData = {
   price_date: string;
   price_dates?: string[];
   bucket_seconds: number;
+  time_zone?: string;
   summary: Totals;
   series: Sample[];
   user_series?: UserSeries[];
@@ -382,7 +384,7 @@ function DimensionFilter({
   );
   const choices = truncated && debounced ? matches.data?.items || [] : options;
   return (
-    <div className="w-36 max-w-full space-y-1">
+    <div className="w-32 max-w-full @7xl/agent-costs:w-36 space-y-1">
       {truncated && (
         <Input
           value={search}
@@ -445,7 +447,8 @@ function CostChart({
   stale,
   loading,
 }: {
-  data: CostData;
+  data: {summary:ReportCounts; series:(ReportCounts & {time:string})[]; user_series?:UserSeries[];
+    pagination?:{user:{total:number}}; bucket_seconds:number; time_zone?:string};
   stale: boolean;
   loading: boolean;
 }) {
@@ -457,9 +460,9 @@ function CostChart({
     ? users
     : [{ ...data.summary, name: null, series: data.series }];
   const otherCount =
-    data.pagination.user.total -
+    (data.pagination?.user.total ?? 0) -
     users.filter((user) => user.name !== null).length;
-  const userLabel = (user: UserSeries) =>
+  const userLabel = (user: {name:string|null}) =>
     user.name ?? `Other users (${number(otherCount)})`;
   const colors = entries.map(
     (_, index) =>
@@ -483,8 +486,15 @@ function CostChart({
     0.01,
   );
   const daily = data.bucket_seconds === 86400;
-  const zoneLabel = daily ? "UTC" : label;
-  const timeLabel = (value: number) => chartTimeTick(value, daily);
+  const bucketZone = data.time_zone ?? "UTC";
+  const zoneLabel = daily ? bucketZone : label;
+  const dayTick = new Intl.DateTimeFormat("en-US", {
+    timeZone: bucketZone, month: "short", day: "numeric",
+  });
+  const dayTimestamp = new Intl.DateTimeFormat("en-US", {
+    timeZone: bucketZone, month: "short", day: "numeric", year: "numeric", timeZoneName: "short",
+  });
+  const timeLabel = (value: number) => daily ? dayTick.format(value) : chartTimeTick(value);
   const timeTicks = [...new Set(
     [series[0], series[Math.floor(series.length / 2)], series.at(-1)]
       .filter((sample) => sample !== undefined)
@@ -510,7 +520,7 @@ function CostChart({
               <span role="status">
                 {selectedUser
                   ? `${userLabel(selectedUser)} only`
-                  : `${number(data.pagination.user.total)} users`}
+                  : `${number((data.pagination?.user.total ?? 0))} users`}
               </span>
             </div>
           )}
@@ -562,6 +572,7 @@ function CostChart({
                     start={timeTicks[0]}
                     end={timeTicks.at(-1)!}
                     daily={daily}
+                    format={timeLabel}
                   />
                 }
                 tickLine={false}
@@ -589,7 +600,7 @@ function CostChart({
                     | undefined;
                   return active && sample ? (
                     <ChartReadout
-                      timestamp={chartTimestamp(sample.time, daily)}
+                      timestamp={daily ? dayTimestamp.format(new Date(sample.time)) : chartTimestamp(sample.time)}
                       rows={visible.map(({ user, index }) => ({
                         label: users.length ? userLabel(user) : "Estimated USD",
                         value: money(sample.users[index].cost_usd),
@@ -698,13 +709,99 @@ function CostChart({
   );
 }
 
+function CostTotals({ summary }: { summary:ReportCounts }) {
+  return (
+    <div className="grid grid-cols-2 gap-2 xl:grid-cols-4">
+      {[
+        {
+          title: summary.unpriced_calls
+            ? "Known estimated cost"
+            : "Estimated cost",
+          value: money(summary.cost_usd),
+          detail: "USD · API-equivalent usage",
+          exact: exactMoney(summary.cost_usd),
+        },
+        {
+          title: "Model calls",
+          value: number(summary.calls),
+          detail: "Per-request usage records",
+        },
+        {
+          title: "Reported tokens",
+          value: number(summary.tokens),
+          detail: "Input, output, and cache",
+        },
+        {
+          title: "Price coverage",
+          value: summary.calls
+            ? `${Math.round((summary.priced_calls / summary.calls) * 100)}%`
+            : "N/A",
+          detail: `${number(summary.priced_calls)} of ${number(summary.calls)} calls priced`,
+        },
+      ].map((stat) => (
+        <Card key={stat.title} className="min-w-0 gap-1 p-3">
+          <p className="text-xs text-muted-foreground">{stat.title}</p>
+          <p
+            className="figure number break-words text-display font-semibold"
+            title={stat.exact}
+          >
+            {stat.value}
+          </p>
+          <p className="text-xs text-muted-foreground">{stat.detail}</p>
+        </Card>
+      ))}
+    </div>
+  );
+}
+
+type DeviceReport = {
+  sensor_id:string; range:string; timezone:string; since:string; until:string; revision:string;
+  enrolled_at:string; model_count:number; pending_exports:number; summary:ReportCounts; series:(ReportCounts & {time:string})[];
+  by_model:(ReportCounts & {name:string})[]; by_reasoning_effort:(ReportCounts & {name:string})[];
+};
+
+function DeviceCosts({deviceId, range}: {deviceId:string; range:string}) {
+  const {dateTime,timeZone} = useTimeZone();
+  const params = new URLSearchParams({sensor_id:deviceId,range,time_zone:timeZone});
+  const resource = useResource<DeviceReport>(`costs/agents/device-report?${params}`, 60000);
+  const data = resource.data;
+  if (resource.error) return <ErrorState message={resource.error} onRetry={() => void resource.reload()} />;
+  if (!data || data.sensor_id !== deviceId || data.range !== range || data.timezone !== timeZone)
+    return <LoadingState label="Loading device costs…" />;
+  return <>
+    <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted-foreground">
+      <p title={`Report revision ${data.revision}`}>Reported by this device · {dateTime(data.since)} to {dateTime(data.until)}
+        {Date.parse(data.enrolled_at) > Date.parse(data.since) && ` · Joined ${dateTime(data.enrolled_at)}`}</p>
+      <Button size="sm" variant="outline" disabled={resource.loading} onClick={() => void resource.reload()}>Refresh</Button>
+    </div>
+    {data.pending_exports > 0 && <p role="status">Recent device usage is still processing.</p>}
+    <CostTotals summary={data.summary} />
+    <CostChart data={{summary:data.summary,series:data.series,bucket_seconds:range === "24h" ? 3600 : 86400,time_zone:data.timezone}}
+      stale={false} loading={resource.loading} />
+    <div className="grid min-w-0 gap-3 md:grid-cols-2">{(["model","reasoning_effort"] as const).map(dim =>
+      <PageSection title={labels[dim]} key={dim}
+        description={dim === "model" && data.model_count > data.by_model.length
+          ? `Top ${data.by_model.length} of ${number(data.model_count)} models by estimated cost` : undefined}>
+        <TableLayout><Table aria-label={`Device cost by ${singular[dim].toLowerCase()}`}><TableHeader><TableRow>
+          <TableHead>{singular[dim]}</TableHead><TableHead className="text-right">Cost</TableHead><TableHead className="text-right">Calls</TableHead>
+        </TableRow></TableHeader><TableBody>{data[`by_${dim}`].map(row =>
+          <TableRow key={row.name}><TableCell className="break-all">{displayDimension(dim,row.name)}</TableCell>
+            <TableCell className="text-right">{money(row.cost_usd)}</TableCell><TableCell className="text-right">{number(row.calls)}</TableCell></TableRow>
+        )}</TableBody></Table></TableLayout>
+      </PageSection>)}</div>
+  </>;
+}
+
 export function AgentCosts() {
   const { dateTime, timeZone } = useTimeZone();
   const { user } = useDashboard();
   const [range, setRange] = useState("30d");
+  const [deviceId, setDeviceId] = useState("");
+  const devices = usePagedResource<{id:string;hostname:string}>(user ? "costs/agents/devices" : null);
   const [filters, setFilters] = useState(emptyFilters);
   const [pages, setPages] = useState(initialPages);
   const query = new URLSearchParams({ range });
+  if (range !== "24h") query.set("time_zone", timeZone);
   dimensions.forEach((key) => {
     if (filters[key]) query.set(key, filters[key]);
     query.set(`${key}_offset`, String(pages[key].offset));
@@ -712,7 +809,7 @@ export function AgentCosts() {
     query.set(`${key}_order`, pages[key].order);
   });
   const resource = useResource<CostData>(
-    user ? `costs/agents/summary?${query}` : null,
+    user && !deviceId ? `costs/agents/summary?${query}` : null,
     30000,
     true,
     { sourceCard: "agent-costs" },
@@ -725,7 +822,7 @@ export function AgentCosts() {
     (!Number.isFinite(pendingAge) || pendingAge >= 60_000);
   const filtered = dimensions.some((key) => filters[key]);
   const hookEstimates = useResource<{ range: string; items: HookEstimate[] }>(
-    user && range !== "90d" && !filtered ? `costs/hook-estimates?range=${range}` : null,
+    user && !deviceId && range !== "90d" && !filtered ? `costs/hook-estimates?range=${range}` : null,
     30000, false, { sourceCard: "hook-estimates" },
   );
   const resetPages = () =>
@@ -766,7 +863,16 @@ export function AgentCosts() {
             </Button>
           ))}
         </div>
-        <div className="contents" aria-label="Cost filters">
+        <Select value={deviceId || "all"} onValueChange={value => setDeviceId(value === "all" ? "" : value)}>
+          <SelectTrigger className="max-w-64" aria-label="Device"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All devices</SelectItem>
+            {devices.items?.map(device => <SelectItem key={device.id} value={device.id}>{device.hostname || "Device"} · {device.id.slice(-8)}</SelectItem>)}
+          </SelectContent>
+        </Select>
+        {devices.nextCursor && <Button size="sm" variant="ghost" disabled={devices.loadingMore} onClick={devices.loadMore}>Load more devices</Button>}
+        {devices.error && <Button size="sm" variant="ghost" onClick={devices.reload}>Retry device list</Button>}
+        {!deviceId && <><div className="contents" aria-label="Cost filters">
           {dimensions.map((key) => (
             <DimensionFilter
               key={key}
@@ -788,7 +894,7 @@ export function AgentCosts() {
         <div className="ml-auto flex h-8 items-center gap-2">
           {resource.updated && (
             <span
-              className="text-xs text-muted-foreground"
+              className="hidden text-xs text-muted-foreground @7xl/agent-costs:inline"
               title={dateTime(resource.updated.toISOString())}
             >
               Updated{" "}
@@ -803,13 +909,16 @@ export function AgentCosts() {
             size="sm"
             variant="outline"
             disabled={resource.loading || hookEstimates.loading}
+            title={resource.updated ? `Updated ${dateTime(resource.updated.toISOString())}` : undefined}
             onClick={() => { void resource.reload(); void hookEstimates.reload(); }}
           >
             <RefreshCw aria-hidden="true" className="size-3.5" />
             Refresh
           </Button>
         </div>
+        </>}
       </div>
+      {deviceId ? <DeviceCosts key={deviceId} deviceId={deviceId} range={range} /> : <>
       <section aria-label="Hook estimates">
         <Card className="min-w-0 space-y-3 p-4">
           <h2 className="text-sm font-semibold">Hook estimates</h2>
@@ -875,46 +984,7 @@ export function AgentCosts() {
               Project attribution is updating. Project totals will update automatically.
             </p>
           )}
-          <div className="grid grid-cols-2 gap-2 xl:grid-cols-4">
-            {[
-              {
-                title: data.summary.unpriced_calls
-                  ? "Known estimated cost"
-                  : "Estimated cost",
-                value: money(data.summary.cost_usd),
-                detail: "USD · API-equivalent usage",
-                exact: exactMoney(data.summary.cost_usd),
-              },
-              {
-                title: "Model calls",
-                value: number(data.summary.calls),
-                detail: "Per-request usage records",
-              },
-              {
-                title: "Reported tokens",
-                value: number(data.summary.tokens),
-                detail: "Input, output, and cache",
-              },
-              {
-                title: "Price coverage",
-                value: data.summary.calls
-                  ? `${Math.round((data.summary.priced_calls / data.summary.calls) * 100)}%`
-                  : "N/A",
-                detail: `${number(data.summary.priced_calls)} of ${number(data.summary.calls)} calls priced`,
-              },
-            ].map((stat) => (
-              <Card key={stat.title} className="min-w-0 gap-1 p-3">
-                <p className="text-xs text-muted-foreground">{stat.title}</p>
-                <p
-                  className="figure number break-words text-display font-semibold"
-                  title={stat.exact}
-                >
-                  {stat.value}
-                </p>
-                <p className="text-xs text-muted-foreground">{stat.detail}</p>
-              </Card>
-            ))}
-          </div>
+          <CostTotals summary={data.summary} />
           {data.summary.unpriced_calls > 0 && (
             <p className="border-l-4 border-status-warning bg-status-warning/5 px-3 py-2 text-sm">
               {number(data.summary.unpriced_calls)} calls have no price
@@ -978,6 +1048,7 @@ export function AgentCosts() {
           </PageNotice>
         </>
       )}
+      </>}
     </div>
   );
 }

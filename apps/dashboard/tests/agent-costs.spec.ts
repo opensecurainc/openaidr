@@ -74,6 +74,110 @@ async function signIn(
   ).toBeVisible();
 }
 
+test("device scope displays its workspace report and restores the workspace filters", async ({page}) => {
+  await signIn(page);
+  const selector = page.getByRole("combobox", {name:"Device", exact:true});
+  await selector.click();
+  const response = page.waitForResponse(r => r.url().includes("/costs/agents/device-report?") && r.ok());
+  await page.getByRole("option", {name:/cost-test-device/}).click();
+  const report = await (await response).json();
+  expect(report.summary.calls).toBeGreaterThan(0);
+  const main = page.getByRole("main");
+  await expect(main.getByTitle(`Report revision ${report.revision}`)).toBeVisible();
+  await expect(main.getByText("Choose report time", {exact:true})).toHaveCount(0);
+  await expect(main.getByText(`${report.summary.priced_calls} of ${report.summary.calls} calls priced`)).toBeVisible();
+  await expect(main.getByLabel("Displayed chart cost")).toContainText(money(report.summary.cost_usd));
+  await expect(main.getByRole("table", {name:"Device cost by model"})).toBeVisible();
+  await expect(main.getByRole("region", {name:"Hook estimates"})).toHaveCount(0);
+  await selector.click();
+  await page.getByRole("option", {name:"All devices"}).click();
+  await expect(main.getByRole("table", {name:"Cost by model"})).toBeVisible();
+});
+
+test.describe("local daily cost grouping", () => {
+  test.use({ timezoneId: "America/Los_Angeles" });
+
+  test("switches daily grouping without losing filters, user selection, or totals", async ({ page }, info) => {
+    await signIn(page);
+    await page.getByRole("combobox", { name: "User filter", exact: true }).click();
+    await page.getByRole("option", { name: "Alice", exact: true }).click();
+    const chart = page.getByRole("region", { name: "Cost over time by user", exact: true });
+    const grouping = (zone: string, range: string) => page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname.endsWith("/costs/agents/summary") &&
+        url.searchParams.get("time_zone") === zone &&
+        url.searchParams.get("range") === range && url.searchParams.get("user") === "Alice";
+    });
+    for (const range of ["30d", "90d"]) {
+      await page.getByRole("button", { name: range, exact: true }).click();
+      await chart.getByRole("button", { name: "Show Alice only", exact: true }).click();
+      const localResponse = grouping("America/Los_Angeles", range);
+      await page.getByRole("radio", { name: "Local", exact: true }).check();
+      const local = await (await localResponse).json();
+      await expect(chart.getByText("Daily estimated spend in USD · America/Los_Angeles", { exact: true })).toBeVisible();
+      await expect(page.getByRole("combobox", { name: "User filter", exact: true })).toContainText("Alice");
+      await expect(chart.getByRole("button", { name: "All users", exact: true })).toHaveAttribute("aria-pressed", "false");
+      await expect(chart.getByLabel("Displayed chart cost")).toContainText(money(local.summary.cost_usd));
+      const firstDate = new Date(local.series[0].time).toLocaleDateString("en-US", {
+        timeZone: "America/Los_Angeles", month: "short", day: "numeric",
+      });
+      // Match the whole tick: "Nov 1" must not also match "Nov 16".
+      await expect(chart.locator(".recharts-cartesian-axis-tick-value").filter({ hasText: new RegExp(`^${firstDate}$`) })).toBeVisible();
+      await chart.getByRole("application").focus();
+      await page.keyboard.press("ArrowRight");
+      await expect(chart.locator(".recharts-tooltip-wrapper")).toContainText(/PST|PDT/);
+      await page.screenshot({ path: info.outputPath(`agent-costs-local-${range}.png`), fullPage: true });
+      if (range === "90d") {
+        await page.setViewportSize({ width: 320, height: 844 });
+        await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+        await expect(chart.getByText("Daily estimated spend in USD · America/Los_Angeles", { exact: true })).toBeVisible();
+        await page.setViewportSize({ width: 1440, height: 1080 });
+      }
+      const utcResponse = grouping("UTC", range);
+      await page.getByRole("radio", { name: "UTC", exact: true }).check();
+      const utc = await (await utcResponse).json();
+      await expect(chart.getByText("Daily estimated spend in USD · UTC", { exact: true })).toBeVisible();
+      await expect(chart.getByRole("button", { name: "All users", exact: true })).toHaveAttribute("aria-pressed", "false");
+      expect(local.summary).toEqual(utc.summary);
+      expect(local.by_user).toEqual(utc.by_user);
+      expect(local.series.map((point: { time: string }) => point.time)).not.toEqual(
+        utc.series.map((point: { time: string }) => point.time),
+      );
+    }
+    await page.getByRole("button", { name: "24h", exact: true }).click();
+    await expect(chart.getByText("Hourly estimated spend in USD · UTC", { exact: true })).toBeVisible();
+    const requests: string[] = [];
+    page.on("request", (request) => {
+      if (request.url().includes("/costs/agents/summary?")) requests.push(request.url());
+    });
+    await page.getByRole("radio", { name: "Local", exact: true }).check();
+    await expect(chart.getByText("Hourly estimated spend in USD · Local time", { exact: true })).toBeVisible();
+    expect(requests).toEqual([]);
+  });
+});
+
+test.describe("fractional cost timezone", () => {
+  test.use({ timezoneId: "Asia/Kolkata" });
+
+  test("keeps daily charts clearly labeled UTC when Local is selected", async ({ page }) => {
+    await signIn(page);
+    const zone = await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone);
+    const response = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname.endsWith("/costs/agents/summary") &&
+        url.searchParams.get("time_zone") === zone;
+    });
+    await page.getByRole("radio", { name: "Local", exact: true }).check();
+    const data = await (await response).json();
+    expect(data.time_zone).toBe("UTC");
+    const chart = page.getByRole("region", { name: "Cost over time by user", exact: true });
+    await expect(chart.getByText("Daily estimated spend in USD · UTC", { exact: true })).toBeVisible();
+    await chart.getByRole("application").focus();
+    await page.keyboard.press("ArrowRight");
+    await expect(chart.locator(".recharts-tooltip-wrapper")).toContainText("UTC");
+  });
+});
+
 test("hook estimates show partial costs separately with honest range and filter limits", async ({page}, info) => {
   await signIn(page);
   const section = page.getByRole("region", {name:"Hook estimates", exact:true});
@@ -291,6 +395,7 @@ test("compact stacked user costs preserve totals, isolation, and keyboard and to
       exact: true,
     });
     await expect(users.getByRole("button")).toHaveCount(4);
+    await users.scrollIntoViewIfNeeded();
     const userButtons = await users.getByRole("button").all();
     for (const button of userButtons) await expect(button).toBeInViewport();
     const userRows = await users.getByRole("button").evaluateAll((buttons) =>
@@ -303,9 +408,10 @@ test("compact stacked user costs preserve totals, isolation, and keyboard and to
       const scroll = section.getByRole("region", { name: "Scrollable data table" });
       expect(await scroll.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
     }
-    const breakdownTops = await page.getByRole("region", {
+    const breakdowns = page.getByRole("region", {
       name: /^(Models|Projects|Activity|Reasoning effort)$/,
-    }).evaluateAll((sections) => sections.map((section) => section.getBoundingClientRect().top));
+    });
+    const breakdownTops = await breakdowns.evaluateAll((sections) => sections.map((section) => section.getBoundingClientRect().top));
     expect(new Set(breakdownTops).size).toBe(1);
     const toolbarTops = await page.getByRole("group", { name: "Cost time range" })
       .or(page.getByRole("button", { name: "Refresh", exact: true }))
@@ -386,7 +492,7 @@ test("compact stacked user costs preserve totals, isolation, and keyboard and to
       await expect.poll(() => page.evaluate(() =>
         document.documentElement.scrollWidth <= innerWidth,
       )).toBe(true);
-      for (const scroll of await page.getByRole("region", { name: "Scrollable data table" }).all()) {
+      for (const scroll of await breakdowns.getByRole("region", { name: "Scrollable data table" }).all()) {
         expect(await scroll.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
       }
       for (const filter of await page.getByRole("combobox").all()) {
@@ -591,14 +697,13 @@ test("unknown prices, empty filters, network retry, and mobile layout stay expli
   ).toBeVisible();
   await context.setOffline(true);
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
-  await expect(
-    page.getByRole("alert").filter({ hasText: "Unable to load data" }),
-  ).toBeVisible();
+  const costError = page.getByRole("alert").filter({ hasText: "Stale data. Unable to load data:" });
+  await expect(costError).toBeVisible();
   await context.setOffline(false);
-  await page.getByRole("button", { name: "Retry", exact: true }).click();
-  await expect(
-    page.getByRole("alert").filter({ hasText: "Unable to load data" }),
-  ).toHaveCount(0);
+  const reloaded = page.waitForResponse(response => response.url().includes("/api/v1/costs/agents/summary"));
+  await costError.getByRole("button", { name: "Retry", exact: true }).click();
+  expect((await reloaded).ok()).toBe(true);
+  await expect(costError).toHaveCount(0);
   await page.setViewportSize({ width: 390, height: 844 });
   await expect
     .poll(() =>

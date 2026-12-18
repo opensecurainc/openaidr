@@ -737,6 +737,13 @@ class Service:
             result = response(overview(st, sensor, days))
             result.headers["Cache-Control"] = "no-store"
             return result
+        if path == "usage/device-report":
+            from .device_cost_report import report
+
+            result = response(report(st, sensor["tenant_id"], sensor["id"], body(request, 1024),
+                                     sensor_request=True))
+            result.headers["Cache-Control"] = "no-store"
+            return result
         if path == "usage/summary":
             from .desktop_usage import overview
 
@@ -1450,9 +1457,26 @@ class Service:
                 return response(overview(st, tenant, provider))
             if path == "costs/detections":
                 raise APIError(410, "Use /api/v1/credits for OpenAIDR service usage.")
+            if path == "costs/agents/devices":
+                from .device_cost_report import devices
+
+                paging = page(q)
+                paging["limit"] = paging["limit"] or 100
+                reply = response(devices(st, tenant, paging))
+                reply.headers["Cache-Control"] = "no-store"
+                return reply
+            if path == "costs/agents/device-report":
+                from .device_cost_report import report
+
+                params = dict(q)
+                sensor_id = str(uuid.UUID(uuid_param(params.pop("sensor_id", None), "sensor id")))
+                reply = response(report(st, tenant, sensor_id, params))
+                reply.headers["Cache-Control"] = "no-store"
+                return reply
             if path in ("costs/agents", "costs/agents/summary", "costs/agents/filters"):
                 from .agent_costs import DIMENSIONS, RANGES
                 from .agent_cost_summaries import filter_options, overview
+                from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
                 range_name = q.get("range") or "24h"
                 require(range_name in RANGES, "range must be 24h, 7d, 30d, or 90d")
@@ -1478,6 +1502,12 @@ class Service:
                     from .agent_cost_usage import overview as legacy_overview
 
                     return response(legacy_overview(st, tenant, range_name, filters))
+                time_zone = q.get("time_zone", "UTC")
+                require(len(time_zone) <= 128, "invalid cost time zone")
+                try:
+                    ZoneInfo(time_zone)
+                except (ZoneInfoNotFoundError, ValueError):
+                    require(False, "invalid cost time zone")
                 pages = {}
                 for dimension in DIMENSIONS:
                     sort = q.get(dimension + "_sort", "cost_usd")
@@ -1498,8 +1528,9 @@ class Service:
                         range_name,
                         json.dumps(filters, sort_keys=True),
                         json.dumps(pages, sort_keys=True),
+                        time_zone,
                     ),
-                    lambda: overview(st, tenant, range_name, filters, pages),
+                    lambda: overview(st, tenant, range_name, filters, pages, time_zone),
                 )
                 pending = st.one(
                     """SELECT count(*) AS pending_exports,min(received_at) AS pending_since
