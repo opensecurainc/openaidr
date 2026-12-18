@@ -116,6 +116,23 @@ connection. It sends evidence to the Intelligence service only when a connection
 is configured. New local workspaces configure a free connection automatically.
 Existing workspaces keep their configured connection.
 
+### Sign-ins and account access
+
+**Administration > Audit Logs > Sign-ins** shows successful and failed
+password sign-ins. Records include the time, outcome, account when known,
+and the source address and browser when available. Failed attempts can
+include the submitted email address if it looks like an email. The audit
+record omits the password. Each server process records up to five failures
+per minute per source and account. Further failures are counted in the next
+recorded failure for that source and account.
+
+**Administration > Users and Roles** lets IT Admins disable, enable or remove
+another account. Disabling preserves roles and blocks access on the next
+request. Removal deletes the account and withdraws pending invitations for
+that email. To restore access after removal, send a new invitation. The audit
+log keeps past actions, invitation approvals, role and status changes, and
+revoked dashboard MCP access. These records can identify removed users.
+
 ## What the OpenSecura Intelligence service receives
 
 With a connection configured, the server calls the Intelligence service for

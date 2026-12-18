@@ -778,15 +778,18 @@ class Store(PlatformStore):
         )
 
     def delete_invite(self, tenant_id, id):
+        """Withdraw an invitation and return the access it would have granted."""
         with self.transaction() as conn:
             invite = self.one(
                 "SELECT email FROM invites WHERE tenant_id=$1 AND id=$2",
                 tenant_id, id, conn=conn,
             )
             self.lock_membership(tenant_id, invite["email"], conn)
-            self._required(self.execute(
-                "DELETE FROM invites WHERE tenant_id=$1 AND id=$2", tenant_id, id, conn=conn,
-            ))
+            return self.one(
+                "DELETE FROM invites WHERE tenant_id=$1 AND id=$2 "
+                "RETURNING email,roles,created_by_type,created_by_id,created_at,accepted_at",
+                tenant_id, id, conn=conn,
+            )
 
     def accept_invite(self, invite, name, password_hash):
         id = new_id()
@@ -816,6 +819,25 @@ class Store(PlatformStore):
                 invite["id"], conn=conn,
             )
         return self.get_user(inv["tenant_id"], id)
+
+    def invite_approval(self, invite_id, conn=None):
+        """The invitation that approved an account: approver and approval time."""
+        invite = self.one(
+            "SELECT id,tenant_id,created_by_type,created_by_id,created_at FROM invites WHERE id=$1",
+            invite_id, conn=conn,
+        )
+        name = ""
+        if invite["created_by_type"] == "user" and valid_uuid(invite["created_by_id"]):
+            # The current name; the invite.create row keeps the name at approval time.
+            name = self.scalar(
+                "SELECT name FROM tenant_users WHERE tenant_id=$1 AND id=$2",
+                invite["tenant_id"], invite["created_by_id"], conn=conn,
+            ) or ""
+        return {
+            "invite_id": str(invite["id"]),
+            "approved_by": {"type": invite["created_by_type"], "id": invite["created_by_id"], "name": name},
+            "approved_at": invite["created_at"].isoformat(),
+        }
 
     def create_session(self, user_id, tenant_id):
         plain, hashed = new_token(PREFIX_SESSION)
@@ -2320,7 +2342,9 @@ class Store(PlatformStore):
         if category == "page_views":
             conditions.append("action='dashboard.page.view'")
         elif category == "actions":
-            conditions.append("action<>'dashboard.page.view'")
+            conditions.append("action NOT IN ('dashboard.page.view','auth.login','auth.login_failed')")
+        elif category == "sign_ins":
+            conditions.append("action IN ('auth.login','auth.login_failed')")
         return self._page(
             "id,at,actor_type,actor_id,actor_name,action,target_type,target_id,details",
             "audit_log",
@@ -2679,7 +2703,7 @@ class Store(PlatformStore):
                 result["exports"] += 1
         return result
 
-    def create_tenant_owner(self, tenant_id, email, name, password_hash):
+    def create_tenant_owner(self, tenant_id, email, name, password_hash, approved_by=""):
         """Create, never reset, the initial owner for an explicitly bound tenant."""
         if not valid_uuid(tenant_id):
             raise ValueError("a valid OPENAIDR_TENANT_ID is required")
@@ -2707,7 +2731,9 @@ class Store(PlatformStore):
                 new_id(),
                 tenant_id,
                 user_id,
-                Jsonb({"email": email, "role": "owner"}),
+                Jsonb({"email": email, "name": name, "role": "owner", "roles": LEGACY_ROLES["owner"],
+                       **({"approved_by": {"type": "operator", "id": "", "name": approved_by}}
+                          if approved_by else {})}),
                 conn=conn,
             )
         return self.get_user(tenant_id, user_id)

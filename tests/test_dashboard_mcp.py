@@ -126,6 +126,29 @@ def test_real_protocol_filters_tools_and_rechecks_revocation(system):
     assert rpc(http, access).status_code == 401
 
 
+def test_revocations_record_whose_access_was_withdrawn(system):
+    db, cfg, principal, registered, http, _ = system
+    admin = db.create_user(cfg.tenant_id, new_id() + "@example.test", "Second admin", "unused", "admin")
+    admin_principal = db.get_session(db.create_session(admin["id"], cfg.tenant_id))
+    owner = {key: str(principal["user"][key]) for key in ("id", "name", "email")}
+    scopes = ["evidence:read", "overview:read"]
+    token(system, scopes)
+    first = http.get("/api/v1/mcp/grants").json()["items"][0]["id"]
+    grants.revoke_grant(db, cfg, admin_principal, first)
+    entry = db.one("SELECT actor_id,details FROM audit_log WHERE action='mcp.grant.revoke' AND target_id=$1", first)
+    assert entry["actor_id"] == str(admin["id"])
+    assert entry["details"]["user"] == owner and sorted(entry["details"]["scopes"]) == scopes
+    assert (entry["details"]["client_id"], entry["details"]["client_name"]) == (str(registered["id"]), "Investigation client")
+    token(system, scopes)
+    second = db.scalar("SELECT id::text FROM dashboard_mcp_grants WHERE revoked_at IS NULL")
+    grants.revoke_client(db, cfg, admin_principal, registered["id"])
+    details = db.one("SELECT details FROM audit_log WHERE action='mcp.client.revoke'")["details"]
+    assert details["name"] == "Investigation client"
+    assert [(item["grant_id"], item["user"], sorted(item["scopes"])) for item in details["grants_revoked"]] == [
+        (second, owner, scopes),
+    ]
+
+
 def test_transport_has_no_cookie_fallback_and_bounds_requests(system):
     _, _, _, _, http, app = system
     missing = http.post("/mcp", json={})

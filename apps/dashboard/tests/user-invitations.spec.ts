@@ -329,3 +329,79 @@ test("navigation combines all seven role selections and refreshes after external
     await context.close();
   }
 });
+
+test("IT Admins disable, enable, and remove other accounts; self changes and other roles are refused", async ({ page, browser }, info) => {
+  await signIn(page);
+  const origin = new URL(page.url()).origin;
+  const headers = { "X-OpenAIDR-CSRF": "1", Origin: origin };
+  const created = await invitation(page, "leaver@example.invalid");
+  const leaver = await browser.newContext({ baseURL: origin });
+  const analyst = await browser.newContext({ baseURL: origin });
+  try {
+    expect((await leaver.request.post("/api/v1/auth/accept-invite", {
+      headers, data: { token: created.token, name: "Leaver", password },
+    })).ok()).toBe(true);
+    expect((await leaver.request.get("/api/v1/auth/me")).status()).toBe(200);
+    const { items } = await (await page.request.get("/api/v1/users")).json();
+    const owner = items.find((user: { email: string }) => user.email === "owner@example.invalid");
+    const target = items.find((user: { email: string }) => user.email === "leaver@example.invalid");
+
+    // Only IT Admins change accounts, and never their own.
+    expect((await page.request.patch(`/api/v1/users/${owner.id}`, { headers, data: { status: "disabled" } })).status()).toBe(409);
+    expect((await page.request.delete(`/api/v1/users/${owner.id}`, { headers })).status()).toBe(409);
+    expect((await analyst.request.post("/api/v1/auth/login", {
+      headers, data: { email: "analyst@example.invalid", password },
+    })).ok()).toBe(true);
+    expect((await analyst.request.patch(`/api/v1/users/${target.id}`, { headers, data: { status: "disabled" } })).status()).toBe(403);
+    expect((await analyst.request.delete(`/api/v1/users/${target.id}`, { headers })).status()).toBe(403);
+
+    await page.getByRole("button", { name: "Refresh", exact: true }).click();
+    const own = page.getByRole("row").filter({ hasText: "owner@example.invalid" });
+    await expect(own.getByRole("button", { name: "Edit roles" })).toBeVisible();
+    await expect(own.getByRole("button", { name: /^(Disable|Remove) / })).toHaveCount(0);
+    const row = page.getByRole("row").filter({ hasText: "leaver@example.invalid" });
+    const dialog = page.getByRole("dialog");
+
+    await row.getByRole("button", { name: "Disable Leaver", exact: true }).click();
+    await expect(dialog.getByRole("heading", { name: "Disable account" })).toBeVisible();
+    await dialog.screenshot({ path: info.outputPath("disable-account-desktop.png") });
+    await page.route("**/api/v1/users/*", (route) => route.request().method() === "PATCH"
+      ? route.fulfill({ status: 503, json: { error: { message: "Account was not changed. Retry." } } }) : route.continue(), { times: 1 });
+    await dialog.getByRole("button", { name: "Disable account", exact: true }).click();
+    await expect(dialog.getByRole("alert")).toHaveText("Account was not changed. Retry.");
+    await expect(page.getByRole("row", { includeHidden: true }).filter({ hasText: "leaver@example.invalid" })).toContainText("active");
+    await dialog.getByRole("button", { name: "Disable account", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(row).toContainText("disabled");
+    expect((await leaver.request.get("/api/v1/auth/me")).status()).toBe(403);
+
+    await row.getByRole("button", { name: "Enable Leaver", exact: true }).click();
+    await dialog.getByRole("button", { name: "Enable account", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(row).toContainText("active");
+    expect((await leaver.request.get("/api/v1/auth/me")).status()).toBe(200);
+
+    await page.setViewportSize({ width: 390, height: 600 });
+    await noOverflow(page);
+    await row.getByRole("button", { name: "Remove Leaver", exact: true }).click();
+    await expect(dialog).toContainText("can't be undone");
+    await noOverflow(page);
+    await dialog.getByRole("button", { name: "Remove user", exact: true }).scrollIntoViewIfNeeded();
+    await dialog.screenshot({ path: info.outputPath("remove-user-mobile.png") });
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(row).toBeVisible();
+    await row.getByRole("button", { name: "Remove Leaver", exact: true }).click();
+    await dialog.getByRole("button", { name: "Remove user", exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(row).toHaveCount(0);
+    expect((await leaver.request.get("/api/v1/auth/me")).ok()).toBe(false);
+
+    const audit = await (await page.request.get("/api/v1/audit?category=actions&limit=20")).json();
+    const changes = audit.items.filter((item: { action: string; target_id: string }) => item.target_id === target.id && item.action.startsWith("user."))
+      .map((item: { action: string; details: { status_after: string } }) => [item.action, item.details.status_after]);
+    expect(changes).toEqual([["user.delete", "deleted"], ["user.update", "active"], ["user.update", "disabled"]]);
+  } finally {
+    await leaver.close();
+    await analyst.close();
+  }
+});

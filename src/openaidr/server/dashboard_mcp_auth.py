@@ -153,6 +153,13 @@ def _audit(st, tenant, user, action, target, ident, details, conn, *, actor_type
                action, target, ident, Jsonb(details), conn=conn)
 
 
+def _grant_owner(st, cfg, user_id, conn):
+    """Who held a grant: an IT Admin may revoke another user's access."""
+    rows = st.many("SELECT id,name,email FROM tenant_users WHERE tenant_id=$1 AND id=$2",
+                   cfg.tenant_id, user_id, conn=conn)
+    return {key: str(rows[0][key]) for key in ("id", "name", "email")} if rows else {"id": str(user_id)}
+
+
 def _settings_response(cfg, value):
     return {**value, "deployment_enabled": bool(getattr(cfg, "dashboard_mcp_enabled", False)),
             "available_scopes": _available()}
@@ -258,11 +265,16 @@ def revoke_client(st, cfg, principal, ident):
         st.one("SELECT id FROM dashboard_mcp_clients WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
                cfg.tenant_id, ident, conn=conn)
         principal = validate_browser(st, cfg, principal, conn=conn, admin=True)
-        st.execute("UPDATE dashboard_mcp_clients SET revoked_at=COALESCE(revoked_at,clock_timestamp()) "
-                   "WHERE tenant_id=$1 AND id=$2", cfg.tenant_id, ident, conn=conn)
-        st.execute("UPDATE dashboard_mcp_grants SET revoked_at=COALESCE(revoked_at,clock_timestamp()) "
-                   "WHERE tenant_id=$1 AND client_id=$2", cfg.tenant_id, ident, conn=conn)
-        _audit(st, cfg.tenant_id, principal["user"], "mcp.client.revoke", "mcp_client", ident, {}, conn)
+        client = st.one("UPDATE dashboard_mcp_clients SET revoked_at=COALESCE(revoked_at,clock_timestamp()) "
+                        "WHERE tenant_id=$1 AND id=$2 RETURNING name,scopes", cfg.tenant_id, ident, conn=conn)
+        grants = st.many("UPDATE dashboard_mcp_grants SET revoked_at=clock_timestamp() "
+                         "WHERE tenant_id=$1 AND client_id=$2 AND revoked_at IS NULL RETURNING id,user_id,scopes",
+                         cfg.tenant_id, ident, conn=conn)
+        _audit(st, cfg.tenant_id, principal["user"], "mcp.client.revoke", "mcp_client", ident, {
+            "name": client["name"], "scopes": client["scopes"],
+            "grants_revoked": [{"grant_id": str(grant["id"]), "user": _grant_owner(st, cfg, grant["user_id"], conn),
+                                "scopes": grant["scopes"]} for grant in grants],
+        }, conn)
         validate_browser(st, cfg, principal, conn=conn, admin=True)
     return {"revoked": True}
 
@@ -327,13 +339,16 @@ def validate_grant(st, cfg, grant_id, *, conn=None):
 def revoke_grant(st, cfg, principal, ident):
     _browser(cfg, principal)
     with st.transaction(auth=True) as conn:
-        _, _, grant = _grant_rows(st, cfg, ident, conn)
+        _, client, grant = _grant_rows(st, cfg, ident, conn)
         principal = validate_browser(st, cfg, principal, conn=conn)
         require(grant["user_id"] == principal["user"]["id"] or "it_admin" in assigned_roles(principal["user"]),
                 "MCP grant is unavailable", 404)
         st.execute("UPDATE dashboard_mcp_grants SET revoked_at=COALESCE(revoked_at,clock_timestamp()) "
                    "WHERE tenant_id=$1 AND id=$2", cfg.tenant_id, ident, conn=conn)
-        _audit(st, cfg.tenant_id, principal["user"], "mcp.grant.revoke", "mcp_grant", ident, {}, conn)
+        _audit(st, cfg.tenant_id, principal["user"], "mcp.grant.revoke", "mcp_grant", ident, {
+            "user": _grant_owner(st, cfg, grant["user_id"], conn), "client_id": str(client["id"]),
+            "client_name": client["name"], "scopes": grant["scopes"],
+        }, conn)
         validate_browser(st, cfg, principal, conn=conn)
     return {"revoked": True}
 
@@ -620,7 +635,10 @@ class DashboardMCPAuth:
                     _provider_deadline()
                     self.st.execute("UPDATE dashboard_mcp_grants SET revoked_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2",
                                     self.cfg.tenant_id, row["grant_id"], conn=conn)
-                    _audit(self.st, self.cfg.tenant_id, principal["user"], "mcp.grant.revoke", "mcp_grant", row["grant_id"], {}, conn)
+                    _audit(self.st, self.cfg.tenant_id, principal["user"], "mcp.grant.revoke", "mcp_grant", row["grant_id"], {
+                        "user": {key: str(principal["user"][key]) for key in ("id", "name", "email")},
+                        "client_id": str(principal["client_id"]), "scopes": principal["scopes"], "revoked_by": "client",
+                    }, conn)
                 _provider_deadline()
         except (NotFound, APIError):
             return

@@ -562,18 +562,18 @@ def test_last_active_user_cannot_be_disabled(system, role):
     st.create_user(other["id"], unique + "-other@example.com", "Other owner", "unused", "owner")
     client.cookies.set(CONSOLE_COOKIE, st.create_session(user["id"], tenant["id"]))
 
-    result = client.patch("/api/v1/users/" + user["id"], json={"status": "disabled"})
-    assert result.status_code == 409, result.text
-    assert result.json()["error"]["message"] == "the tenant needs at least one active user"
+    # IT Admins never disable their own account, in any uuid spelling, so the
+    # last active user always keeps access.
+    for ident in (user["id"], user["id"].upper(), "{" + user["id"] + "}"):
+        result = client.patch("/api/v1/users/" + ident, json={"status": "disabled"})
+        assert result.status_code == 409, result.text
+        assert result.json()["error"]["message"] == "cannot disable your own account"
     assert st.get_user(tenant["id"], user["id"])["status"] == "active"
     assert client.get("/api/v1/auth/me").status_code == 200
     assert st.scalar("SELECT count(*) FROM audit_log WHERE tenant_id=$1 AND action='user.update'", tenant["id"]) == 0
 
     # A second active non-admin cannot satisfy the last IT Admin safeguard.
     st.create_user(tenant["id"], unique + "-viewer@example.com", "Viewer", "unused", "viewer")
-    result = client.patch("/api/v1/users/" + user["id"], json={"status": "disabled"})
-    assert result.status_code == 409, result.text
-    assert result.json()["error"]["message"] == "the tenant needs at least one active IT Admin"
     result = client.patch("/api/v1/users/" + user["id"], json={"roles": ["security_analyst"]})
     assert result.status_code == 409, result.text
     assert st.get_user(tenant["id"], user["id"])["role"] == role
@@ -596,9 +596,11 @@ def test_disabled_owner_cleanup_preserves_active_owner(system):
     assert result.status_code == 204, result.text
     assert st.get_user(tenant["id"], owner["id"])["status"] == "active"
     assert len(st.list_users(tenant["id"])) == 1
-    result = client.delete("/api/v1/users/" + owner["id"])
-    assert result.status_code == 409, result.text
-    assert result.json()["error"]["message"] == "cannot delete your own account"
+    for ident in (owner["id"], owner["id"].upper(), owner["id"].replace("-", "")):
+        result = client.delete("/api/v1/users/" + ident)
+        assert result.status_code == 409, result.text
+        assert result.json()["error"]["message"] == "cannot delete your own account"
+    assert len(st.list_users(tenant["id"])) == 1
 
 
 @pytest.mark.parametrize("role,operations,target_self", [
@@ -607,7 +609,7 @@ def test_disabled_owner_cleanup_preserves_active_owner(system):
     ("owner", ("delete", "delete"), False),
     ("owner", ("disable", "delete"), False),
     ("owner", ("demote", "demote"), True),
-    ("admin", ("disable", "disable"), True),
+    ("admin", ("disable", "disable"), False),
 ])
 def test_concurrent_account_changes_preserve_access(system, role, operations, target_self):
     _, st, _, unique = system

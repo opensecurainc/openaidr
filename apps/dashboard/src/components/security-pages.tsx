@@ -996,13 +996,20 @@ export function DetectionRulesPage() {
   );
 }
 
+const auditActionLabels: Record<string, string> = {
+  "dashboard.page.view": "Page visit",
+  "auth.login": "Sign-in",
+  "auth.login_failed": "Failed sign-in",
+};
+
 export function AuditLogsPage() {
   const { dateTime } = useTimeZone();
   const { user, authLoading } = useDashboard();
   const categoryName = useId();
   const [category, setCategory] = useState("actions");
   const categories = [
-    ["actions", "Application actions"],
+    ["actions", "Actions"],
+    ["sign_ins", "Sign-ins"],
     ["page_views", "Page visits"],
     ["all", "All activity"],
   ];
@@ -1019,18 +1026,18 @@ export function AuditLogsPage() {
   return (
     <PageSection
       title="Tenant audit trail"
-      description="Recorded application actions and page visits, newest first. Page visits are browser reports, not proof that content was read."
+      description="Recorded application actions, sign-in attempts and page visits, newest first. Page visits are browser reports, not proof that content was read."
       action={<Refresh onClick={list.reload} disabled={list.loading} />}
     >
       <PageToolbar>
         <fieldset
           aria-label="Audit category"
-          className="relative isolate grid h-10 w-full min-w-0 grid-cols-3 text-xs font-medium sm:h-8 sm:w-[28rem] sm:text-sm"
+          className="relative isolate grid h-10 w-full min-w-0 grid-cols-4 text-xs font-medium sm:h-8 sm:w-[30rem] sm:text-sm"
         >
           <legend className="sr-only">Audit category</legend>
           <span aria-hidden="true" className="pointer-events-none absolute inset-0 -z-10 rounded-md border border-input bg-card">
             <span
-              className="absolute inset-y-[3px] left-[3px] w-[calc((100%-6px)/3)] rounded-sm bg-primary transition-transform motion-reduce:transition-none"
+              className="absolute inset-y-[3px] left-[3px] w-[calc((100%-6px)/4)] rounded-sm bg-primary transition-transform motion-reduce:transition-none"
               style={{ transform: `translateX(${categories.findIndex(([value]) => value === category) * 100}%)` }}
             />
           </span>
@@ -1100,7 +1107,7 @@ export function AuditLogsPage() {
                       </p>
                     )}
                   </TableCell>
-                  <TableCell>{a.action === "dashboard.page.view" ? "Page visit" : a.action}</TableCell>
+                  <TableCell>{auditActionLabels[a.action] ?? a.action}</TableCell>
                   <TableCell>
                     <p>{a.action === "dashboard.page.view" && typeof a.details?.page === "string"
                       ? displayText(a.details.page) : a.target_type || "Not recorded"}</p>
