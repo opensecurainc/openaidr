@@ -379,3 +379,77 @@ def test_many_device_models_fit_native_report_and_preserve_totals(dashboard):
     assert result["summary"]["calls"] == result["model_count"] == 3000
     assert [row["cost_usd"] for row in result["by_model"]] == list(range(2999, 2974, -1))
     assert len(json.dumps(result).encode()) < 1024 * 1024
+
+
+def test_antigravity_requests_reconcile_the_device_and_workspace_once(dashboard):
+    from openaidr.server.agent_cost_summaries import rebuild_pending
+
+    st, _, client, sensor, token, _ = dashboard
+    tenant = sensor["tenant_id"]
+    when = (st.scalar("SELECT now()") - timedelta(hours=2)).astimezone(timezone.utc)
+    st.execute("UPDATE sensors SET username='Alice',enrolled_at=$2 WHERE id=$1", sensor["id"], when)
+    peer, _, _ = st.enroll_sensor({"enrollment_token": st.create_enrollment_token(tenant)["token"],
+                                   "hostname": "peer", "user": "other"})
+    for device, costs in ((sensor, (109.04, 12.04)), (peer, (199.07,))):
+        items = [("claude_code.api_request", dict(request_id=new_id(), model="baseline", cost_usd=amount,
+                                                  input_tokens=100, output_tokens=10)) for amount in costs]
+        st.ingest_telemetry(device, "logs", new_id(), cost_payload("claude-code", when, items), len(items))
+    assert process_pending(st)["failed"] == 0
+    api = "/ingest/v1/usage/antigravity-requests"
+    headers = {"Authorization": "Bearer " + token}
+    discovery = client.post(api, headers=headers, json={"requests": []}).json()
+    assert discovery == dict(tenant_id=tenant, sensor_id=sensor["id"], enrolled_at=when.isoformat(), accepted=0)
+    request = dict(request_id="a"*64, happened_at=when.isoformat(), model="gemini-4-neon-high",
+                   input_tokens=90, cache_read_tokens=250, cache_write_tokens=10, output_tokens=3,
+                   estimated_cost_usd=None, price_date=None)
+    summary_url = "/api/v1/costs/agents?range=30d"
+    assert client.get(summary_url).json()["summary"]["cost_usd"] == 320.15
+    assert client.post(api, headers=headers, json={"requests": [request]}).status_code == 200
+    unpriced = client.get(summary_url).json()["summary"]
+    assert (unpriced["cost_usd"], unpriced["calls"], unpriced["unpriced_calls"]) == (320.15, 4, 1)
+
+    request.update(estimated_cost_usd=208.37, price_date=(when - timedelta(days=10)).date().isoformat())
+    for estimate in (208.37, 208.37, 400):
+        replay = client.post(api, headers=headers, json={"requests": [dict(request, estimated_cost_usd=estimate)]})
+        assert replay.status_code == 200 and replay.json() == {**discovery, "accepted": 1}
+        result = client.get(summary_url).json()
+        assert (result["summary"]["cost_usd"], result["summary"]["tokens"], result["summary"]["calls"],
+                result["summary"]["calculated_calls"], result["summary"]["unpriced_calls"]) == (528.52, 683, 4, 1, 0)
+        assert {user["name"]: user["cost_usd"] for user in result["by_user"]} == {"Alice": 329.45, "other": 199.07}
+        assert result["price_dates"] == [request["price_date"]]
+        device = client.get("/api/v1/costs/agents/device-report",
+                            params={"sensor_id": sensor["id"], "range": "30d"}).json()["summary"]
+        assert (device["cost_usd"], device["calls"], device["cached_input_tokens"],
+                device["uncached_input_tokens"], device["output_tokens"]) == (329.45, 3, 250, 300, 23)
+        rebuild_pending(st, tenant)
+
+
+def test_antigravity_requests_reject_invalid_scope_and_batches_atomically(dashboard):
+    st, _, client, sensor, token, remote = dashboard
+    when = st.scalar("SELECT now()").astimezone(timezone.utc) - timedelta(minutes=5)
+    st.execute("UPDATE sensors SET enrolled_at=$2 WHERE id=$1", sensor["id"], when)
+    url = "/ingest/v1/usage/antigravity-requests"
+    headers = {"Authorization": "Bearer " + token}
+    good = dict(request_id="a"*64, happened_at=when.isoformat(), model="example",
+                input_tokens=10, output_tokens=2, cache_read_tokens=0, cache_write_tokens=0,
+                estimated_cost_usd=0, price_date=None)
+    assert client.post(url, json={"requests": []}).status_code == 401
+    for extra in ({"tenant_id": remote["tenant_id"]}, {"sensor_id": remote["id"]}):
+        assert client.post(url, headers=headers, json={"requests": [], **extra}).status_code == 400
+    for invalid in (dict(prompt="private"), dict(happened_at=(when - timedelta(microseconds=1)).isoformat()),
+                    dict(happened_at=(when + timedelta(days=1)).isoformat()), dict(cache_read_tokens=True),
+                    dict(cache_write_tokens=-1), dict(estimated_cost_usd="1"), dict(estimated_cost_usd=-1),
+                    dict(request_id="wrong"), dict(model="x\0y"), dict(price_date="invalid")):
+        result = client.post(url, headers=headers, json={"requests": [good, dict(good, **invalid)]})
+        assert result.status_code == 400, result.text
+    assert client.post(url, headers=headers, json={"requests": [good]*101}).status_code == 400
+    assert st.scalar("SELECT count(*) FROM agent_cost_records") == 0
+    assert client.post(url, headers=headers, json={"requests": [good, good]}).json()["accepted"] == 2
+    assert client.post(url, headers=headers, json={"requests": [dict(good, request_id="b"*64),
+                                                               dict(good, model="changed")]}).status_code == 409
+    assert st.scalar("SELECT count(*) FROM agent_cost_records") == 1
+    st.execute("UPDATE tenants SET status='suspended' WHERE id=$1", sensor["tenant_id"])
+    assert client.post(url, headers=headers, json={"requests": []}).status_code == 403
+    st.execute("UPDATE tenants SET status='active' WHERE id=$1", sensor["tenant_id"])
+    st.update_sensor(sensor["tenant_id"], sensor["id"], disabled=True)
+    assert client.post(url, headers=headers, json={"requests": []}).status_code == 403

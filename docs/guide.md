@@ -197,7 +197,7 @@ coding-agent integrations; agent versions and configuration affect availability.
 | Codex, Claude Code | Reported tokens and estimated costs | Prompts, tools, supported results |
 | GitHub Copilot | Hook-text estimates; optional CLI telemetry | Tool calls |
 | Cursor | Hook-text estimates; optional Enterprise telemetry | Prompts and tool calls |
-| Antigravity | CLI session totals | Tool calls |
+| Antigravity | CLI response tokens and estimated costs | Tool calls |
 | OpenCode 1.x and 2.x | Plugin-reported tokens and costs | Tool calls |
 | Hermes Agent | Optional telemetry; costs may be unknown | Tool calls after native approval |
 | WorkBuddy | Reported tokens; costs may be unknown | Tool calls |
@@ -216,8 +216,10 @@ following limits apply to the local coding-agent integrations:
   model inference. Copilot CLI telemetry and Cursor Enterprise telemetry need
   separate configuration. Hidden context, cache use, and uncaptured content
   are outside hook estimates.
-- **Antigravity:** the CLI status-line adapter supplies session usage totals.
-  This does not establish usage coverage for every editor session.
+- **Antigravity** reports session totals through the CLI status line.
+  The sensor also reads completed CLI responses for per-model usage. See
+  [Antigravity CLI accounting](data-handling.md#antigravity-cli-accounting)
+  for workspace reporting and controls.
 - **OpenCode 1.x and 2.x:** the bundled plugin supplies tool-call hooks and
   usage. It reads message events on 1.x and session step events on 2.x.
   Missing or ambiguous zero costs remain unpriced.

@@ -737,6 +737,12 @@ class Service:
             result = response(overview(st, sensor, days))
             result.headers["Cache-Control"] = "no-store"
             return result
+        if path == "usage/antigravity-requests":
+            from .antigravity_requests import ingest
+
+            reply = response(ingest(st, sensor, body(request, 1 << 20)))
+            reply.headers["Cache-Control"] = "no-store"
+            return reply
         if path == "usage/device-report":
             from .device_cost_report import report
 
@@ -3047,6 +3053,7 @@ def create_app(cfg, st, *, customer=False):
             or request.url.path == "/api/v1/knowledge/uploads/chunks"
             else MCP_MAX_BODY if request.url.path in MCP_PATHS or request.url.path.startswith("/api/v1/mcp/")
             else 12 << 20 if request.url.path == "/internal/v1/skill-scans/inference-bundle"
+            else 1 << 20 if request.url.path == "/ingest/v1/usage/antigravity-requests"
             else 64 << 20 if cowork_paths.fullmatch(request.url.path) and request.url.path.endswith("/inference")
             else 8 << 20 if cowork_paths.fullmatch(request.url.path) and request.url.path.endswith("/logs")
             else 64 << 10 if cowork_paths.fullmatch(request.url.path)
@@ -3163,7 +3170,7 @@ def create_app(cfg, st, *, customer=False):
             finally:
                 slots.release()
         if not (
-            request.url.path in ("/ingest/v1/events", "/ingest/v1/uploads/events")
+            request.url.path in ("/ingest/v1/events", "/ingest/v1/uploads/events", "/ingest/v1/usage/antigravity-requests")
             or request.url.path.startswith("/otlp/")
             or request.url.path.startswith("/ingest/v1/uploads/otlp/")
         ):

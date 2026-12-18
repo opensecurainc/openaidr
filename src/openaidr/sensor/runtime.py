@@ -1063,6 +1063,10 @@ class Sensor:
         if self.telemetry:
             funcs.extend([self.telemetry.receive, self.telemetry.forward, self.telemetry.refresh_pricing,
                           lambda stop: self.telemetry.import_usage(stop, watch=True)])
+            if self.config.get("connection_mode", "organization") == "organization":
+                from .antigravity_delivery import Delivery
+                funcs.append(Delivery(self.config, self.telemetry.queue,
+                                      lambda: self.disabled or self.last_heartbeat is None, self.version).run)
         if self.inventory.options["enabled"]:
             funcs.append(self.inventory.run)
         if self.component_inventory.options["enabled"]:

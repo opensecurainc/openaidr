@@ -54,6 +54,8 @@ READERS = {
     "claude_code": SchemaValidator(fields(("type", "timestamp", "requestId", *EFFORT_FIELDS),
         message=fields(("id", "model", "usage")))),
     "gemini": SchemaValidator(GEMINI_RECORD),
+    "antigravity": SchemaValidator(fields(("type", "source", "status", "step_index", "created_at", "model", "input_tokens",
+                                           "output_tokens", "cache_read_tokens", "cache_write_tokens"))),
     "workbuddy": SchemaValidator(fields(("type", "role", "timestamp"), providerData=fields(
         ("messageId", "model", "requestModelId"),
         usage=fields(("inputTokens", "outputTokens", "totalTokens")), rawUsage=fields(
@@ -315,6 +317,8 @@ def decode(raw, reader):
 def roots(config, application):
     from .integrations import configured_paths
 
+    if application == "antigravity":
+        return [Path.home() / ".gemini" / "antigravity-cli" / "brain"]
     if application == "workbuddy":
         from .workbuddy import config_roots
 
@@ -336,6 +340,22 @@ def roots(config, application):
 def under_roots(path, roots):
     # Only lexical ancestry is stable; filesystem and privacy checks remain live.
     return any(Path(path).is_relative_to(root) for root in roots)
+
+
+def antigravity_walk(root, unavailable, cancelled):
+    # Only the standard transcript is an accounting source. Conversation
+    # directories also contain user artifacts that must never be traversed.
+    try:
+        with os.scandir(root) as conversations:
+            for entry in conversations:
+                if cancelled():
+                    raise InterruptedError
+                if entry.is_dir(follow_symlinks=False):
+                    yield root / entry.name / ".system_generated" / "logs", (), ("transcript.jsonl",)
+    except InterruptedError:
+        raise
+    except OSError:
+        unavailable.add(str(root))
 
 
 def files(config, application, since):
@@ -559,8 +579,12 @@ def history_once(config, queue, stop, paused=lambda: False):
     return len(completed) == len(pending)
 
 
-def request_record(record, application, state, cutoff, sensor_id="", catalog=None):
+def request_record(record, application, state, cutoff, sensor_id="", catalog=None, *, conversation_id=None):
     """Return an exact request key and accounting fields, never match by time/counts."""
+    if application == "antigravity":
+        from .antigravity_usage import request_record as antigravity_record
+
+        return antigravity_record(record, conversation_id)
     if application == "workbuddy":
         from .workbuddy_usage import request_record as workbuddy_record
 
@@ -625,8 +649,8 @@ def recovery_status(db):
 
 def request_link(record, application, state, item, cutoff):
     """Link source-local counters; preserve uncertain legacy overlap as partial."""
-    if application == "workbuddy":
-        return [], None, 0  # WorkBuddy never used the legacy history importer.
+    if application in ("workbuddy", "antigravity"):
+        return [], None, 0  # These agents never used the legacy history importer.
     if application == "claude_code":
         legacy = claude(record)
         if item and legacy and legacy["time"].timestamp() < cutoff:
@@ -700,9 +724,17 @@ def requests_once(config, queue, stop, paused=lambda: False):
         cutoffs = dict(queue.db.execute("SELECT application,min(cutoff) FROM usage_imports GROUP BY application"))
         unfinished = {row[0] for row in queue.db.execute(
             "SELECT application FROM usage_imports WHERE scope=? AND completed IN (0,2)", (queue.usage_scope,))}
-        saved = {(row["application"], row["path"]): dict(row) for row in queue.db.execute("SELECT * FROM usage_request_files")}
         cutoffs["workbuddy"] = since
-        generations = {app: usage_recovery.generation(queue.db, app) for app in ("codex", "claude_code", "workbuddy")}
+        applications = ["codex", "claude_code", "workbuddy"]
+        if "antigravity" in ((config.get("telemetry") or {}).get("disabled_agents") or []):
+            # Clear disabled scan diagnostics while preserving recorded usage.
+            queue.db.execute("DELETE FROM usage_request_sources WHERE application='antigravity'")
+            queue.db.execute("DELETE FROM usage_request_files WHERE application='antigravity'")
+        else:
+            applications.append("antigravity")
+            cutoffs["antigravity"] = since
+        saved = {(row["application"], row["path"]): dict(row) for row in queue.db.execute("SELECT * FROM usage_request_files")}
+        generations = {app: usage_recovery.generation(queue.db, app) for app in applications}
         allowed = {app: usage_recovery.allowed(queue.db, app) for app in generations}
     plans, sources, current_roots = {}, {}, {}
     with closing(sqlite3.connect("")) as staged:
@@ -726,23 +758,45 @@ def requests_once(config, queue, stop, paused=lambda: False):
             staged.execute("DELETE FROM aliases")
 
         def scan(path, app, previous, stat=None, reset=False):
-            if app == "workbuddy":
+            guarded = app in ("workbuddy", "antigravity")
+            if guarded:
                 from .privacy import PrivacyGuard
 
-                checked = PrivacyGuard().check(path)
+                privacy = PrivacyGuard()
+                checked = privacy.check(path)
                 if not any(checked.is_relative_to(root) for root in current_roots[app]):
+                    raise PermissionError
+                if app == "antigravity" and (checked != path or checked.parts[-3:] != (
+                        ".system_generated", "logs", "transcript.jsonl") or checked.parents[3] not in current_roots[app]):
                     raise PermissionError
                 path = checked
             if stat is None:
                 stat = path.stat()
-            if app == "workbuddy" and not S_ISREG(stat.st_mode):
-                raise OSError("WorkBuddy history source is not a regular file")
+            if guarded and not S_ISREG(stat.st_mode):
+                raise OSError("History source is not a regular file")
+            conversation_id = path.parents[2].name if app == "antigravity" else None
             start = 0 if reset else previous.get("offset", 0)
             state = {} if not start else json.loads(previous["state"])
             invalid = 0 if not start else previous["invalid"]
             unsupported = 0 if not start else previous["unsupported"]
             batch, proof = [], []
-            with path.open("rb") as source:
+            # A source can be replaced between discovery and open. Avoid waiting
+            # on a replacement FIFO and verify the descriptor before any read.
+            def open_local(name, flags):
+                return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+            with (open(path, "rb", opener=open_local) if app == "antigravity" else path.open("rb")) as source:
+                if app == "antigravity":
+                    if not os.path.samestat(stat, os.fstat(source.fileno())):
+                        raise OSError("History source changed before collection")
+                    from .antigravity_usage import has_parent
+
+                    parented = has_parent(path, privacy)
+                    fork_after = json.loads(previous.get("state", "{}")).get("fork_after")
+                    if parented and fork_after is None:
+                        fork_after = usage.datetime.now(timezone.utc).timestamp()
+                    if fork_after is not None:
+                        state["fork_after"] = fork_after
                 if start:
                     source.seek(max(0, start - 4096))
                     if hashlib.sha256(source.read(min(start, 4096))).hexdigest() != previous["anchor"]:
@@ -764,18 +818,24 @@ def requests_once(config, queue, stop, paused=lambda: False):
                         invalid += 1
                         continue
                     try:
-                        # Never materialize unselected WorkBuddy prompt/tool fields,
-                        # including on malformed records that the schema rejects.
-                        record = READERS[app].validate_json(raw) if app == "workbuddy" else decode(raw, READERS[app])
+                        # Keep prompt and tool fields out of accounting, including
+                        # on records rejected by the guarded source schema.
+                        record = READERS[app].validate_json(raw) if guarded else decode(raw, READERS[app])
                         if not isinstance(record, dict):
                             raise ValueError("not a record")
-                        key, item, bad, unmatched = request_record(record, app, state, cutoffs[app], queue.usage_scope, queue.pricing)
+                        key, item, bad, unmatched = request_record(record, app, state, cutoffs[app], queue.usage_scope,
+                                                                  queue.pricing, conversation_id=conversation_id)
                         aliases, boundary, unlinked = request_link(record, app, state, item, cutoffs[app])
                     except (ValueError, UnicodeError, RecursionError, TypeError, AttributeError):
                         invalid += 1
                         continue
                     invalid += bad
                     unsupported += unmatched + unlinked
+                    if item and app == "antigravity" and fork_after is not None and item["time"].timestamp() <= fork_after:
+                        # The CLI copies prior steps into forks; only subsequent
+                        # model responses can be attributed to this conversation.
+                        unsupported += int(item["time"].timestamp() >= since)
+                        continue
                     if key:
                         proof.append((app, key))
                     for linked, legacy_key, partial in aliases:
@@ -815,7 +875,7 @@ def requests_once(config, queue, stop, paused=lambda: False):
                     sources[app] = 1
                     continue
                 guard = None
-                if app == "workbuddy":
+                if app in ("workbuddy", "antigravity"):
                     from .privacy import PrivacyGuard
 
                     guard = PrivacyGuard()
@@ -830,8 +890,10 @@ def requests_once(config, queue, stop, paused=lambda: False):
                 for index, root in enumerate(app_roots):
                     if guard:
                         try:
-                            root = guard.check(root)
-                            app_roots[index] = root
+                            checked_root = guard.check(root)
+                            if app == "antigravity" and checked_root != guard.check(Path.home()) / root.relative_to(Path.home()):
+                                raise PermissionError
+                            root = app_roots[index] = checked_root
                         except OSError:
                             unavailable.add(str(root))
                             continue
@@ -839,7 +901,9 @@ def requests_once(config, queue, stop, paused=lambda: False):
                         if root.parent in known_homes and not root.parent.exists():
                             unavailable.add(str(root.parent))
                         continue
-                    if guard:
+                    if app == "antigravity":
+                        walk = antigravity_walk(root, unavailable, lambda: stop.is_set() or paused())
+                    elif guard:
                         from .workbuddy_usage import history_walk
 
                         walk = history_walk(root, guard, unavailable, lambda: stop.is_set() or paused())
@@ -852,7 +916,7 @@ def requests_once(config, queue, stop, paused=lambda: False):
                             if guard:
                                 try:
                                     path = guard.check(Path(directory) / name)
-                                    if not path.is_relative_to(root):
+                                    if not path.is_relative_to(root) or (app == "antigravity" and path != directory / name):
                                         raise PermissionError
                                 except OSError:
                                     unavailable.add(str(Path(directory) / name))
@@ -880,7 +944,10 @@ def requests_once(config, queue, stop, paused=lambda: False):
                                 plans[key] = scan(path, app, previous, stat, reset)
                             except InterruptedError:
                                 raise
-                            except OSError:
+                            except OSError as exc:
+                                # An Antigravity conversation can exist before its transcript.
+                                if app == "antigravity" and not previous and isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+                                    continue
                                 plans[key] = {**(previous or dict(application=app, path=str(path), device=0, inode=0,
                                     size=0, mtime_ns=0, offset=0, anchor="", state="{}", generation=generations[app], version=import_version(app),
                                     blocked=0, invalid=0, unsupported=0, scanned_at=now)), "inaccessible": 1}
@@ -955,9 +1022,14 @@ def run(config, queue, stop, paused=lambda: False, *, watch=False):
 
     while not stop.is_set():
         try:
-            # CLI setup can record another profile after the service has started.
-            # Recheck source paths without rescanning unchanged history.
-            current = {**config, "hooks": Config.load(config.path).get("hooks", {})} if watch else config
+            # CLI setup can record another profile or change an agent opt-out
+            # while the service runs. Recheck without rescanning unchanged files.
+            current = config
+            if watch:
+                saved = Config.load(config.path)
+                current = {**config, "hooks": saved.get("hooks", {}),
+                           "telemetry": {**(config.get("telemetry") or {}),
+                                         "disabled_agents": (saved.get("telemetry") or {}).get("disabled_agents", [])}}
             if run_once(current, queue, stop, paused) and not watch:
                 return
         except Exception:
