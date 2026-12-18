@@ -28,5 +28,7 @@ EVIDENCE_GAPS = frozenset(
         "capture_disabled",
         "content_truncated",
         "content_redacted",
+        "history_limit",
+        "sensor_downtime",
     )
 )

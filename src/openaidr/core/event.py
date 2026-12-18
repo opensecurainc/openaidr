@@ -9,9 +9,24 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from openaidr_common.event import EVIDENCE_GAPS as EVIDENCE_GAPS, PRODUCTS as PRODUCTS
+from openaidr_common.event import EVIDENCE_GAPS as _SHARED_GAPS, PRODUCTS as PRODUCTS
+
+# Keep compatibility with earlier common wheels from the same release day.
+EVIDENCE_GAPS = _SHARED_GAPS | {"history_limit", "sensor_downtime"}
+# Products whose history the backend accepts and advertises in the heartbeat's
+# history_import.products. The live Kiro collector reports "kiro", which the
+# shared PRODUCTS list does not name.
+HISTORY_PRODUCTS = ("claude-code", "codex-cli", "gemini-cli", "kiro", "cowork", "workbuddy")
+# The first version's products: a sensor imports only these when the backend
+# advertises no list, because older backends reject any other product.
+FIRST_HISTORY_PRODUCTS = ("claude-code", "codex-cli", "gemini-cli", "kiro", "cowork")
 
 SCHEMA_VERSION = 1
+# Evidence origins: ``live`` capture (the default when absent), ``history``
+# imported from records written before live capture started, or ``recovered``
+# from transcripts written while the sensor was stopped.
+ORIGINS = ("live", "history", "recovered")
+EVIDENCE_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 KINDS = (
     "session.start",
     "session.end",
@@ -37,9 +52,7 @@ def validate_evidence(evidence) -> str:
         return "invalid evidence version"
     for key in ("logical_id", "observation_id", "stream_id"):
         value = evidence.get(key)
-        if not isinstance(value, str) or not re.fullmatch(
-            r"[A-Za-z0-9_.:-]{1,128}", value
-        ):
+        if not isinstance(value, str) or not EVIDENCE_ID.fullmatch(value):
             return "invalid evidence." + key
     for key in ("sequence", "part"):
         value = evidence.get(key)
@@ -52,6 +65,8 @@ def validate_evidence(evidence) -> str:
         or any(not isinstance(gap, str) or gap not in EVIDENCE_GAPS for gap in gaps)
     ):
         return "invalid evidence.gaps"
+    if "origin" in evidence and evidence["origin"] not in ORIGINS:
+        return "invalid evidence.origin"
     return ""
 
 
