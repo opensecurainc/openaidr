@@ -139,7 +139,8 @@ def claim(st, job_id, connection, worker_id, *, expected_rate_version=None, conn
     target_bytes = st.scalar("""SELECT COALESCE(sum(octet_length(to_jsonb(i)::text)),0)
         FROM session_snapshot_items i WHERE snapshot_id=$1""", job["snapshot_id"], conn=conn)
     batches = (target_bytes + wire.BATCH_BYTES - 1) // wire.BATCH_BYTES if target_bytes > wire.MAX_INPUT else 1
-    runtime = min(3600, job["configuration"]["max_runtime_seconds"] * batches)
+    base = job["configuration"]["max_runtime_seconds"]
+    runtime = max(base, min(3600, base * batches))
     deadline = now + timedelta(seconds=runtime)
     st.execute("""INSERT INTO session_investigation_attempts
         (id,job_id,tenant_id,ordinal,claim_token,worker_id,state,window_start,deadline_at,

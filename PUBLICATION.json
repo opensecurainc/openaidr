@@ -1179,7 +1179,9 @@
       "target_base_commit": "6721da59e132fb82dfe8dc9c8745ff146558ae40",
       "paths": [
         "apps/dashboard/src/components/detection-eligibility.tsx",
+        "apps/dashboard/src/components/detection-pipeline.tsx",
         "apps/dashboard/src/components/detection-settings.tsx",
+        "apps/dashboard/tests/detection-pipeline.spec.ts",
         "apps/dashboard/tests/investigation-settings.spec.ts",
         "src/openaidr/server/customer_views.py",
         "src/openaidr/server/dashboard_mcp_tools.py",

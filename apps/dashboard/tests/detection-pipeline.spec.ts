@@ -15,8 +15,7 @@ const counts = {
   reports: 120, actionable_reports: 23, no_finding_reports: 95, inconclusive_reports: 2, pending_investigations: 3, sessions_selected: 123,
   availability: { tenant_enabled: true, scheduling_enabled: true, worker_ready: true, reason: "ready", checked_at: "2026-10-06T12:00:00Z" },
   criteria: { action_risk_threshold: 65, urgent_risk_threshold: 93, session_high_risk_actions: 4, user_high_risk_actions: 5,
-    idle_seconds: 120, delivery_grace_seconds: 15, risk_threshold: "250", gap_policy: "retain", gap_wait_seconds: 30,
-    max_concurrent: 2, hourly_attempts: 8, hourly_tokens: 800000, hourly_cost_usd: "4.50" },
+    idle_seconds: 120, delivery_grace_seconds: 15, risk_threshold: "250", gap_policy: "retain", gap_wait_seconds: 30 },
 };
 
 async function mockApi(page: Page, result: (range: string) => unknown = (range) => ({ ...counts, range }), roles = ["security_analyst"]) {
@@ -236,7 +235,7 @@ test("start criteria show the tenant's thresholds and distinguish selection from
   await expect(criteria).toContainText("candidates that meet risk thresholds");
   await expect(criteria).toContainText("within a 1% investigation target");
   await expect(criteria).not.toContainText("The sample is part of that target");
-  await expect(criteria).toContainText("8 attempts; 800000 tokens; 4.50 USD");
+  await expect(criteria).toContainText("remaining hourly and weekly credits");
   await expect(criteria).toContainText("Urgent cases still obey execution and spending limits");
   await page.evaluate(() => window.scrollTo(0, 0));
   await page.screenshot({ path: info.outputPath("detection-start-criteria-desktop.png"), fullPage: true, animations: "disabled" });

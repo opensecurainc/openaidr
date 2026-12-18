@@ -39,7 +39,6 @@ type Pipeline = {
     session_high_risk_actions: number | null; user_high_risk_actions: number | null;
     idle_seconds: number | null; delivery_grace_seconds: number | null;
     risk_threshold: string | null; gap_policy: string | null; gap_wait_seconds: number | null;
-    max_concurrent: number | null; hourly_attempts: number | null;
   };
   availability?: {
     tenant_enabled: boolean; scheduling_enabled: boolean | null; worker_ready: boolean | null;
@@ -77,7 +76,7 @@ function StartCriteria({ data }: { data: Pipeline }) {
       </div>
       <div className="space-y-2"><h3 className="font-semibold">3. Admit and complete</h3>
         <p>The worker rechecks eligibility and must have capacity and enough budget for an attempt.{data.selection_policy === "risk_budget" && " Urgent cases still obey execution and spending limits."}</p>
-        <p className="text-muted-foreground">Concurrent investigations: {setting(criteria.max_concurrent)}. Hourly limit: {setting(criteria.hourly_attempts)} attempts.</p>
+        <p className="text-muted-foreground">Each investigation must fit within the remaining hourly and weekly credits.</p>
         <p>Only one investigation runs at a time per verified user. Previously reviewed evidence is not a blanket clearance for future activity.</p>
         <p><strong>Sessions inspected</strong> counts distinct sessions started in the selected date range that have a completed investigation. Queued, running, and inconclusive investigations are excluded from this count.</p>
       </div>

@@ -63,14 +63,17 @@ def claim(db, account):
         return admission.claim(db, job, connection, "test", expected_rate_version="test-rate", conn=conn)
 
 
-@pytest.mark.parametrize("large,seconds", [(False, 120), (True, 3600)])
-def test_large_targets_get_time_without_raising_the_reservation(db, account, monkeypatch, large, seconds):
+@pytest.mark.parametrize("large,base,seconds", [
+    (False, 120, 120), (True, 120, 3600), (False, 7200, 7200), (True, 7200, 7200),
+])
+def test_large_targets_get_time_without_raising_the_reservation(db, account, monkeypatch, large, base, seconds):
     wire = submissions._contracts()
     if large:
         # Simulate many small batches with the real serializer and SQL size estimate.
         monkeypatch.setattr(wire, "MAX_INPUT", 2)
         monkeypatch.setattr(wire, "BATCH_BYTES", 1)
     tenant_id = account[0].tenant_id
+    db.execute("UPDATE tenant_session_detection_settings SET max_runtime_seconds=$1 WHERE tenant_id=$2", base, tenant_id)
     assert admission.credit_status(db, tenant_id)["status"] == "available"
     start = db.scalar("SELECT clock_timestamp()")
     work = claim(db, account)
