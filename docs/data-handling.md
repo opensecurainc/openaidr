@@ -80,11 +80,14 @@ address and the time of the request. The server keeps a local copy and checks
 for updated prices daily. When a refresh fails, it keeps the previous rates
 and retries in an hour.
 
-When telemetry is enabled, the sensor downloads a public JSON pricing table
-from `raw.githubusercontent.com` to estimate local Codex costs. GitHub sees the
-connection's source IP address, request time, and the previous table's ETag
-when available. The request contains no device credentials, model names,
-prompts, or token counts. The sensor caches the rates for offline use.
+When telemetry is enabled, the sensor checks the same catalog for local
+estimates. Only an HTTP 401 response triggers a fallback to GitHub. The sensor
+asks `api.github.com` for the latest commit that changed the LiteLLM price
+file. For a new revision, it fetches that file from `raw.githubusercontent.com`
+at the specified commit. These requests use your proxy settings. GitHub can
+see the source IP address and request time. The requests contain no device
+credentials, model names, prompts or usage counts. The sensor keeps rates on
+disk for offline use.
 
 ## What the dashboard server keeps
 

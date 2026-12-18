@@ -237,14 +237,21 @@ databases are read. Existing installations import Codex and Claude usage only
 from before local collection began; Gemini imports once when support is first
 installed. This adds historical Gemini usage, not ongoing Gemini collection. The chart
 fills on its normal refresh; missing logs keep the existing zero totals.
-For local model cost estimates, a telemetry-enabled sensor reads LiteLLM's
-[public pricing catalog](https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json).
+For local model cost estimates, a telemetry-enabled sensor reads OpenAIDR's
+[first-party mirror of LiteLLM pricing](https://api.opensecura.ai/v1/pricing/models).
 Each device checks once a day on a staggered schedule. A new model can prompt
-an earlier check, at most once an hour. The background request goes to
-`raw.githubusercontent.com` through the configured proxy, with no device
-credentials, model names, prompts, or usage counts. GitHub receives the
-connection's source IP and request time. The sensor sends the previous ETag
-and keeps its last valid table on disk for offline use. About includes the
+an earlier check, at most once an hour. Only when `api.opensecura.ai` returns HTTP 401
+does the sensor ask `api.github.com` for the latest commit to LiteLLM's price file.
+If the revision changed, it downloads the file at that commit from
+`raw.githubusercontent.com`. New or changed rates apply from the commit time.
+Rates that match the previous snapshot keep their earlier start dates.
+Earlier calls can still use retained estimates.
+The next scheduled check starts with the OpenAIDR mirror again.
+
+All requests use the configured proxy settings and carry no workspace or device
+credentials, model names, prompts, or usage counts. GitHub can see the source
+IP address of fallback requests. If the download fails or GitHub access is
+blocked, the sensor keeps its last valid table on disk. About includes the
 [LiteLLM MIT notice](docs/about-model-pricing.png), also stored with the local cache.
 
 Provider-reported costs take precedence. For a Codex call without a reported
@@ -252,17 +259,24 @@ cost, the sensor matches the direct OpenAI model ID, input length, cache rates,
 and service tier. If the catalog lacks an applicable rate, the sensor tries
 the bundled quote for that exact model and tier. Usage preserves recorded costs,
 including zero. For a call without a recorded cost, the display can estimate
-its API equivalent from the current cached rate for the exact model and its
-retained token breakdown. The input length of each request determines any
-long-context rate. A missing service tier uses standard pricing. Older records
-combine cache writes with uncached input, so the estimate uses the input rate
-for that combined count. These estimates cover token pricing and can differ
+its API equivalent from the cached rate for the exact model when the call falls
+within that rate’s effective period and retains its pricing inputs. The device caches previous observed rates
+for its 30-day reporting window, evicts the oldest intervals if the cache reaches its size limit, and leaves gaps between observations unpriced when it has no applicable bundled quote. The input length of each request determines any
+long-context rate. A recorded request using the default tier uses standard pricing. Older calls with incomplete pricing evidence can stay unpriced.
+Until the first successful mirror download, devices that have an old offline
+cache can still use it for calls before the first fallback rate date.
+These estimates cover token pricing and can differ
 from charges for regional processing or other service options. Estimates can change when rates change and are labeled
 in the selected period. A missing model, applicable rate, or token breakdown
 leaves the cost unknown. Aggregates that no longer have individual inputs
 can also retain unknown costs. Expand [Usage details](docs/usage-estimates.png)
 for pricing coverage and history recovery diagnostics. The local calculation leaves server reports
 and stored costs intact. Rolling back removes the display estimates.
+The Codex history importer reads recorded thread speed changes and uses the
+tier active when usage was recorded. On upgrade, it replays retained Codex
+history within its existing cutoff and corrects stored estimates only when
+it can verify the original usage and prior quote. Compacted usage requires
+matching the full rollup. Corrections persist across a downgrade.
 
 Only usage metadata enters the local ledger, with no transcript content or
 historical uploads. Restarting resumes an interrupted import without adding
