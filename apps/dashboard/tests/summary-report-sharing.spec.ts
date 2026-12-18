@@ -153,7 +153,7 @@ test("unconfigured installations hide report sharing and non-admin roles cannot 
   const response = page.waitForResponse("**/api/v1/settings/summary-reports");
   const state = await setup(page, false);
   await response;
-  await expect(page.getByRole("region", { name: "Telemetry retention", exact: true })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Raw data retention", exact: true })).toBeVisible();
   const card = page.getByRole("region", { name: "Share reports with OpenSecura", exact: true });
   await expect(card).toHaveCount(0);
   expect(state.previews()).toBe(0);

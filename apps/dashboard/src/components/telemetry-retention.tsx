@@ -116,7 +116,7 @@ function RetentionForm({ settings, saved }: { settings: Retention; saved: (value
         <p className="text-sm text-muted-foreground">Automatic is unavailable until fresh measurements of the database disk are configured.</p>
       )}
       <p className="text-sm text-muted-foreground">
-        Applies to raw telemetry and event history. Saved investigation evidence, findings, cost summaries, audit records, and backups are retained separately.
+        Applies to raw telemetry, event history, saved raw evidence, and investigation inputs. Findings, investigation results, and security cases are kept until you delete them or remove the workspace. This policy does not control account metadata or backups.
         {" "}Cleanup removes whole days, so data can remain slightly longer than the selected period. Deleted telemetry cannot be restored by increasing retention.
       </p>
       <p className="text-sm" role="status">{settings.message}</p>
@@ -127,17 +127,17 @@ function RetentionForm({ settings, saved }: { settings: Retention; saved: (value
         </Button>
       ) : <p className="text-sm text-muted-foreground">An IT Admin can change this policy.</p>}
       <Dialog open={confirm} onOpenChange={(open) => { if (!busy) setConfirm(open); }}>
-        <DialogContent>
+        <DialogContent className="max-h-[85dvh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>Save telemetry retention?</DialogTitle>
+            <DialogTitle>Save raw data retention?</DialogTitle>
             <DialogDescription>
               {mode === "unlimited"
-                ? "Telemetry will have no age limit."
-                : `Telemetry older than ${label} becomes eligible for permanent deletion.`}
+                ? "Raw data will have no age limit."
+                : `Raw data older than ${label} becomes eligible for permanent deletion.`}
               {threshold === null
                 ? " Automatic disk cleanup will be disabled."
                 : ` Automatic cleanup can permanently delete younger telemetry when disk usage reaches ${threshold}%, and stops below ${threshold - 5}%.`}
-              {" "}This also applies to telemetry already stored. Saved evidence and findings are retained separately.
+              {" "}This also applies to existing raw data, including saved raw evidence and investigation inputs. Findings, investigation results, and security cases are retained until you delete them or remove the workspace.
             </DialogDescription>
           </DialogHeader>
           {error && <ErrorState message={error} />}
@@ -154,7 +154,7 @@ function RetentionForm({ settings, saved }: { settings: Retention; saved: (value
 export function TelemetryRetention() {
   const resource = useResource<Retention>("settings/telemetry-retention", 30000);
   return (
-    <PageSection title="Telemetry retention" description="Control how long raw telemetry and event history are kept."
+    <PageSection title="Raw data retention" description="Set how long raw telemetry, event history, and investigation evidence are kept. New tenants start with 30 days."
       action={<Button variant="outline" size="sm" disabled={resource.loading} onClick={() => void resource.reload()}>Refresh</Button>}>
       {resource.error && <ErrorState message={resource.error} onRetry={resource.reload} />}
       {resource.data

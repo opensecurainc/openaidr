@@ -1268,6 +1268,21 @@
         "tests/test_risk.py",
         "tests/test_risk_cases.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "33c0439ce74b3090a1d07c9d1e13b27ba30436bb",
+      "source_base_commit": "dbaf81b97da0e5abc3772455ce7ab1852e37f03a",
+      "target_base_commit": "ba068c80e3b23dac6717ba191f0709222ecaa5d8",
+      "paths": [
+        "apps/dashboard/src/components/dashboard-context.tsx",
+        "apps/dashboard/src/components/telemetry-retention.tsx",
+        "apps/dashboard/tests/app-inventory.spec.ts",
+        "apps/dashboard/tests/design.spec.ts",
+        "apps/dashboard/tests/history-import.spec.ts",
+        "apps/dashboard/tests/summary-report-sharing.spec.ts",
+        "apps/dashboard/tests/telemetry-retention.spec.ts"
+      ]
     }
   ]
 }

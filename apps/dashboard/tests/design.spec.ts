@@ -1407,7 +1407,7 @@ test("settings align summary cards, omit footer controls, and keep fixed rules o
   for (const width of [1440, 1280, 1024, 390, 320]) {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 1080 });
     await page.goto("/administration/settings");
-    for (const title of ["Tenant", "Current session", "Intelligence service", "Telemetry retention"]) {
+    for (const title of ["Tenant", "Current session", "Intelligence service", "Raw data retention"]) {
       await expect(page.getByRole("region", { name: title, exact: true })).toBeVisible();
     }
     await expect(page.getByRole("region", { name: "Share reports with OpenSecura", exact: true })).toHaveCount(0);

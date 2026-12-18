@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./dialog-fixture";
 
 type Settings = {
   mode: string | null;
@@ -41,7 +41,7 @@ async function retentionPage(page: Page, { role = "it_admin", available = true, 
     return route.fulfill({ status: 404, json: {} });
   });
   await page.goto("/administration/settings");
-  const card = page.getByRole("region", { name: "Telemetry retention", exact: true });
+  const card = page.getByRole("region", { name: "Raw data retention", exact: true });
   await expect(card.getByRole("group", { name: "Retention period", exact: true })).toBeVisible();
   return { card, writes };
 }
@@ -70,7 +70,7 @@ test("administrator saves both limits independently and cancellation preserves t
     await cleanup.getByRole("radio", { name: `${threshold}%`, exact: true }).check();
     await expect(period.getByRole("radio", { name: String(label), exact: true })).toBeChecked();
     await card.getByRole("button", { name: "Save retention", exact: true }).click();
-    if (mode === "unlimited") await expect(page.getByRole("dialog")).toContainText("Telemetry will have no age limit.");
+    if (mode === "unlimited") await expect(page.getByRole("dialog")).toContainText("Raw data will have no age limit.");
     await page.getByRole("button", { name: "Confirm retention", exact: true }).click();
     await expect(page.getByRole("dialog")).toBeHidden();
     expect(writes[index]).toEqual({ mode, cleanup_threshold_percent: threshold, version: index });
@@ -158,7 +158,7 @@ for (const mode of ["30", "automatic"]) test(`disk cleanup can be turned off fro
   await card.getByRole("radio", { name: "Turn off", exact: true }).check();
   expect(writes).toEqual([]);
   await card.getByRole("button", { name: "Save retention", exact: true }).click();
-  await expect(page.getByRole("dialog")).toContainText(mode === "automatic" ? "Telemetry will have no age limit." : "Telemetry older than 30 days");
+  await expect(page.getByRole("dialog")).toContainText(mode === "automatic" ? "Raw data will have no age limit." : "Raw data older than 30 days");
   await expect(page.getByRole("dialog")).toContainText("Automatic disk cleanup will be disabled.");
   await page.getByRole("button", { name: "Confirm retention", exact: true }).click();
   await expect(page.getByRole("dialog")).toBeHidden();
@@ -172,4 +172,24 @@ for (const mode of ["30", "automatic"]) test(`disk cleanup can be turned off fro
   await page.getByRole("button", { name: "Confirm retention", exact: true }).click();
   await expect(page.getByRole("dialog")).toBeHidden();
   expect(writes[1]).toEqual({ mode: "unlimited", cleanup_threshold_percent: null, version: 2 });
+});
+
+
+test("raw retention shows the new-tenant default and distinguishes evidence from retained results", async ({ page }, info) => {
+  const { card, writes } = await retentionPage(page, { mode: "30" });
+  await expect(card.getByRole("radio", { name: "30 days", exact: true })).toBeChecked();
+  await expect(card).toContainText("saved raw evidence");
+  await expect(card).toContainText("investigation results, and security cases are kept until you delete them");
+  await card.getByRole("radio", { name: "7 days", exact: true }).check();
+  await card.getByRole("button", { name: "Save retention", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Save raw data retention?", exact: true });
+  await expect(dialog).toContainText("Raw data older than 7 days");
+  await expect(dialog).toContainText("existing raw data, including saved raw evidence and investigation inputs");
+  await page.setViewportSize({ width: 390, height: 640 });
+  await dialog.getByRole("button", { name: "Confirm retention", exact: true }).scrollIntoViewIfNeeded();
+  await expect(dialog.getByRole("button", { name: "Confirm retention", exact: true })).toBeInViewport();
+  await page.screenshot({ path: info.outputPath("raw-retention.png") });
+  await dialog.getByRole("button", { name: "Confirm retention", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  expect(writes).toEqual([{ mode: "7", cleanup_threshold_percent: null, version: 1 }]);
 });
