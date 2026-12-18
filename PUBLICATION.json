@@ -534,6 +534,26 @@
         "tests/test_server_e2e.py",
         "tests/test_store.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "4a78cef40d0deb6167d1c0a86a98cac65c4b4ac3",
+      "source_base_commit": "127340924c5fa18c8b26aacdc31235e3d1e865b8",
+      "target_base_commit": "a0cbaf8ef7d563b57d55390d7743356a983a9b26",
+      "paths": [
+        "apps/dashboard/src/components/admin-pages.tsx",
+        "apps/dashboard/src/components/database-diagnostics.tsx",
+        "apps/dashboard/tests/database-diagnostics.spec.ts",
+        "docs/guide.md",
+        "src/openaidr/server/app.py",
+        "src/openaidr/server/config.py",
+        "src/openaidr/server/database_diagnostics.py",
+        "src/openaidr/server/query_history.py",
+        "src/openaidr/server/query_sources.py",
+        "src/openaidr/server/store.py",
+        "tests/test_database_diagnostics.py",
+        "tests/test_server_e2e.py"
+      ]
     }
   ]
 }

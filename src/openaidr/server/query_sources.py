@@ -11,12 +11,14 @@ from time import monotonic
 
 import psycopg
 from psycopg.sql import Composable
+from psycopg_pool import ConnectionPool
 
 from .database_diagnostics import query_label
 
 WINDOW_SECONDS = 300
 LEASE_SECONDS = 60
 MAX_OBSERVATIONS = 20_000
+MAX_CANCELLATION_SOURCES = 128
 
 # Only product labels and route templates may leave the collector. Client
 # headers are hints, never authentication or authorization inputs.
@@ -76,7 +78,8 @@ class Source:
     job: str = ""
 
 
-current_source = ContextVar("query_source", default=Source())
+UNKNOWN_SOURCE = Source()
+current_source = ContextVar("query_source", default=UNKNOWN_SOURCE)
 
 
 @contextmanager
@@ -110,6 +113,8 @@ class QuerySources:
         self.started = 0
         self.started_at = None
         self.dropped = 0
+        self.cancellations = {}
+        self.checkouts = {}
 
     def active(self):
         return monotonic() < self.until
@@ -118,6 +123,8 @@ class QuerySources:
         with self.lock:
             self.until = 0
             self.events.clear()
+            self.checkouts = {}
+            self.cancellations.clear()
             self.dropped = 0
 
     def record(self, query_id, label, source, elapsed_ms, failed, started):
@@ -138,11 +145,31 @@ class QuerySources:
         finally:
             self.lock.release()
 
+    def record_cancellation(self, source):
+        if not self.lock.acquire(blocking=False):
+            self.dropped += 1
+            return
+        try:
+            if self.active():
+                owner = source.job or source.endpoint or "Unknown source"
+                if owner not in self.cancellations and len(self.cancellations) >= MAX_CANCELLATION_SOURCES:
+                    owner = "Other sources"
+                self.cancellations[owner] = self.cancellations.get(owner, 0) + 1
+        finally:
+            self.lock.release()
+
+    def take_cancellations(self):
+        with self.lock:
+            counts, self.cancellations = self.cancellations, {}
+        return counts
+
     def read(self):
         now = monotonic()
         with self.lock:
             if now >= self.until:
                 self.events.clear()
+                self.checkouts = {}
+                self.cancellations.clear()
                 self.dropped = 0
                 self.started = now
                 self.started_at = datetime.now(timezone.utc).isoformat()
@@ -170,6 +197,31 @@ class QuerySources:
         )
 
 
+class SourcePool(ConnectionPool):
+    def __init__(self, *args, collector, **kwargs):
+        self.collector = collector
+        super().__init__(*args, **kwargs)
+
+    @contextmanager
+    def connection(self, timeout=None):
+        with super().connection(timeout) as conn:
+            source = current_source.get()
+            if not self.collector.active() or source == UNKNOWN_SOURCE:
+                yield conn
+                return
+            # Each checkout owns this backend exclusively. A new tuple distinguishes
+            # two consecutive checkouts even when both have the same source.
+            checkouts = self.collector.checkouts
+            pid = conn.info.backend_pid
+            checkout = (conn, source)
+            checkouts[pid] = checkout
+            try:
+                yield conn
+            finally:
+                if checkouts.get(pid) is checkout:
+                    checkouts.pop(pid, None)
+
+
 class SourceCursor(psycopg.Cursor):
     def __init__(self, *args, collector, **kwargs):
         super().__init__(*args, **kwargs)
@@ -180,13 +232,19 @@ class SourceCursor(psycopg.Cursor):
             return super().execute(query, params, **kwargs)
         started = monotonic()
         failed = True
+        cancelled = False
         try:
             result = super().execute(query, params, **kwargs)
             failed = False
             return result
+        except psycopg.errors.QueryCanceled:
+            cancelled = True
+            raise
         finally:
             elapsed_ms = (monotonic() - started) * 1000
             try:
+                if cancelled:
+                    self.collector.record_cancellation(current_source.get())
                 text = query.as_string(self.connection) if isinstance(query, Composable) else query
                 if isinstance(text, bytes):
                     text = text.decode(self.connection.info.encoding)
@@ -198,3 +256,13 @@ class SourceCursor(psycopg.Cursor):
             except Exception:
                 # Diagnostic failures must not alter query results or errors.
                 self.collector.dropped += 1
+
+    def executemany(self, *args, **kwargs):
+        try:
+            return super().executemany(*args, **kwargs)
+        except psycopg.errors.QueryCanceled:
+            try:
+                self.collector.record_cancellation(current_source.get())
+            except Exception:
+                self.collector.dropped += 1
+            raise

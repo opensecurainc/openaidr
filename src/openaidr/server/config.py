@@ -104,6 +104,7 @@ class Config:
     ingest_concurrency: int = 16
     host_metrics_path: str = ""
     database_diagnostics: bool = False
+    database_workload_history_path: str = ""
     telemetry_retention_disk_path: str = ""
     knowledge_mcp_key: str = field(default="", repr=False)
     knowledge_mcp_private_origins: str = ""
@@ -355,6 +356,7 @@ def from_env():
         db_statement_timeout_ms=int(env("DB_STATEMENT_TIMEOUT_MS", str(DEFAULT_DB_STATEMENT_TIMEOUT_MS))),
         ingest_concurrency=int(env("INGEST_CONCURRENCY", "16")),
         host_metrics_path=env("HOST_METRICS_PATH"),
+        database_workload_history_path=env("DATABASE_WORKLOAD_HISTORY_PATH"),
         database_diagnostics=env("DATABASE_DIAGNOSTICS", "false").lower() in ("true", "1"),
         telemetry_retention_disk_path=env("TELEMETRY_RETENTION_DISK_PATH"),
         knowledge_mcp_key=env("KNOWLEDGE_MCP_KEY"),

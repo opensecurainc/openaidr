@@ -1059,6 +1059,7 @@ def test_host_metrics_authorization_history_and_collection_outages(system, tmp_p
 
 def test_database_diagnostics_observation_privacy_and_authorization(system, monkeypatch):
     from openaidr.server import database_diagnostics as diagnostics
+    from openaidr.server.query_sources import Source, query_source
 
     client, st, app, unique = system
     endpoint = "/api/v1/system/diagnostics"
@@ -1077,6 +1078,9 @@ def test_database_diagnostics_observation_privacy_and_authorization(system, monk
     has_extension = st.scalar("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname='pg_stat_statements')")
     query = "SELECT sum(diagnostics_value) FROM generate_series(1,100000) AS diagnostics_value"
     st.scalar(query)
+    lock_id = uuid4().int % (2**62)
+    waiting_query = "SELECT pg_advisory_xact_lock($1), 'private-query-value'"
+    st.scalar(waiting_query, lock_id)
     collector = app.state.service.database_diagnostics
     assert client.get(endpoint).json()["status"] == "warming"
     collector.collect(st, tenant)
@@ -1110,25 +1114,42 @@ def test_database_diagnostics_observation_privacy_and_authorization(system, monk
         measured = next(row for row in result["queries"]["items"] if row["query_id"] == query_id)
         assert measured["calls"] == 3 and measured["total_exec_time"] > 0
         assert measured["label"] == "Read query"
+        assert measured["sampled_sources"] == []
     # A real waiting backend remains visible without exposing its SQL literal.
     import time
-    lock_id = uuid4().int % (2**62)
+    callers = [Source(page="Overview", card="Risk summary", endpoint="GET /api/v1/overview"),
+               Source(job="Risk assessment")]
+
+    def wait_for_lock(source):
+        with query_source(source):
+            st.scalar(waiting_query, lock_id)
+
     with st.transaction() as blocker, ThreadPoolExecutor(max_workers=1) as workers:
-        blocker.execute("SELECT pg_advisory_lock(%s)", (lock_id,))
-        pending = workers.submit(st.scalar, "SELECT pg_advisory_xact_lock($1), 'private-query-value'", lock_id)
-        try:
-            deadline = time.monotonic() + 3
-            while not st.scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event='advisory' AND query LIKE $1)", "%private-query-value%"):
-                assert time.monotonic() < deadline
-                time.sleep(0.01)
-            clock[0] += 30
-            collector.collect(st, tenant)
-            active = client.get(endpoint).json()
-            assert any(row["wait_event"] == "advisory" and row["label"] == "Read query" for row in active["active"])
-            assert "private-query-value" not in json.dumps(active)
-        finally:
-            blocker.execute("SELECT pg_advisory_unlock(%s)", (lock_id,))
-            pending.result(timeout=3)
+        for caller in callers:
+            blocker.execute("SELECT pg_advisory_lock(%s)", (lock_id,))
+            pending = workers.submit(wait_for_lock, caller)
+            try:
+                deadline = time.monotonic() + 3
+                while not st.scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event='advisory' AND query LIKE $1)", "%private-query-value%"):
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                clock[0] += 30
+                collector.collect(st, tenant)
+                active = client.get(endpoint).json()
+                assert "private-query-value" not in json.dumps(active)
+                waiting = next(row for row in active["active"] if row["wait_event"] == "advisory")
+                assert waiting["label"] == "Read query"
+            finally:
+                blocker.execute("SELECT pg_advisory_unlock(%s)", (lock_id,))
+                pending.result(timeout=3)
+    clock[0] += 30
+    collector.collect(st, tenant)
+    active = client.get(endpoint).json()
+    assert "private-query-value" not in json.dumps(active)
+    if has_extension:
+        measured = next(row for row in active["queries"]["items"] if row["query_id"] == waiting["query_id"])
+        assert measured["calls"] == 2
+        assert measured["sampled_sources"] == [vars(caller) for caller in callers]
     clock[0] += 61
     stale = client.get(endpoint).json()
     assert stale["stale"] and stale["checked_at"] == active["checked_at"]
@@ -1152,13 +1173,18 @@ def test_database_diagnostics_observation_privacy_and_authorization(system, monk
 
 def test_database_diagnostics_collect_without_requests_and_stop_with_server(system, monkeypatch):
     from openaidr.server import database_diagnostics as diagnostics
+    from openaidr.server.query_sources import Source, query_source
 
     _, st, _, unique = system
     tenant = st.bootstrap_tenant("Background diagnostics", unique)["tenant"]["id"]
     user = st.create_user(tenant, unique + "@background.test", "Operator", "unused", "owner")
     session = st.create_session(user["id"], tenant)
     # Shorten the real timer; keep collection and PostgreSQL unmodified.
-    monkeypatch.setattr(diagnostics, "SAMPLE_SECONDS", 1)
+    monkeypatch.setattr(diagnostics, "SAMPLE_SECONDS", 2)
+    has_extension = st.scalar("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname='pg_stat_statements')")
+    short_query = "SELECT pg_sleep($1) AS diagnostics_short_probe"
+    st.scalar(short_query, 0.0)
+    source = Source(job="Short query test")
     cfg = Config(database_url=st.url, tenant_id=tenant, database_diagnostics=True, cost_processing=False)
     cfg.set_services("api")
     app = create_app(cfg, st)
@@ -1176,8 +1202,19 @@ def test_database_diagnostics_collect_without_requests_and_stop_with_server(syst
     with TestClient(app) as client:
         first = observed(lambda row: row["status"] == "ok")
         assert first["window_seconds"] == 0
-        st.scalar("SELECT 42")
-        observed(lambda row: row.get("window_seconds", 0) >= 1 and row["sources"]["items"])
+        with query_source(source):
+            st.scalar(short_query, 0.65)
+        # The query ends before the next ranking snapshot. Its source can only
+        # come from the faster activity probes between snapshots.
+        assert collector.read()["checked_at"] == first["checked_at"]
+        ranked = observed(lambda row: row.get("window_seconds", 0) >= 2 and row["sources"]["items"])
+        if has_extension:
+            query_id = st.scalar("""SELECT queryid::text FROM public.pg_stat_statements
+                WHERE query LIKE 'SELECT pg_sleep(%diagnostics_short_probe'
+                  AND dbid=(SELECT oid FROM pg_database WHERE datname=current_database())""")
+            measured = next(row for row in ranked["queries"]["items"] if row["query_id"] == query_id)
+            assert measured["calls"] == 1
+            assert measured["sampled_sources"] == [vars(source)]
         with st.transaction() as blocker:
             blocker.execute("LOCK TABLE tenants IN ACCESS EXCLUSIVE MODE")
             failed = observed(lambda row: row["status"] == "unavailable")
@@ -1185,15 +1222,15 @@ def test_database_diagnostics_collect_without_requests_and_stop_with_server(syst
             assert not st.query_sources.active()
         recovered = observed(lambda row: row["status"] == "ok")
         assert recovered["window_seconds"] == 0
-        observed(lambda row: row.get("window_seconds", 0) >= 1)
+        observed(lambda row: row.get("window_seconds", 0) >= 2)
         # No diagnostics request has been made since server startup.
         client.cookies.set(CONSOLE_COOKIE, session)
         result = client.get("/api/v1/system/diagnostics").json()
-        assert result["window_seconds"] >= 1 and not result["stale"]
+        assert result["window_seconds"] >= 2 and not result["stale"]
         assert result["scans"]["status"] == "ok"
     assert not st.query_sources.active()
     stopped = collector.read()["checked_at"]
-    time.sleep(1.1)
+    time.sleep(2.1)
     assert collector.read()["checked_at"] == stopped
     # A new lifespan starts a new baseline, even when the app object is reused.
     with TestClient(app):
@@ -1204,7 +1241,7 @@ def test_database_diagnostics_collect_without_requests_and_stop_with_server(syst
 # Drive each worker explicitly so unrelated startup jobs cannot fill the top 20
 # query groups or run while this test deliberately breaks the observer.
 @pytest.mark.parametrize("system", ["explicit_workers"], indirect=True)
-def test_query_source_requests_workers_and_database_errors(system, monkeypatch):
+def test_query_source_requests_workers_and_database_errors(system, monkeypatch, tmp_path):
     from openaidr.server import database_diagnostics as diagnostics
     from openaidr.server.query_sources import Source, current_source, query_source, source_job
     from openaidr.server.guardrail.storage import risk_store
@@ -1245,6 +1282,10 @@ def test_query_source_requests_workers_and_database_errors(system, monkeypatch):
     st.query_sources.read()
 
     # The worker uses a separate connection pool and the same bounded collector.
+    from openaidr.server import query_history
+    collector.history_path = tmp_path / "workload.sqlite3"
+    collector.collect(st, tenant)
+    monkeypatch.setattr(query_history, "INTERVAL_SECONDS", 30)
     worker_store = risk_store(st)
     try:
         async def work():
@@ -1252,6 +1293,14 @@ def test_query_source_requests_workers_and_database_errors(system, monkeypatch):
         assert asyncio.run(source_job("Risk assessment", work())) == "private-bound-value"
         with query_source(Source(job="Risk assessment")), pytest.raises(psycopg.errors.DivisionByZero):
             worker_store.scalar("SELECT 1/0, 'private-sql-literal'")
+        with query_source(Source(job="Bounded worker")), worker_store.transaction() as connection:
+            connection.execute("SET LOCAL statement_timeout='5ms'")
+            for batch in (False, True):
+                with pytest.raises(psycopg.errors.QueryCanceled), connection.transaction():
+                    if batch:
+                        connection.cursor().executemany("SELECT pg_sleep(%s)", [(1,), (1,)])
+                    else:
+                        connection.execute("SELECT pg_sleep(1), 'private-timeout-evidence'")
         # A diagnostic collector failure must preserve the real result and error.
         with monkeypatch.context() as patch:
             def broken(*args):
@@ -1270,6 +1319,10 @@ def test_query_source_requests_workers_and_database_errors(system, monkeypatch):
     collector.collect(st, tenant)
     result = client.get(endpoint).json()
     assert result["sources"]["dropped_observations"] == 2
+    archive = result["workload_history"]
+    assert archive["status"] == "ok" and archive["cancellations"] == {"Bounded worker": 2}
+    assert archive["limited_sources"]
+    assert b"private-timeout-evidence" not in collector.history_path.read_bytes()
     rows = result["sources"]["items"]
     assert any(row["source"]["job"] == "Risk assessment" and row["calls"] == 1 for row in rows)
     assert any(row["source"]["job"] == "Risk assessment" and row["failures"] == 1 for row in rows)
@@ -1521,7 +1574,9 @@ def test_page_chat_followups_provider_failures_and_budget(chat_system):
 
 @pytest.mark.parametrize("streaming", [False, True])
 def test_page_chat_concurrency_keeps_authentication_available(chat_system, monkeypatch, streaming):
-    client, _, _, _, _, sent, _, payload = chat_system
+    client, _, app, _, _, sent, _, payload = chat_system
+    path = "/v1/services/assistant/respond" if CUSTOMER else "/v1/assistant/respond"
+    assistant_url = app.state.service.cfg.intelligence_origin + path
     upstream = httpx.HTTPTransport.handle_request
     async_upstream = httpx.AsyncHTTPTransport.handle_async_request
     started = threading.Condition()
@@ -1530,6 +1585,8 @@ def test_page_chat_concurrency_keeps_authentication_available(chat_system, monke
 
     def slow_provider(transport, request):
         nonlocal entered
+        if str(request.url) != assistant_url:
+            return upstream(transport, request)
         with started:
             entered += 1
             started.notify_all()
@@ -1539,6 +1596,8 @@ def test_page_chat_concurrency_keeps_authentication_available(chat_system, monke
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", slow_provider)
     async def slow_async_provider(transport, request):
         nonlocal entered
+        if str(request.url) != assistant_url:
+            return await async_upstream(transport, request)
         with started:
             entered += 1
             started.notify_all()

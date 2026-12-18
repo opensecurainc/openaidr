@@ -221,7 +221,7 @@ class Service:
         self.link_checker = None
         self.cost_cache = CostCache()
         self.telemetry_cache = OverviewCache()
-        self.database_diagnostics = Diagnostics()
+        self.database_diagnostics = Diagnostics(cfg.database_workload_history_path)
         self.skill_content = ContentBuffer()
         from .uploads import UploadBuffer
 

@@ -21,7 +21,7 @@ from pathlib import Path
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from psycopg_pool import ConnectionPool, PoolTimeout, TooManyRequests
+from psycopg_pool import PoolTimeout, TooManyRequests
 from openaidr.core.event import validate_evidence
 from openaidr.core.redact import redact_string
 from . import _sql as sql
@@ -29,7 +29,7 @@ from .config import DEFAULT_DB_STATEMENT_TIMEOUT_MS, PLATFORM_AVAILABLE, validat
 from .model import finish, SEVERITIES
 from .permissions import LEGACY_ROLES, normalize_roles
 from .telemetry_events import translate_export
-from .query_sources import QuerySources, SourceCursor
+from .query_sources import QuerySources, SourceCursor, SourcePool
 from .config import PLATFORM_AVAILABLE
 
 if PLATFORM_AVAILABLE:
@@ -367,8 +367,9 @@ class Store(PlatformStore):
                 configure = None
                 if restricted or db_statement_timeout_ms is not None:
                     configure = partial(_configure_connection, milliseconds=db_statement_timeout_ms, restricted=restricted)
-                pool = ConnectionPool(
+                pool = SourcePool(
                     url,
+                    collector=self.query_sources,
                     kwargs={
                         **(BOUNDED_NETWORK_OPTIONS if restricted else {}),
                         "row_factory": dict_row,

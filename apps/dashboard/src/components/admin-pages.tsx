@@ -23,7 +23,7 @@ import {
 import { useDashboard } from "@/components/dashboard-context";
 import { DatabaseHealthPanel } from "@/components/database-health";
 import { HostMetricsPanel } from "@/components/host-metrics";
-import { DatabaseDiagnosticsPanel } from "@/components/database-diagnostics";
+import { DatabaseDiagnosticsPanel, WorkloadWarning, type Diagnostics } from "@/components/database-diagnostics";
 import { TelemetryRetention } from "@/components/telemetry-retention";
 import { SlackNotifications } from "@/components/slack-notifications";
 import { SupportSettings } from "@/components/support";
@@ -576,6 +576,8 @@ export function ServerPage() {
   const { dateTime, timeZone } = useTimeZone();
   const { user } = useDashboard();
   const resource = useResource<SystemStatus>(user ? "system/status" : null, 30000, false, { sourceCard: "server-status" });
+  const canReadDiagnostics = hasRole(user, "it_admin");
+  const diagnostics = useResource<Diagnostics>(canReadDiagnostics ? "system/diagnostics" : null, 30000, true, { sourceCard: "database-diagnostics" });
   const status = resource.data;
   const detect = status?.services.find((item) => item.name === "detect");
   const heartbeats = new Map<string, string[]>();
@@ -645,8 +647,9 @@ export function ServerPage() {
         </PageSection>
         <DatabaseHealthPanel connection={status?.database} connectionStale={Boolean(resource.error)} />
       </div>
+      {canReadDiagnostics && <WorkloadWarning data={diagnostics.data} failed={Boolean(diagnostics.error)} />}
       <HostMetricsPanel />
-      <DatabaseDiagnosticsPanel />
+      {canReadDiagnostics && <div id="postgresql-diagnostics" className="scroll-mt-16"><DatabaseDiagnosticsPanel resource={diagnostics} /></div>}
       <PageNotice title="Reading component status" collapsible>
         <p>
           A missing heartbeat means the component has not reported. It does not
