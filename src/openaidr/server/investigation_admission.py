@@ -7,6 +7,18 @@ from . import detection_selection, investigation_submissions as submissions, ses
 from .store import new_id
 
 
+_RECEIPTS = """FROM session_investigation_attempts a JOIN session_investigation_jobs j ON j.id=a.job_id AND j.tenant_id=a.tenant_id
+    LEFT JOIN service_credit_receipts r ON r.tenant_id=a.tenant_id AND r.request_id=a.id
+      AND r.api_tenant_id=a.tenant_id AND r.service='investigations' AND r.origin=a.admission_origin"""
+# A released attempt holds nothing only when no paid request can exist: it was
+# never dispatched, or its submission stopped before any create request left.
+_UNSENT = "a.state='released' AND (a.dispatched_at IS NULL OR a.released_unsent)"
+_UNKNOWN = f"""a.reserved_credits_microcredits IS NULL
+      AND r.state IS DISTINCT FROM 'disabled' AND r.state IS DISTINCT FROM 'released'
+      AND r.state IS DISTINCT FROM 'settled'
+      AND NOT ({_UNSENT})"""
+
+
 def claim(st, job_id, connection, worker_id, *, expected_rate_version=None, conn):
     """Reserve one protocol4 attempt inside the caller's short transaction.
 
@@ -53,38 +65,28 @@ def claim(st, job_id, connection, worker_id, *, expected_rate_version=None, conn
     if settings["selection_policy"] == "risk_budget" and not detection_selection.admit(st, job, settings, conn):
         return None
     window = st.scalar("SELECT date_trunc('hour',$1::timestamptz AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'", now, conn=conn)
-    usage = st.one("""SELECT count(*) FILTER(WHERE a.state<>'released') AS attempts,
+    usage = st.one(f"""SELECT count(*) FILTER(WHERE a.state<>'released') AS attempts,
         COALESCE(sum(CASE
           WHEN r.state IN ('disabled','released') THEN 0
           WHEN r.state='settled' THEN r.charged_microcredits
-          WHEN a.state='released' AND a.dispatched_at IS NULL THEN 0
+          WHEN {_UNSENT} THEN 0
           ELSE a.reserved_credits_microcredits END) FILTER(WHERE j.protocol_version IN (3,4)),0) AS credits,
-        COALESCE(bool_or(a.reserved_credits_microcredits IS NULL
-          AND r.state IS DISTINCT FROM 'disabled' AND r.state IS DISTINCT FROM 'released'
-          AND r.state IS DISTINCT FROM 'settled'
-          AND NOT (a.state='released' AND a.dispatched_at IS NULL))
+        COALESCE(bool_or({_UNKNOWN})
           FILTER(WHERE j.protocol_version IN (3,4)),false) AS unknown
-        FROM session_investigation_attempts a JOIN session_investigation_jobs j ON j.id=a.job_id AND j.tenant_id=a.tenant_id
-        LEFT JOIN service_credit_receipts r ON r.tenant_id=a.tenant_id AND r.request_id=a.id
-          AND r.api_tenant_id=a.tenant_id AND r.service='investigations' AND r.origin=a.admission_origin
+        {_RECEIPTS}
         WHERE a.tenant_id=$1 AND a.window_start=$2""", tenant, window, conn=conn)
     if usage["unknown"] or usage["attempts"] >= settings["hourly_attempts"] or usage["credits"] + limits["ceiling"] > limits["hourly"]:
         return None
     if limits["weekly"] is not None:
         # Settlement starts the seven-day charge window. Unresolved reservations
         # remain held regardless of age; a missing or foreign receipt cannot free them.
-        weekly = st.one("""SELECT COALESCE(sum(CASE
+        weekly = st.one(f"""SELECT COALESCE(sum(CASE
               WHEN r.state IN ('disabled','released') THEN 0
               WHEN r.state='settled' THEN CASE WHEN r.updated_at>$2 THEN r.charged_microcredits ELSE 0 END
-              WHEN a.state='released' AND a.dispatched_at IS NULL THEN 0
+              WHEN {_UNSENT} THEN 0
               ELSE a.reserved_credits_microcredits END),0) AS credits,
-            COALESCE(bool_or(a.reserved_credits_microcredits IS NULL
-              AND r.state IS DISTINCT FROM 'disabled' AND r.state IS DISTINCT FROM 'released'
-              AND r.state IS DISTINCT FROM 'settled'
-              AND NOT (a.state='released' AND a.dispatched_at IS NULL)),false) AS unknown
-            FROM session_investigation_attempts a JOIN session_investigation_jobs j ON j.id=a.job_id AND j.tenant_id=a.tenant_id
-            LEFT JOIN service_credit_receipts r ON r.tenant_id=a.tenant_id AND r.request_id=a.id
-              AND r.api_tenant_id=a.tenant_id AND r.service='investigations' AND r.origin=a.admission_origin
+            COALESCE(bool_or({_UNKNOWN}),false) AS unknown
+            {_RECEIPTS}
             WHERE a.tenant_id=$1 AND j.protocol_version IN (3,4)""", tenant, now - timedelta(days=7), conn=conn)
         if weekly["unknown"] or weekly["credits"] + limits["ceiling"] > limits["weekly"]:
             return None

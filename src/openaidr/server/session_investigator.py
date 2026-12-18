@@ -1755,7 +1755,13 @@ def _publish_validated(st, c, coverage, result):
     }
 
 
-def stop_attempt(st, claim, code, *, retryable=False, conn=None):
+def stop_attempt(st, claim, code, *, retryable=False, unsent=False, conn=None):
+    """Stop the claimed attempt.
+
+    ``unsent`` is set only by callers that hold the submission row and found no
+    create marker: a complete job that never sent a request releases its
+    reservation instead of holding it as an uncertain dispatch.
+    """
     with st.transaction() if conn is None else nullcontext(conn) as conn:
         rows = st.many(
             "SELECT * FROM session_investigation_jobs WHERE id=$1 FOR UPDATE",
@@ -1790,7 +1796,7 @@ def stop_attempt(st, claim, code, *, retryable=False, conn=None):
             if active:
                 if not complete:
                     aggregation._uncertain_requests(st, attempt["id"], conn, now)
-                unused = attempt["dispatched_at"] is None
+                unused = attempt["dispatched_at"] is None or complete and unsent
                 retry = bool(
                     unused
                     and not complete
@@ -1800,12 +1806,14 @@ def stop_attempt(st, claim, code, *, retryable=False, conn=None):
                 )
                 report = terminal_report(st, job, attempt, code, conn)
                 st.execute(
-                    """UPDATE session_investigation_attempts SET state=$2,completed_at=$3,report=$4,result=$5 WHERE id=$1""",
+                    """UPDATE session_investigation_attempts SET state=$2,completed_at=$3,report=$4,result=$5,
+                              released_unsent=$6 WHERE id=$1""",
                     attempt["id"],
                     "released" if unused else "uncertain",
                     now,
                     Jsonb(report),
                     Jsonb({"reason": code}),
+                    complete and unsent,
                     conn=conn,
                 )
                 st.execute(

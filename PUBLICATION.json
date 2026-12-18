@@ -750,6 +750,21 @@
         "src/openaidr/server/migrations/0195_investigation_submission_status.sql",
         "tests/test_investigation_storage.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "4c4c436d28a633774c23e3d7f077858671ca2b17",
+      "source_base_commit": "18b9ab17b24f17dd259158c1ad49989b72058733",
+      "target_base_commit": "19c934a56bd3c9b1e13440454f5902364e70c19b",
+      "paths": [
+        "src/openaidr/server/investigation_admission.py",
+        "src/openaidr/server/investigation_controller.py",
+        "src/openaidr/server/investigation_recovery.py",
+        "src/openaidr/server/investigation_submissions.py",
+        "src/openaidr/server/migrations/0196_investigation_create_started.sql",
+        "src/openaidr/server/session_investigator.py",
+        "tests/test_investigation_storage.py"
+      ]
     }
   ]
 }

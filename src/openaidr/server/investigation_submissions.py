@@ -70,8 +70,8 @@ def save(st, tenant, attempt_id, connection, request, *, conn):
             raise ValueError("Investigation request differs from captured admission")
     digest = wire.digest(request)
     st.execute("""INSERT INTO session_investigation_submissions
-        (attempt_id,tenant_id,origin,api_tenant_id,request,request_sha256)
-        VALUES($1,$2,$3,$2,$4,$5) ON CONFLICT DO NOTHING""",
+        (attempt_id,tenant_id,origin,api_tenant_id,request,request_sha256,create_started_at)
+        VALUES($1,$2,$3,$2,$4,$5,NULL) ON CONFLICT DO NOTHING""",
         attempt_id, tenant, connection.origin, raw.decode(), digest, conn=conn)
     row = st.one("""SELECT * FROM session_investigation_submissions
         WHERE attempt_id=$1 AND tenant_id=$2 FOR UPDATE""", attempt_id, tenant, conn=conn)
