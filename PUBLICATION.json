@@ -795,6 +795,26 @@
       "paths": [
         "tests/test_session_ownership.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "9f7c124de42d02463d68295b235318844e03ada0",
+      "source_base_commit": "1aa31598d91da64c7082e2e49fd86ab5afa6c9ca",
+      "target_base_commit": "192052c5c60c634b824173658c01c9be3ef98abb",
+      "paths": [
+        "tests/conftest.py",
+        "tests/test_overview_summary.py",
+        "tests/test_server_e2e.py"
+      ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "cb58715f5fad8ed0d6e39adb62cc0dd69b84372d",
+      "source_base_commit": "c4837849f62939d01f587de9a7e24a5ca9699d15",
+      "target_base_commit": "192052c5c60c634b824173658c01c9be3ef98abb",
+      "paths": [
+        "tests/test_hook_backend.py"
+      ]
     }
   ]
 }

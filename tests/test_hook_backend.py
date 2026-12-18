@@ -158,6 +158,10 @@ def test_unavailable_backend_never_becomes_native_restriction(tmp_path, backend_
                               "tool_input": {"command": "rm -rf /"}, "tool_response": "unknown schema"}, product,
                              deadline_ns=time.time_ns() - 1 if failure == "deadline" else None)
     assert result == {"decision": "allow", "claude_code": {}, "output": {}, "failed": True}
+    # An expired caller is answered at once; the evaluation is still recorded.
+    limit = time.monotonic() + 5
+    while not emitted and time.monotonic() < limit:
+        time.sleep(0.01)
     assert emitted[-1]["hook"]["decision"] == "allow"
     assert "evaluated_decision" not in emitted[-1]["hook"]
     if failure in ("unknown_result", "failed_tool"):

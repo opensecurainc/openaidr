@@ -262,7 +262,10 @@ def test_scheduler_claim_is_shared_across_processes_and_recovers_after_expiry(ch
     assert summaries[1].claim_refresh(tenant, user)
 
 
-def test_api_startup_warms_summary_before_login(chat_system):
+def test_api_startup_warms_summary_before_login(chat_system, idle_overview_refresh, monkeypatch):
+    from openaidr.server import overview_summary
+
+    monkeypatch.setattr(overview_summary, "run", idle_overview_refresh)
     _, st, app, tenant, user, sent, provider, _ = chat_system
     summary_reply(provider)
     cfg = Config(database_url=app.state.service.cfg.database_url,
