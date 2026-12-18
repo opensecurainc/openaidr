@@ -2,11 +2,13 @@
 
 from . import customer_views
 
+import base64
 import secrets
 import re
 import time
 import uuid
 from datetime import timedelta
+from decimal import Decimal
 
 from psycopg.types.json import Jsonb
 
@@ -159,7 +161,7 @@ def _receive(st, sensor, data, buffer, cid, sha, size, observed_at, content, *, 
                 and not (row and row["status"] == "running" and row["lease_until"] and row["lease_until"] > now())):
             needs_content = True
         if content and needs_content:
-            staged = (time.monotonic() + buffer.TTL, buffer.check_capacity(data["files"]), dict(data["files"]))
+            staged = (time.monotonic() + buffer.TTL, buffer.check_capacity(tenant, data["files"]), dict(data["files"]))
         if not existing:
             quota = st.one(
                 "SELECT count(*) AS bundles FROM skill_bundles WHERE tenant_id=$1",
@@ -216,6 +218,7 @@ def claim(st, tenant, profile, buffer, *, llm_profile=None, model_binding=None,
     with buffer.lock:
         buffer.prune()
         buffer.profile = profile
+        buffer.profile_tenant = tenant
         if llm_profile is not None:
             require(isinstance(llm_profile, str) and 0 < len(llm_profile) <= 256, "invalid LLM profile")
             buffer.llm_profile, buffer.llm_seen, buffer.llm_protocol = llm_profile, time.monotonic(), worker_protocol
@@ -233,6 +236,15 @@ def claim(st, tenant, profile, buffer, *, llm_profile=None, model_binding=None,
 def _claim(st, tenant, profile, buffer, *, model_binding=None, worker_protocol=skill_llm.LEGACY_PROTOCOL):
     hashes = [sha for owner, sha in buffer.items if owner == tenant]
     with st.transaction() as conn:
+        abandoned = st.many("""SELECT sha256 FROM skill_bundles
+            WHERE tenant_id=$1 AND status='running' AND worker_protocol='skills-service-v1'
+            AND lease_until<=clock_timestamp() ORDER BY sha256 FOR UPDATE SKIP LOCKED""", tenant, conn=conn)
+        # Recheck service work after taking its bundle lock. The worker lease
+        # ended, but its paid request identity must remain held for recovery.
+        st.execute(f"""UPDATE skill_bundles b SET status='failed',
+            error='Scan lease expired before a usable result was published.',updated_at=clock_timestamp()
+            WHERE b.tenant_id=$1 AND b.sha256=ANY($2::text[]) AND {HELD_SCAN}""",
+            tenant, [item["sha256"] for item in abandoned], conn=conn)
         expired = st.many(
             """SELECT sha256 FROM skill_bundles
             WHERE tenant_id=$1 AND NOT (sha256=ANY($3::text[]))
@@ -444,135 +456,316 @@ def worker_request(st, cfg, authorization, operation, data, buffer, *, customer=
 
 
 # Only a bundle with complete collection can establish identity across devices.
-BASE = """WITH copies AS (
+FACTS = {
+    "bundle_complete": "(b.manifest->>'complete')::boolean",
+    "report_complete": "(b.report->>'complete')::boolean",
+    "llm_cache": "(b.report->>'llm_cache')::boolean",
+    "intel_expires_at": "(b.report->>'intel_expires_at')::timestamptz",
+    "needs_attention": "(b.report->>'needs_attention')::boolean",
+    "score": "(b.report->>'score')::int",
+}
+
+
+def _base(per_bundle=False, *, count_users=False):
+    # The list reads every installation in the tenant. It extracts these values
+    # once per bundle; narrower readers extract them only for the copies they keep.
+    fact = (lambda name: "b." + name) if per_bundle else FACTS.__getitem__
+    facts = """facts AS MATERIALIZED (
+        SELECT b.tenant_id,b.sha256,b.content_bytes,b.completed_at,b.status,(b.manifest->>'complete')::boolean AS bundle_complete,
+            r.complete AS report_complete,r.llm_cache,r.intel_expires_at,r.needs_attention,r.score,
+            COALESCE(jsonb_array_length(r.issues),0) AS matches,
+            CASE WHEN jsonb_typeof(r.coverage->'percent')='number'
+                 THEN (r.coverage->>'percent')::numeric END AS coverage_percent,
+            CASE WHEN $3<>'' THEN EXISTS (
+                SELECT FROM jsonb_array_elements(r.issues) i
+                WHERE position(lower($3) in lower(i->>'rule'))>0
+                   OR position(lower($3) in lower(i->>'title'))>0
+            ) ELSE false END AS finding_hit
+        FROM skill_bundles b LEFT JOIN LATERAL jsonb_to_record(b.report)
+            AS r(complete boolean,llm_cache boolean,intel_expires_at timestamptz,
+                 needs_attention boolean,score int,issues jsonb,coverage jsonb) ON true
+        WHERE b.tenant_id=$1
+    ), """ if per_bundle else ""
+    devices = "count(DISTINCT sensor_id)"
+    table = "facts" if per_bundle else "skill_bundles"
+    bundle_details = "b.completed_at" if per_bundle else "b.manifest,b.report,b.completed_at,b.error,b.scanner_profile"
+    search_filter = " FILTER (WHERE $3<>'')" if per_bundle else ""
+    list_counts = list_facts = ""
+    if per_bundle:
+        scope = " FILTER (WHERE $6='' OR agent=$6)"
+        devices += scope
+        list_facts = ",b.matches,b.finding_hit,b.coverage_percent"
+        # The sensor stores a declared skill author in publisher. Search every copy.
+        list_counts = f"""count(DISTINCT NULLIF(path,'')){scope}::int AS locations,
+            max(coverage_percent) AS coverage_percent,COALESCE(max(matches),0) AS matches,
+            bool_or(finding_hit OR position(lower($3) in lower(publisher))>0 OR
+                position(lower($3) in lower(metadata->>'author'))>0) AS search_hit,"""
+        if count_users:
+            list_counts += f"NULLIF(count(DISTINCT reported_user){scope},0)::int AS users,"
+    # Only a bundle with complete collection can establish identity across devices.
+    return f"""WITH {facts}copies AS (
     SELECT c.id,c.name,c.path,c.version,c.publisher,c.metadata,c.sensor_id,c.last_seen_at,
         s.hostname,s.disabled,r.scope,r.status AS root_status,
-        b.sha256,b.content_bytes AS size_bytes,(b.manifest->>'complete')::boolean AS bundle_complete,
-        b.manifest,b.report,b.completed_at,b.error,b.scanner_profile,
-        CASE WHEN b.sha256 IS NOT NULL AND (b.manifest->>'complete')::boolean THEN b.sha256 ELSE c.id::text END AS skill_id,
+        COALESCE(NULLIF(r.user_name,''),NULLIF(s.username,'')) AS reported_user,
+        CASE
+            WHEN replace(lower(c.path),chr(92),'/') ~ '/[.]workbuddy(-ai)?/' THEN 'WorkBuddy'
+            WHEN replace(lower(c.path),chr(92),'/') ~ '/[.]claude/' THEN 'Claude Code'
+            WHEN replace(lower(c.path),chr(92),'/') ~ '/([.]codex|etc/codex)/' THEN 'Codex'
+            WHEN replace(lower(c.path),chr(92),'/') ~ '/[.]kiro/' THEN 'Kiro'
+            ELSE 'Unknown agent' END AS agent,
+        b.sha256,b.content_bytes AS size_bytes,{fact("bundle_complete")} AS bundle_complete,
+        {bundle_details},
+        CASE WHEN b.sha256 IS NOT NULL AND {fact("bundle_complete")} THEN b.sha256 ELSE c.id::text END AS skill_id,
         CASE WHEN b.sha256 IS NULL THEN 'pending'
-             WHEN b.status='complete' AND (NOT (b.report->>'complete')::boolean OR r.status<>'ok') THEN 'partial'
+             WHEN b.status='complete' AND (NOT {fact("report_complete")} OR r.status<>'ok') THEN 'partial'
              WHEN b.status='complete' AND (
-                 b.completed_at < now()-interval '1 day' AND NOT COALESCE((b.report->>'llm_cache')::boolean,false)
-                 OR (b.report->>'intel_expires_at')::timestamptz<=now()) THEN 'stale'
+                 b.completed_at < now()-interval '1 day' AND NOT COALESCE({fact("llm_cache")},false)
+                 OR {fact("intel_expires_at")}<=now()) THEN 'stale'
              ELSE b.status END AS scan_status,
-        COALESCE((b.report->>'needs_attention')::boolean,false) AS needs_attention
+        COALESCE({fact("needs_attention")},false) AS needs_attention,{fact("score")} AS score{list_facts}
     FROM inventory_components c JOIN inventory_roots r ON r.id=c.root_id AND r.tenant_id=c.tenant_id
     JOIN sensors s ON s.id=c.sensor_id AND s.tenant_id=c.tenant_id
     LEFT JOIN skill_installations i ON i.component_id=c.id AND i.tenant_id=c.tenant_id AND i.observed_at=c.last_seen_at
-    LEFT JOIN skill_bundles b ON b.tenant_id=i.tenant_id AND b.sha256=i.sha256
+    LEFT JOIN {table} b ON b.tenant_id=i.tenant_id AND b.sha256=i.sha256
     WHERE c.tenant_id=$1 AND c.kind='skill' AND s.deleted_at IS NULL
 ), aggregated AS (
-    SELECT skill_id AS id,min(name) AS name,count(*)::int AS installations,count(DISTINCT sensor_id)::int AS devices,
-        max(last_seen_at) AS last_seen_at,bool_or(needs_attention) AS needs_attention,
+    SELECT skill_id AS id,min(name) AS name,count(*)::int AS installations,{devices}::int AS devices,
+        {list_counts}max(last_seen_at) AS last_seen_at,bool_or(needs_attention) AS needs_attention,
         CASE WHEN bool_or(scan_status='partial') THEN 'partial' ELSE min(scan_status) END AS scan_status,
         min(sha256) AS sha256,min(size_bytes) AS size_bytes,bool_and(bundle_complete) AS bundle_complete,
-        array_agg(DISTINCT scope) AS scopes,
+        array_agg(DISTINCT scope) AS scopes,array_agg(DISTINCT agent ORDER BY agent) AS agents,
+        max(completed_at) AS checked_at,min(metadata->>'description') AS description,min(NULLIF(publisher,'')) AS publisher,
         bool_or(root_status<>'ok') AS collection_incomplete,
-        CASE WHEN bool_and(scan_status='complete') THEN max((report->>'score')::int) END AS risk_score,
-        max((report->>'score')::int) AS retained_score,
-        string_agg(name||' '||path||' '||hostname,' ') AS search
+        CASE WHEN bool_and(scan_status='complete') THEN max(score) END AS risk_score,
+        max(score) AS retained_score,
+        string_agg(name||' '||path||' '||hostname,' '){search_filter} AS search
     FROM copies GROUP BY skill_id
 ), grouped AS (
-    SELECT g.*,CASE WHEN a.skill_id IS NULL THEN 'unapproved'
+    SELECT g.*,CASE WHEN a.skill_id IS NULL THEN
+            CASE WHEN g.retained_score >= 51 THEN 'monitoring' ELSE 'none' END
         WHEN a.approved IS NULL THEN 'monitoring'
         WHEN a.approved THEN 'approved' ELSE 'unapproved' END AS approval_status,
-        a.updated_at AS approval_updated_at
+        a.updated_at AS approval_updated_at,
+        -- Customer risk level: always the band of the current scanner score, so
+        -- the level and the score cannot disagree. The AI fact label never sets it.
+        CASE WHEN g.risk_score IS NULL THEN NULL
+            WHEN g.risk_score>80 THEN 'critical' WHEN g.risk_score>50 THEN 'high'
+            WHEN g.risk_score>20 THEN 'medium' ELSE 'low' END AS risk_level
     FROM aggregated g LEFT JOIN skill_reviews a ON a.tenant_id=$1 AND a.skill_id=g.id
         AND a.sha256 IS NOT DISTINCT FROM g.sha256
 ) """
 
 
-def overview(st, tenant, query, enabled):
-    summary = st.one(
-        BASE
-        + """SELECT count(*)::int AS installed,COALESCE(sum(installations),0)::int AS installations,
-        count(*) FILTER(WHERE needs_attention)::int AS attention,
-        count(*) FILTER(WHERE scan_status='complete')::int AS assessed,
-        count(*) FILTER(WHERE scan_status<>'complete')::int AS pending,
-        count(*) FILTER(WHERE scan_status IN ('partial','failed','stale'))::int AS incomplete FROM grouped""",
-        tenant,
-    )
+BASE, LIST_BASE = _base(), _base(per_bundle=True)
+LIST_PAGE_BASE = _base(per_bundle=True, count_users=True)
+
+
+RANK = "CASE risk_level WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END"
+
+LIST_SORT_KEYS = {
+    "id": "0",
+    "risk_asc": f"COALESCE({RANK}*101+risk_score,1000)",
+    "risk_desc": f"COALESCE(-({RANK}*101+risk_score),1)",
+    "action": "-devices",
+    "critical_first": "COALESCE(-(CASE WHEN risk_level='critical' THEN 101 ELSE 0 END+risk_score),1)",
+    "name": "lower(name)",
+    "findings": "-matches",
+    # Disjoint ranges keep incomplete assessments first and unassessed copies last.
+    "coverage": """CASE scan_status WHEN 'failed' THEN 0 WHEN 'partial' THEN COALESCE(coverage_percent,101)
+        WHEN 'complete' THEN 102+COALESCE(coverage_percent,100) ELSE 203 END""",
+}
+
+
+def _list_cursor(order, cursor):
+    key, ident = 0, cursor
+    if order != "id":
+        parts = cursor.split(":")
+        require(len(parts) == 3 and parts[0] == order, "invalid skill cursor")
+        raw, ident = parts[1:]
+        try:
+            if order == "name":
+                key = base64.b64decode(raw, altchars=b"-_", validate=True).decode("utf-8")
+                require(key and "\x00" not in key, "invalid skill cursor")
+            elif order == "coverage":
+                require(re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,324})?", raw), "invalid skill cursor")
+                key = Decimal(raw)
+                require(key <= 203, "invalid skill cursor")
+            else:
+                key = int(raw)
+                bounds = (-2_147_483_647, 0) if order in ("action", "findings") else (-1000, 1000)
+                require(bounds[0] <= key <= bounds[1], "invalid skill cursor")
+        except ValueError:
+            require(False, "invalid skill cursor")
+    require(0 < len(ident) <= 64 and all(c in "0123456789abcdef-" for c in ident), "invalid skill cursor")
+    return key, ident
+
+
+def _list_findings(issues):
+    severity = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+    ordered = sorted(issues, key=lambda issue: severity.get(issue.get("severity"), 4))
+    headline = next((issue for issue in ordered if issue.get("scored") is not False), None)
+    pairs = dict.fromkeys((issue.get("rule", ""), issue.get("title", "")) for issue in ordered
+                          if issue.get("rule") != "AE1")
+    return {
+        "finding": {key: headline.get(key, "") for key in ("title", "remediation")} if headline else None,
+        "match_rules": [{"rule": rule, "title": title} for rule, title in list(pairs)[:12]],
+        "match_rules_more": max(0, len(pairs) - 12),
+    }
+
+
+def overview(st, tenant, query, enabled, *, buffer=None):
     mode = query.get("status", "all")
-    require(mode in ("all", "attention", "assessed", "pending"), "invalid skill status")
+    require(mode in ("all", "attention", "assessed", "pending", "fix_needed", "no_action_needed"), "invalid skill status")
     review = query.get("review", "all")
-    require(review in ("all", "approved", "unapproved", "monitoring"), "invalid skill review status")
+    require(review in ("all", "none", "approved", "unapproved", "monitoring"), "invalid skill review status")
     scope = query.get("scope", "all")
     require(scope in ("all", "user", "project", "system"), "invalid skill scope")
     order = query.get("sort", "id")
-    require(order in ("id", "risk_asc", "risk_desc"), "invalid skill sort")
+    require(order in LIST_SORT_KEYS, "invalid skill sort")
+    raw_limit = query.get("limit", "50")
+    require(re.fullmatch(r"[0-9]{2}", raw_limit) and 20 <= int(raw_limit) <= 50, "invalid skill limit")
+    limit = int(raw_limit)
+    coverage = query.get("coverage", "all")
+    require(coverage in ("all", "incomplete"), "invalid skill coverage")
     search = query.get("q", "")
     require(len(search) <= 256, "search too long")
+    require("\x00" not in search, "invalid skill search")
     cursor = query.get("cursor", "")
-    require(len(cursor) <= 100, "invalid skill cursor")
-    filters = """WHERE ($2='all' OR $2='attention' AND needs_attention
-        OR $2='assessed' AND scan_status='complete' OR $2='pending' AND scan_status<>'complete')
-        AND position(lower($3) in lower(search))>0 AND ($4='all' OR $4=ANY(scopes))
-        AND ($5='all' OR approval_status=$5)"""
-    args = [tenant, mode, search, scope, review]
-    total = st.scalar(BASE + f"SELECT count(*)::int FROM grouped {filters}", *args)
-    # Normalize both score directions to ascending keys, with missing scores last.
+    require(len(cursor) <= {"name": 6000, "coverage": 420}.get(order, 100), "invalid skill cursor")
+    agent = query.get("agent", "")
+    require(len(agent) <= 100, "invalid skill agent")
+    decision = query.get("decision", "all")
+    require(decision in ("all", "approved", "none"), "invalid skill decision")
+    risk = query.get("risk", "all")
+    require(risk in ("all", "critical", "high", "medium", "low", "unknown", "action"), "invalid skill risk")
+    matches = """($2='all' OR $2='attention' AND needs_attention
+        OR $2='assessed' AND scan_status='complete' OR $2='pending' AND scan_status<>'complete'
+        OR $2='fix_needed' AND risk_level='critical' OR $2='no_action_needed' AND risk_level<>'critical')
+        AND ($3='' OR search_hit OR position(lower($3) in lower(search))>0) AND ($4='all' OR $4=ANY(scopes))
+        AND ($5='all' OR approval_status=$5)
+        AND ($6='' OR $6=ANY(agents))
+        AND ($7='all' OR ($7='approved')=(approval_status='approved'))
+        AND ($8='all' OR $8='high' AND risk_level IN ('critical','high')
+            OR $8='critical' AND risk_level='critical'
+            OR $8='medium' AND risk_level='medium'
+            OR $8='low' AND risk_level='low' OR $8='unknown' AND risk_level IS NULL
+            OR $8='action' AND approval_status<>'approved' AND (risk_level IN ('critical','high')
+                OR needs_attention))
+        AND ($9='all' OR scan_status IN ('partial','failed'))"""
+    args = [tenant, mode, search, scope, review, agent, decision, risk, coverage]
+    # One pass over the tenant's skills yields every count. Each count used to
+    # rebuild the whole inventory in a statement of its own.
+    counts = st.one(
+        LIST_BASE
+        + f"""SELECT count(*)::int AS installed,COALESCE(sum(installations),0)::int AS installations,
+        count(*) FILTER(WHERE needs_attention)::int AS attention,
+        count(*) FILTER(WHERE scan_status='complete')::int AS assessed,
+        count(*) FILTER(WHERE scan_status<>'complete')::int AS pending,
+        count(*) FILTER(WHERE scan_status IN ('partial','failed'))::int AS incomplete,
+        count(*) FILTER(WHERE approval_status='approved')::int AS approved,
+        count(*) FILTER(WHERE approval_status<>'approved')::int AS none,
+        max(checked_at) AS checked_at,
+        count(*) FILTER(WHERE {matches})::int AS matched,
+        (SELECT COALESCE(jsonb_agg(facet ORDER BY facet.agent),'[]'::jsonb) FROM (
+            SELECT agent,count(*)::int AS total,
+                count(*) FILTER(WHERE approval_status='approved')::int AS approved,
+                count(*) FILTER(WHERE approval_status<>'approved')::int AS none
+            FROM grouped CROSS JOIN LATERAL unnest(agents) AS agent GROUP BY agent) facet) AS agents
+        FROM grouped""",
+        *args,
+    )
+    # Normalize every order to ascending keys with missing scores last.
     # Include the key in the cursor so deletion or rescanning of its row is safe.
-    sort_key = {
-        "id": "0",
-        "risk_asc": "COALESCE(retained_score,101)",
-        "risk_desc": "COALESCE(-retained_score,1)",
-    }[order]
+    sort_key = LIST_SORT_KEYS[order]
     after = ""
     if cursor:
-        key, ident = 0, cursor
-        if order != "id":
-            parts = cursor.split(":")
-            require(len(parts) == 3 and parts[0] == order, "invalid skill cursor")
-            try:
-                key = int(parts[1])
-            except ValueError:
-                require(False, "invalid skill cursor")
-            require(-100 <= key <= 101, "invalid skill cursor")
-            ident = parts[2]
-        require(
-            0 < len(ident) <= 64 and all(c in "0123456789abcdef-" for c in ident),
-            "invalid skill cursor",
-        )
-        args.extend((key, ident))
-        after = f"AND ({sort_key},id)>($6::int,$7)"
+        args.extend(_list_cursor(order, cursor))
+        key_type = {"name": "text", "coverage": "numeric"}.get(order, "int")
+        after = f"AND ({sort_key},id)>($10::{key_type},$11)"
+    # Fetch issue text once per visible hash, even when incomplete collection
+    # gives several installation rows separate identities for that hash.
     items = st.many(
-        BASE
-        + f"""SELECT id,name,installations,devices,last_seen_at,needs_attention,scan_status,sha256,size_bytes,bundle_complete,scopes,collection_incomplete,risk_score,retained_score,
-        approval_status,approval_updated_at,{sort_key} AS sort_key
-        FROM grouped {filters} {after} ORDER BY sort_key,id LIMIT 51""",
+        LIST_PAGE_BASE
+        + f""", page AS (
+            SELECT id,name,installations,devices,locations,users,matches,
+            last_seen_at,needs_attention,scan_status,sha256,size_bytes,bundle_complete,scopes,collection_incomplete,risk_score,retained_score,
+            approval_status,approval_updated_at,agents,checked_at,description,publisher,{sort_key} AS sort_key
+            FROM grouped WHERE {matches} {after} ORDER BY sort_key,id LIMIT {limit + 1}
+        ), first_copy AS (
+            SELECT DISTINCT ON (sha256) id,sha256 FROM page ORDER BY sha256,sort_key,id
+        ) SELECT page.*,b.report FROM page LEFT JOIN first_copy f ON f.id=page.id
+        LEFT JOIN skill_bundles b ON b.tenant_id=$1 AND b.sha256=f.sha256
+        ORDER BY page.sort_key,page.id""",
         *args,
     )
     next_cursor = ""
-    if len(items) > 50:
-        last = items[49]
-        next_cursor = (
-            last["id"] if order == "id" else f"{order}:{last['sort_key']}:{last['id']}"
-        )
+    if len(items) > limit:
+        items.pop()
+        last = items[-1]
+        key = last["sort_key"]
+        if order == "name":
+            key = base64.urlsafe_b64encode(key.encode("utf-8")).decode("ascii")
+        elif order == "coverage":
+            key = format(key, "f")
+        next_cursor = last["id"] if order == "id" else f"{order}:{key}:{last['id']}"
+    findings = {}
+    from .skill_labels import published
+    labels = published(st, tenant, [item["sha256"] for item in items if item["bundle_complete"]]) if enabled else {}
     for item in items:
         del item["sort_key"]
+        saved = labels.get(item["id"], {})
+        label = saved.get("label") or {}
+        item["label_headline"], item["label_level"] = label.get("headline"), label.get("level")
+        v2 = label if label.get("version") == "skill-label.2" else {}
+        item["label_action"], item["label_notice"] = v2.get("action"), v2.get("notice")
+        item["label_owner"] = saved.get("label_owner") if v2.get("notice") else None
+        item["label_audience"] = saved.get("label_audience") if v2.get("notice") else None
+        report = item.pop("report") or {}
+        # A finding the AI review rejected is not the skill's headline risk.
+        if item["sha256"] not in findings:
+            findings[item["sha256"]] = _list_findings(report.get("issues", []))
+        item.update(findings[item["sha256"]])
+    from .skill_recovery import attach
+    attach(st, tenant, items, enabled=enabled, buffer=buffer)
+    summary = ("installed", "installations", "attention", "assessed", "pending", "incomplete")
     return {
-        "summary": summary,
+        "agents": counts["agents"],
+        "decisions": {"total": counts["installed"], **{key: counts[key] for key in ("approved", "none", "checked_at")}},
+        "summary": {key: counts[key] for key in summary},
         "enabled": enabled,
-        "items": items[:50],
-        "total": total,
+        "items": items,
+        "total": counts["matched"],
         "next_cursor": next_cursor,
     }
 
 
-def details(st, tenant, ident):
+# Scope installations before counting, including those beyond the detail page.
+# Notification recipients exclude disabled sensors. Inventory details include them.
+AFFECTED = BASE + """, installed AS (SELECT * FROM copies WHERE skill_id=$2), affected AS (
+    SELECT * FROM installed WHERE ($3='' OR agent=$3) AND ($4 OR NOT disabled)
+), computers AS (
+    SELECT sensor_id,min(hostname) AS name,count(DISTINCT NULLIF(path,''))::int AS locations,
+        COALESCE((array_agg(DISTINCT reported_user ORDER BY reported_user)
+            FILTER (WHERE reported_user IS NOT NULL))[1:50],ARRAY[]::text[]) AS users,
+        COALESCE(array_agg(DISTINCT version ORDER BY version) FILTER (WHERE version<>''),ARRAY[]::text[]) AS versions
+    FROM affected GROUP BY sensor_id
+), user_total AS (
+    SELECT count(DISTINCT reported_user)::int AS total FROM affected
+) """
+
+
+def details(st, tenant, ident, *, enabled=True, buffer=None, labels=False, agent=""):
     require(isinstance(ident, str) and len(ident) <= 64, "invalid skill id")
+    require(len(agent) <= 100 and "\x00" not in agent, "invalid skill agent")
     rows = st.many(
-        BASE
-        + """SELECT copies.*,grouped.scan_status AS group_scan_status,approval_status,approval_updated_at
-        FROM copies JOIN grouped ON grouped.id=copies.skill_id
-        WHERE skill_id=$2 ORDER BY hostname,copies.id LIMIT 201""",
-        tenant,
-        ident,
+        AFFECTED + """SELECT affected.*,computers.users,computers.locations,user_total.total AS user_count,
+        grouped.scan_status AS group_scan_status,grouped.collection_incomplete,approval_status,approval_updated_at
+        FROM affected JOIN computers USING(sensor_id) JOIN grouped ON grouped.id=affected.skill_id CROSS JOIN user_total
+        ORDER BY hostname,affected.id LIMIT 201""", tenant, ident, agent, True,
     )
     require(bool(rows), "skill not found", 404)
     first = rows[0]
-    return {
+    result = {
         "id": ident,
         "approval_status": first["approval_status"],
         "approval_updated_at": first["approval_updated_at"],
@@ -580,12 +773,14 @@ def details(st, tenant, ident):
         "sha256": first["sha256"],
         "size_bytes": first["size_bytes"],
         "bundle_complete": first["bundle_complete"],
+        "collection_incomplete": first["collection_incomplete"],
         "manifest": first["manifest"],
         "metadata": first["metadata"],
         "report": customer_views.skill_report(first["report"]),
         "scan_status": first["group_scan_status"],
         "completed_at": first["completed_at"],
         "error": first["error"],
+        "users": first["user_count"],
         "installations_truncated": len(rows) > 200,
         "installations": [
             {
@@ -594,6 +789,9 @@ def details(st, tenant, ident):
                     "id",
                     "sensor_id",
                     "hostname",
+                    "users",
+                    "locations",
+                    "agent",
                     "path",
                     "scope",
                     "version",
@@ -604,21 +802,29 @@ def details(st, tenant, ident):
             for r in rows[:200]
         ],
     }
+    if labels and result["report"] is not None and first["bundle_complete"] and ident == first["sha256"]:
+        from .skill_labels import published
+        # Fact labels are display data generated from the stored report.
+        result["report"].update(published(st, tenant, [ident]).get(ident, {}))
+    from .skill_recovery import attach
+    attach(st, tenant, [result], enabled=enabled, buffer=buffer)
+    return result
 
 
-def devices(st, tenant, ident):
+def devices(st, tenant, ident, *, agent=""):
     require(isinstance(ident, str) and 0 < len(ident) <= 64, "invalid skill id")
-    require(st.scalar(BASE + "SELECT EXISTS(SELECT 1 FROM grouped WHERE id=$2)", tenant, ident),
-            "skill not found", 404)
-    # The details panel caps installations at 200. Notification recipients must
-    # include every eligible device, independently of that panel and list filters.
-    items = st.many(
-        BASE + """SELECT sensor_id AS id,min(hostname) AS name,
-        array_agg(DISTINCT version) FILTER(WHERE version<>'') AS versions
-        FROM copies WHERE skill_id=$2 AND NOT disabled GROUP BY sensor_id ORDER BY min(hostname),sensor_id""",
-        tenant, ident,
+    require(len(agent) <= 100 and "\x00" not in agent, "invalid skill agent")
+    rows = st.many(
+        AFFECTED + """SELECT computers.sensor_id AS id,computers.name,computers.versions,computers.locations,computers.users,
+        user_total.total AS user_count FROM user_total LEFT JOIN computers ON true
+        WHERE EXISTS(SELECT 1 FROM installed) ORDER BY computers.name,computers.sensor_id""",
+        tenant, ident, agent, False,
     )
-    return {"id": ident, "items": [{**item, "versions": item["versions"] or []} for item in items]}
+    require(bool(rows), "skill not found", 404)
+    total = rows[0]["user_count"]
+    for row in rows:
+        del row["user_count"]
+    return {"id": ident, "users": total, "items": [row for row in rows if row["id"] is not None]}
 
 
 def save_approval(st, tenant, ident, data, actor):

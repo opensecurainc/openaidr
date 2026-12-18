@@ -23,10 +23,13 @@ class ContentBuffer:
             for key in expired:
                 del self.items[key]
 
-    def check_capacity(self, files):
+    def check_capacity(self, tenant, files):
         size = sum(len(path) + len(content) for path, content in files.items())
         used = sum(item[1] for item in self.items.values())
-        require(len(self.items) < self.MAX_BUNDLES and used + size <= self.MAX_BYTES,
+        # One waiting bundle per tenant can reach its worker within the scan
+        # budget. Another tenant's stalled worker must not occupy this slot.
+        require(not any(owner == tenant for owner, _ in self.items)
+                and len(self.items) < self.MAX_BUNDLES and used + size <= self.MAX_BYTES,
                 "skill scan buffer is full; retry upload", 429)
         return size
 

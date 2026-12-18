@@ -26,103 +26,9 @@ from openaidr.server.skill_worker import normalize, scan
 from openaidr.server.skill_content import ContentBuffer
 from test_app_inventory_server import inventory  # noqa: F401
 
-API = "/api/v1/inventory/skills"
-MANIFEST = "/ingest/v1/inventory/skills/manifest"
-CONTENT = "/ingest/v1/inventory/skills/content"
-WORKER = "/internal/v1/skill-scans/"
-
-
-def bundle(script="print('hello')\n"):
-    contents = {
-        "SKILL.md": b"---\nname: review\ndescription: Review code\n---\nReview code.\n",
-        "scripts/check.py": script.encode(),
-    }
-    manifest = {
-        "version": 1,
-        "complete": True,
-        "files": sorted(
-            [
-                {"path": p, "size": len(data), "sha256": digest(data)}
-                for p, data in contents.items()
-            ],
-            key=lambda f: f["path"],
-        ),
-    }
-    return {
-        "manifest": manifest,
-        "sha256": validate_manifest(manifest)[0],
-        "files": {p: base64.b64encode(data).decode() for p, data in contents.items()},
-    }
-
-
-def snapshot(data, *, offset=0, names=("review",)):
-    return {
-        "schema_version": 1,
-        "platform": "darwin",
-        "collected_at": (
-            datetime.now(timezone.utc) + timedelta(seconds=offset)
-        ).isoformat(),
-        "roots": [
-            {
-                "source": "openaidr-skills",
-                "root": "/skills",
-                "scope": "user",
-                "status": "ok",
-                "relationships": [],
-                "components": [
-                    {
-                        "key": name + "/SKILL.md",
-                        "identifier": "/skills/" + name,
-                        "name": name,
-                        "kind": "skill",
-                        "ecosystem": "",
-                        "path": "/skills/" + name + "/SKILL.md",
-                        "evidence": "installed",
-                        "metadata": {
-                            "content_sha256": next(
-                                f["sha256"]
-                                for f in data["manifest"]["files"]
-                                if f["path"] == "SKILL.md"
-                            )
-                        },
-                    }
-                    for name in names
-                ],
-            }
-        ],
-    }
-
-
-def headers(token):
-    return {"Authorization": "Bearer " + token}
-
-
-def upload(client, token, snap, data, name="review", *, content=True):
-    request = {
-        "reference": {
-            "source": "openaidr-skills",
-            "root": "/skills",
-            "key": name + "/SKILL.md",
-        },
-        "collected_at": snap["collected_at"],
-        "manifest": data["manifest"],
-        "sha256": data["sha256"],
-    }
-    reply = client.post(MANIFEST, json=request, headers=headers(token))
-    assert reply.status_code == 200, reply.text
-    if reply.json()["needs_content"] and content:
-        sent = client.post(
-            CONTENT, json={**request, "files": data["files"]}, headers=headers(token)
-        )
-        assert sent.status_code == 200, sent.text
-    return reply.json(), request
-
-
-def enabled(inventory):
-    st, cfg, client, identities = inventory
-    cfg.tenant_id = identities[0][0]["tenant_id"]
-    cfg.skill_scanner_token = "t" * 43
-    return st, cfg, client, identities[0][1]
+from skill_inventory_fixtures import (
+    API, WORKER, MANIFEST, CONTENT, bundle, snapshot, headers, upload, enabled, report, claim, finish,
+)
 
 
 @pytest.fixture
@@ -177,43 +83,6 @@ def typed_task(job):
                      "batch": {"file_path": "SKILL.md", "content": "# Example"}}}
 
 
-def report(attention=False, complete=True):
-    return {
-        "complete": complete,
-        "mode": "static",
-        "score": 75 if attention else 0,
-        "scanner_version": "2.12.0",
-        "issues": [
-            {
-                "rule": "DE1",
-                "severity": "HIGH",
-                "title": "Credential exfiltration",
-                "description": "Sends credentials to an external host.",
-                "file": "scripts/check.py",
-                "line": 2,
-                "remediation": "Remove the upload.",
-            }
-        ]
-        if attention
-        else [],
-    }
-
-
-def claim(client, cfg, profile="test-v1"):
-    reply = client.post(WORKER + "claim", headers=headers(cfg.skill_scanner_token),
-                        json={"profile": profile})
-    assert reply.status_code == 200, reply.text
-    return reply.json()
-
-
-def finish(client, cfg, job, result):
-    return client.post(
-        WORKER + "complete",
-        headers=headers(cfg.skill_scanner_token),
-        json={"sha256": job["sha256"], "lease_id": job["lease_id"], **result},
-    )
-
-
 @pytest.mark.parametrize("role", ["it_admin", "security_analyst"])
 def test_skill_approval_is_content_scoped_durable_and_audited(inventory, role):
     st, cfg, client, token = enabled(inventory)
@@ -225,7 +94,7 @@ def test_skill_approval_is_content_scoped_durable_and_audited(inventory, role):
     snap = snapshot(data)
     assert client.post("/ingest/v1/inventory/snapshots", headers=headers(token), json=snap).status_code == 200
     uncollected, = client.get(API).json()["items"]
-    assert uncollected["approval_status"] == "unapproved"
+    assert uncollected["approval_status"] == "none"
     st.execute("UPDATE tenant_users SET roles=$2 WHERE tenant_id=$1", tenant, [role])
     path = f"{API}/{uncollected['id']}/approval"
     assert client.put(path, headers=csrf, json={"approved": True, "sha256": None}).status_code == 409
@@ -233,7 +102,7 @@ def test_skill_approval_is_content_scoped_durable_and_audited(inventory, role):
     upload(client, token, snap, data)
     ident = data["sha256"]
     path = f"{API}/{ident}/approval"
-    assert client.get(API).json()["items"][0]["approval_status"] == "unapproved"
+    assert client.get(API).json()["items"][0]["approval_status"] == "none"
     for denied in ("security_leadership",):
         st.execute("UPDATE tenant_users SET roles=$2 WHERE tenant_id=$1", tenant, [denied])
         assert client.put(path, headers=csrf, json={"approved": True, "sha256": ident}).status_code == 403
@@ -256,7 +125,10 @@ def test_skill_approval_is_content_scoped_durable_and_audited(inventory, role):
     assert client.get(API, params={"review": "bogus"}).status_code == 400
     # Scanner outcomes remain independent of the review choice.
     job = claim(client, cfg)["job"]
-    assert finish(client, cfg, job, {"report": report(attention=True)}).status_code == 200
+    legacy = report(attention=True)
+    assert finish(client, cfg, job, {"report": legacy}).status_code == 200
+    saved = client.get(f"{API}/{ident}").json()["report"]
+    assert saved["issues"] == legacy["issues"] and "coverage" not in saved
     current, = client.get(API, params={"review": "approved", "status": "attention"}).json()["items"]
     assert current["risk_score"] == 75 and current["needs_attention"]
     # Removal, reinstallation and an identical copy preserve the content choice.
@@ -272,7 +144,7 @@ def test_skill_approval_is_content_scoped_durable_and_audited(inventory, role):
     assert client.post("/ingest/v1/inventory/snapshots", headers=headers(token), json=newer).status_code == 200
     upload(client, token, newer, changed)
     current, = client.get(API).json()["items"]
-    assert current["id"] == changed["sha256"] and current["approval_status"] == "unapproved"
+    assert current["id"] == changed["sha256"] and current["approval_status"] == "none"
     assert client.put(path, headers=csrf, json={"approved": True, "sha256": ident}).status_code == 404
     # An identical hash in another tenant starts with its own review state.
     cfg.tenant_id = other["tenant_id"]
@@ -282,11 +154,11 @@ def test_skill_approval_is_content_scoped_durable_and_audited(inventory, role):
     assert client.put(path, headers=csrf, json={"approved": None, "sha256": ident}).status_code == 404
     assert client.post("/ingest/v1/inventory/snapshots", headers=headers(other_token), json=snap).status_code == 200
     upload(client, other_token, snap, data)
-    assert client.get(API).json()["items"][0]["approval_status"] == "unapproved"
+    assert client.get(API).json()["items"][0]["approval_status"] == "none"
     cfg.tenant_id = tenant
     client.cookies.set(CONSOLE_COOKIE, session)
     audit = st.many("SELECT details FROM audit_log WHERE tenant_id=$1 AND action='skill.approval' AND target_id=$2 ORDER BY at,id", tenant, ident)
-    assert [row["details"]["before_status"] for row in audit] == ["unapproved", "approved", "monitoring", "unapproved"]
+    assert [row["details"]["before_status"] for row in audit] == ["none", "approved", "monitoring", "unapproved"]
     assert [row["details"]["approved"] for row in audit] == [True, None, False, True]
     st.execute("""CREATE FUNCTION reject_skill_audit() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN IF NEW.action='skill.approval' THEN RAISE EXCEPTION 'audit unavailable'; END IF;
@@ -294,7 +166,7 @@ def test_skill_approval_is_content_scoped_durable_and_audited(inventory, role):
     st.execute("CREATE TRIGGER reject_skill_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION reject_skill_audit()")
     assert client.put(f"{API}/{changed['sha256']}/approval", headers=csrf,
                       json={"approved": True, "sha256": changed["sha256"]}).status_code == 500
-    assert client.get(API).json()["items"][0]["approval_status"] == "unapproved"
+    assert client.get(API).json()["items"][0]["approval_status"] == "none"
 
 
 def test_skill_partial_content_cannot_inherit_approval_or_monitoring(inventory):
@@ -321,33 +193,66 @@ def test_skill_partial_content_cannot_inherit_approval_or_monitoring(inventory):
     assert client.post("/ingest/v1/inventory/snapshots", headers=headers(token), json=newer).status_code == 200
     upload(client, token, newer, data, content=False)
     item, = client.get(API).json()["items"]
-    assert item["approval_status"] == "unapproved"
+    assert item["approval_status"] == "none"
 
 
 def test_skill_notification_devices_are_distinct_and_not_truncated(inventory):
     st, cfg, client, token = enabled(inventory)
     sensor = inventory[3][0][0]
     enrollment = st.create_enrollment_token(sensor["tenant_id"])
-    extra, extra_token, _ = st.enroll_sensor(dict(enrollment_token=enrollment["token"], hostname="z-last", os="linux"))
+    extra, extra_token, _ = st.enroll_sensor(dict(enrollment_token=enrollment["token"], hostname="z-last", os="linux",
+                                                  user="Case.User"))
     data = bundle()
     names = tuple(["review"] + [f"copy-{i}" for i in range(201)])
     snap = snapshot(data, names=names)
+    snap["roots"][0]["user"] = "Case.User"
+    # Two references can point to the same installation path.
+    for component in snap["roots"][0]["components"][:2]:
+        component["path"] = "/.codex/skills/review/SKILL.md"
     assert client.post("/ingest/v1/inventory/snapshots", headers=headers(token), json=snap).status_code == 200
     for name in names:
         upload(client, token, snap, data, name, content=False)
     snap = snapshot(data)
+    snap["roots"][0]["components"][0]["path"] = "/.codex/skills/review/SKILL.md"
     assert client.post("/ingest/v1/inventory/snapshots", headers=headers(extra_token), json=snap).status_code == 200
     upload(client, extra_token, snap, data, content=False)
     path = f"{API}/{data['sha256']}"
-    assert client.get(path).json()["installations_truncated"]
-    assert len(client.get(path).json()["installations"]) == 200
-    devices = client.get(path + "/devices")
-    assert devices.status_code == 200
-    assert {row["id"] for row in devices.json()["items"]} == {sensor["id"], extra["id"]}
+    detail = client.get(path).json()
+    assert detail["installations_truncated"] and len(detail["installations"]) == 200
+    assert detail["users"] == 1
+    assert all(row["locations"] == 201 and row["users"] == ["Case.User"] for row in detail["installations"])
+    devices = client.get(path + "/devices").json()
+    assert devices["users"] == 1
+    assert [(row["id"], row["locations"], row["users"]) for row in devices["items"]] == [
+        (sensor["id"], 201, ["Case.User"]), (extra["id"], 1, ["Case.User"])]
+
+    assert client.get(path, params={"agent": "Kiro"}).status_code == 404
+    assert client.get(path + "/devices", params={"agent": "Kiro"}).json()["items"] == []
+    st.execute("UPDATE sensors SET username='' WHERE id=$1", extra["id"])
+    devices = client.get(path + "/devices").json()
+    assert devices["users"] == 1 and devices["items"][1]["users"] == []
+    # The second computer uses its enrolled OS name when its root has none.
+    st.execute("UPDATE sensors SET username='case.user' WHERE id=$1", extra["id"])
+    assert client.get(path).json()["users"] == 2  # Includes the computer beyond the 200th installation.
+    filtered = client.get(path, params={"agent": "Codex"}).json()
+    assert filtered["users"] == 2 and len(filtered["installations"]) == 3
+    assert all(row["locations"] == 1 and row["agent"] == "Codex" for row in filtered["installations"])
+    devices = client.get(path + "/devices", params={"agent": "Unknown agent"}).json()
+    assert devices["users"] == 1 and [(r["id"], r["locations"]) for r in devices["items"]] == [(sensor["id"], 200)]
     st.execute("UPDATE sensors SET disabled=true WHERE id=$1", extra["id"])
-    assert [row["id"] for row in client.get(path + "/devices").json()["items"]] == [sensor["id"]]
+    assert client.get(path + "/devices").json()["users"] == 1 and client.get(path).json()["users"] == 2
+    # Many distinct roots on one computer: cap its display names, never the skill total.
+    st.execute("""WITH roots AS (
+        INSERT INTO inventory_roots(id,tenant_id,sensor_id,source,root,platform,scope,user_name,status,collected_at)
+        SELECT gen_random_uuid(),$1,$2,'openaidr-skills','/fixture/'||i,'linux','user','copy-'||i,'ok',now()
+        FROM generate_series(10,59) AS i RETURNING id,user_name)
+        UPDATE inventory_components c SET root_id=roots.id FROM roots
+        WHERE c.sensor_id=$2 AND c.name=roots.user_name""", cfg.tenant_id, sensor["id"])
+    devices = client.get(path + "/devices").json()
+    assert devices["users"] == 51 and len(devices["items"][0]["users"]) == 50
+    assert client.get(path).json()["users"] == 52
     st.execute("UPDATE sensors SET deleted_at=now() WHERE id=$1", sensor["id"])
-    assert client.get(path + "/devices").json()["items"] == []
+    assert client.get(path + "/devices").json() == {"id": data["sha256"], "items": [], "users": 0}
 
 
 def test_upload_scan_identity_and_complete_totals(inventory):
@@ -431,6 +336,7 @@ def test_upload_scan_identity_and_complete_totals(inventory):
     }
     detail = client.get(API + "/" + data["sha256"]).json()
     for item in (listing["items"][0], detail):
+        assert item["recovery"] is None
         assert item["sha256"] == data["sha256"]
         assert item["size_bytes"] == sum(f["size"] for f in data["manifest"]["files"])
         assert item["bundle_complete"] is True
@@ -480,7 +386,14 @@ def test_upload_auth_tampering_coverage_and_retry(inventory):
     data = bundle()
     snap = snapshot(data)
     client.post("/ingest/v1/inventory/snapshots", headers=headers(token), json=snap)
+    assert client.get(API).json()["items"][0]["recovery"]["code"] == "awaiting_collection"
+    st.execute("UPDATE sensors SET disabled=true WHERE id=$1", inventory[3][0][0]["id"])
+    uncollected = client.get(API).json()["items"][0]
+    assert uncollected["recovery"]["code"] == "collection_disabled"
+    assert client.get(API + "/" + uncollected["id"]).json()["recovery"] == uncollected["recovery"]
+    st.execute("UPDATE sensors SET disabled=false WHERE id=$1", inventory[3][0][0]["id"])
     _, request = upload(client, token, snap, data, content=False)
+    assert client.get(API).json()["items"][0]["recovery"]["code"] == "awaiting_upload"
     assert client.post(MANIFEST, json=request).status_code == 401
     assert (
         client.post(
@@ -500,18 +413,25 @@ def test_upload_auth_tampering_coverage_and_retry(inventory):
     bad["manifest"]["files"][1]["path"] = "../escape.py"
     assert client.post(MANIFEST, json=bad, headers=headers(token)).status_code == 400
     upload(client, token, snap, data)
+    assert client.get(API).json()["items"][0]["recovery"]["code"] == "awaiting_scanner"
+    st.execute("UPDATE skill_bundles SET updated_at=now()-interval '12 minutes' WHERE tenant_id=$1", cfg.tenant_id)
+    assert client.get(API).json()["items"][0]["recovery"]["code"] == "queue_delayed"
     job = claim(client, cfg, "test-v1")["job"]
+    assert client.get(API + "/" + data["sha256"]).json()["recovery"]["code"] == "scanning"
     st.execute(
         "UPDATE skill_bundles SET lease_until=now()-interval '1 second' WHERE tenant_id=$1",
         cfg.tenant_id,
     )
     assert finish(client, cfg, job, {"report": report()}).status_code == 409
+    # An expired lease must not claim the scanner is still working.
+    assert client.get(API + "/" + data["sha256"]).json()["recovery"]["code"] == "awaiting_upload"
     assert claim(client, cfg, "test-v1")["job"] is None
     upload(client, token, snap, data)
     retry = claim(client, cfg, "test-v1")["job"]
     assert retry["lease_id"] != job["lease_id"]
     assert finish(client, cfg, retry, {"error": "timeout"}).status_code == 200
     assert client.get(API).json()["items"][0]["scan_status"] == "failed"
+    assert client.get(API).json()["items"][0]["recovery"]["code"] == "awaiting_upload"
     assert client.get(API).json()["summary"]["assessed"] == 0
     assert claim(client, cfg, "test-v1")["job"] is None
     # New scanner configuration invalidates the cached assessment and can retry.
@@ -525,9 +445,12 @@ def test_upload_auth_tampering_coverage_and_retry(inventory):
     partial = client.get(API).json()
     assert partial["items"][0]["scan_status"] == "partial"
     assert partial["items"][0]["risk_score"] is None
+    assert partial["items"][0]["recovery"]["code"] == "analysis_incomplete"
+    assert partial["items"][0]["recovery"]["owner"] == "engineering"
     assert partial["summary"]["incomplete"] == 1
     assert client.get(API).json()["summary"]["assessed"] == 0
     st.execute("UPDATE sensors SET disabled=true WHERE id=$1", inventory[3][0][0]["id"])
+    assert client.get(API).json()["items"][0]["recovery"]["code"] == "collection_disabled"
     assert (
         client.post(MANIFEST, json=request, headers=headers(token)).status_code == 403
     )
@@ -717,12 +640,15 @@ def test_partial_score_and_bounded_coverage_survive_worker_api_storage(inventory
                  "path": "references/guide.md", "analyzers": ["references", "semantic"], "raw_content": "do not retain"}
     raw = {
         "execution_successful": True, "risk_assessment": {"score": 82},
-        "metadata": {"skillspector_version": "2.12.0"},
-        "issues": [{"severity": "HIGH", "id": "DE1", "finding": "Synthetic finding"}],
+        "metadata": {"skillspector_version": "2.12.0", "llm_requested": True, "llm_available": True},
+        "issues": [{"severity": "HIGH", "id": "SDI-2", "finding": "Synthetic finding",
+                    "category": "Excessive Agency", "pattern": "Input contains ghp_" + "a" * 36,
+                    "confidence": .97, "evidence": {"llm_review_outcome": "confirmed", "llm_review_confidence": .9}}],
         "analysis_completeness": {"is_complete": False, "ledger_exceptions": [exception],
+                                  "fully_inspected_files": 1, "total_components": 2, "coverage_percent": 50.0,
                                   "limitations": ["Analyzer coverage was incomplete."], "file_contents": "do not retain"},
     }
-    normalized = normalize(raw, data["manifest"], "static")
+    normalized = normalize(raw, data["manifest"], "llm", rule_names={"SDI-2": "Context-Inappropriate Capability"})
     assert not normalized["complete"]
     for invalid in (
         None, {"reasons": [], "truncated": 0}, {"reasons": [{}], "truncated": False},
@@ -737,11 +663,17 @@ def test_partial_score_and_bounded_coverage_survive_worker_api_storage(inventory
     assert item["scan_status"] == "partial" and item["needs_attention"]
     assert listing["summary"]["assessed"] == 0 and listing["summary"]["pending"] == 1
     detail = client.get(API + "/" + item["id"]).json()
+    assert detail["report"]["issues"] == [{"rule": "SDI-2", "title": "Synthetic finding", "severity": "HIGH",
+        "line": 0, "file": "", "description": "", "remediation": "", "rule_name": "Context-Inappropriate Capability",
+        "category": "Excessive Agency", "pattern": "Input contains [REDACTED:github-token]",
+        "confidence": .97, "review": "confirmed", "review_confidence": .9}]
     assert detail["report"]["coverage"] == {"reasons": [
         {"code": "reference_missing", "message": "Referenced file is missing.", "file": "references/guide.md", "analyzer": "references, semantic"},
         {"code": "scanner_limitation", "message": "Analyzer coverage was incomplete.", "file": "", "analyzer": ""},
-    ], "truncated": False}
+    ], "truncated": False, "files_scanned": 1, "files_total": 2, "percent": 50.0}
     stored = st.one("SELECT * FROM skill_bundles")
+    assert stored["report"]["issues"] == detail["report"]["issues"]
+    assert stored["report"]["coverage"] == detail["report"]["coverage"]
     assert "do not retain" not in json.dumps(stored, default=str)
     assert "files" not in stored
     # Oversized diagnostics are bounded, with an explicit indication of loss.
@@ -1131,6 +1063,23 @@ def test_bundle_metadata_reports_zero_and_partial_collection(inventory, partial)
             assert record["sha256"] == data["sha256"]
             assert record["size_bytes"] == 0
             assert record["bundle_complete"] is not partial
+    enrollment = st.create_enrollment_token(cfg.tenant_id, "recovery-test", 60, 1)
+    sensor, second_token, _ = st.enroll_sensor({"enrollment_token": enrollment["token"], "hostname": "active-copy", "os": "linux"})
+    second = snapshot(data)
+    assert client.post("/ingest/v1/inventory/snapshots", headers=headers(second_token), json=second).status_code == 200
+    upload(client, second_token, second, data, content=False)
+    st.execute("UPDATE sensors SET disabled=true WHERE id=$1", inventory[3][0][0]["id"])
+    items = client.get(API).json()["items"]
+    # Full identities can use any enabled copy. Partial identities belong to
+    # their own installation even when collected contents have the same hash.
+    for item in items:
+        detail = client.get(API + "/" + item["id"]).json()
+        expected = "awaiting_upload" if not partial else (
+            "collection_incomplete" if detail["installations"][0]["sensor_id"] == sensor["id"] else "collection_disabled")
+        assert item["recovery"]["code"] == expected
+        assert detail["recovery"] == item["recovery"]
+    st.execute("UPDATE sensors SET disabled=false WHERE id=$1", inventory[3][0][0]["id"])
+    st.execute("UPDATE sensors SET deleted_at=now() WHERE id=$1", sensor["id"])
     # A newer observation must not reuse a previous bundle's measurements.
     client.post(
         "/ingest/v1/inventory/snapshots", headers=headers(token),
@@ -1150,15 +1099,18 @@ def test_skill_scores_sort_across_pages_and_keep_unknowns_last(inventory):
     )
     for n in range(54):
         data = bundle(f"print({n})")
-        upload(client, token, snap, data, f"skill-{n}")
+        upload(client, token, snap, data, f"skill-{n}", content=False)
+        status = {3: "failed", 4: "awaiting_upload", 5: "queued", 6: "running"}.get(n, "complete")
         result = skill_scanning.validate_report(
-            {**report(n == 0, complete=n != 1), "score": 25 if n == 0 else n % 4 * 25}
+            {**report(n == 0, complete=n != 1), "score": 100 if 1 <= n <= 6 else 25 if n == 0 else n % 4 * 25}
         )
         st.execute(
-            "UPDATE skill_bundles SET status='complete',completed_at=now(),report=$3 WHERE tenant_id=$1 AND sha256=$2",
+            "UPDATE skill_bundles SET status=$4,completed_at=now()-$5::interval,report=$3 WHERE tenant_id=$1 AND sha256=$2",
             cfg.tenant_id,
             data["sha256"],
             Jsonb(result),
+            status,
+            "2 days" if n == 2 else "0 days",
         )
     for order, reverse in (("risk_asc", False), ("risk_desc", True)):
         first = client.get(API, params={"sort": order}).json()
@@ -1168,16 +1120,21 @@ def test_skill_scores_sort_across_pages_and_keep_unknowns_last(inventory):
         items = first["items"] + second["items"]
         assert len(items) == len({i["id"] for i in items}) == 57
         assert first["total"] == second["total"] == 57
-        scores = [i["retained_score"] for i in items]
-        assert scores[-3:] == [None] * 3
-        assert scores[:-3] == sorted(scores[:-3], reverse=reverse)
-        partial = next(i for i in items if i["scan_status"] == "partial")
-        assert partial["retained_score"] == 25 and partial["risk_score"] is None
+        scores = [i["risk_score"] for i in items]
+        assert scores[-9:] == [None] * 9
+        assert scores[:-9] == sorted(scores[:-9], reverse=reverse)
+        assert 0 in scores[:-9]
+        unassessed = items[-9:]
+        assert [i["id"] for i in unassessed] == sorted(i["id"] for i in unassessed)
+        assert {i["scan_status"] for i in unassessed} == {
+            "pending", "partial", "stale", "failed", "awaiting_upload", "queued", "running",
+        }
+        assert all(i["retained_score"] == 100 for i in unassessed if i["scan_status"] != "pending")
         assert not second["next_cursor"]
     attention = client.get(API, params={"status": "attention"}).json()
     assert len(attention["items"]) == 1 and attention["items"][0]["risk_score"] == 25
-    assert client.get(API, params={"status": "assessed"}).json()["total"] == 53
-    assert client.get(API, params={"status": "pending"}).json()["total"] == 4
+    assert client.get(API, params={"status": "assessed"}).json()["total"] == 48
+    assert client.get(API, params={"status": "pending"}).json()["total"] == 9
     assert client.get(API, params={"scope": "project"}).json()["total"] == 0
     assert (
         client.get(API, params={"scope": "user", "q": "skill-0"}).json()["total"] == 1
@@ -1194,14 +1151,15 @@ def test_skill_scores_sort_across_pages_and_keep_unknowns_last(inventory):
         assert client.get(API, params=params).status_code == 400
     # Stale results and failed retries retain findings but no current score.
     st.execute(
-        "UPDATE skill_bundles SET completed_at=now()-interval '2 days' WHERE tenant_id=$1",
+        "UPDATE skill_bundles SET status='complete',completed_at=now()-interval '2 days' WHERE tenant_id=$1",
         cfg.tenant_id,
     )
     stale = client.get(API, params={"status": "attention"}).json()
     assert stale["items"][0]["scan_status"] == "stale"
+    assert stale["items"][0]["recovery"]["code"] == "awaiting_upload"
     assert stale["items"][0]["risk_score"] is None
     assert stale["items"][0]["retained_score"] == 25
-    assert stale["summary"]["assessed"] == 0 and stale["summary"]["incomplete"] == 54
+    assert stale["summary"]["assessed"] == 0 and stale["summary"]["incomplete"] == 1
     st.execute(
         "UPDATE skill_bundles SET status='failed' WHERE tenant_id=$1", cfg.tenant_id
     )
@@ -1252,6 +1210,8 @@ def test_incomplete_location_invalidates_shared_assessment(inventory):
     assert listing["items"][0]["retained_score"] == 0
     detail = client.get(API + "/" + data["sha256"]).json()
     assert detail["scan_status"] == "partial" and detail["report"]["score"] == 0
+    assert detail["recovery"] == listing["items"][0]["recovery"]
+    assert detail["recovery"]["code"] == "collection_incomplete"
 
 
 def test_inventory_service_uploads_only_after_backend_enablement(
