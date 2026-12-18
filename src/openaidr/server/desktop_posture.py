@@ -112,11 +112,7 @@ def _components(st, tenant, sensor_id, enabled):
 def _skills(st, tenant, sensor_id, enabled):
     # Filter installation copies before projecting. Never return the dashboard's
     # tenant-wide aggregate, other devices' paths, report internals, or manifests.
-    rows = st.many(skill_scanning.BASE + """SELECT c.*,
-        CASE WHEN a.skill_id IS NULL THEN
-            CASE WHEN (c.report->>'score')::int >= 51 THEN 'monitoring' ELSE 'unavailable' END
-            WHEN a.approved IS NULL THEN 'monitoring'
-            WHEN a.approved THEN 'approved' ELSE 'unapproved' END AS approval_status
+    rows = st.many(skill_scanning.BASE + """SELECT c.*,a.approved,a.skill_id AS reviewed_id
         FROM copies c LEFT JOIN skill_reviews a ON a.tenant_id=$1 AND a.skill_id=c.skill_id
             AND a.sha256 IS NOT DISTINCT FROM c.sha256
         WHERE c.sensor_id=$2 ORDER BY left(lower(c.name),256),c.id LIMIT $3""", tenant, sensor_id, LIMIT)
@@ -125,8 +121,12 @@ def _skills(st, tenant, sensor_id, enabled):
     items = []
     for row in rows:
         item = _item({**row, "kind": "skill", "source": "openaidr-skills"})
-        # Keep the existing no-decision value for installed desktop clients.
-        item["approval_status"] = row["approval_status"]
+        current = row["sha256"] is not None and row["bundle_complete"] is True
+        if current:
+            item["approval_status"] = (
+                "unapproved" if row["reviewed_id"] is None else "monitoring" if row["approved"] is None
+                else "approved" if row["approved"] else "unapproved"
+            )
         item["assessment_status"] = (
             "disabled" if not enabled else
             "pending" if row["scan_status"] in ("awaiting_upload", "queued", "running", "pending") else row["scan_status"]

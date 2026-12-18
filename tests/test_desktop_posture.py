@@ -110,11 +110,11 @@ def test_posture_preserves_unknown_assessments_approvals_and_partial_coverage(in
         Jsonb({"complete": True, "private_manifest": "PRIVATE-MANIFEST"}), Jsonb(report))
     st.execute("""INSERT INTO skill_installations(component_id,tenant_id,sensor_id,sha256,observed_at)
         VALUES($1,$2,$3,$4,$5)""", skill["id"], sensor["tenant_id"], sensor["id"], sha, stamp)
-    # Automatic monitoring shares the dashboard threshold without rejecting new skills.
-    for score, approval in ((50, "unavailable"), (51, "monitoring"), (0, "unavailable")):
+    # Only a stored decision can change the desktop approval status.
+    for score in (50, 51, 0):
         st.execute("UPDATE skill_bundles SET report=$3 WHERE tenant_id=$1 AND sha256=$2",
                    sensor["tenant_id"], sha, Jsonb({**report, "score": score}))
-        assert read(client, token)["groups"]["skills"]["items"][0]["approval_status"] == approval
+        assert read(client, token)["groups"]["skills"]["items"][0]["approval_status"] == "unapproved"
     st.execute("INSERT INTO skill_reviews(tenant_id,skill_id,sha256,approved) VALUES($1,$2,$2,true)", sensor["tenant_id"], sha)
     cfg.skill_scanner_token = "synthetic-enabled-scanner"
     assessed = read(client, token)
@@ -127,6 +127,8 @@ def test_posture_preserves_unknown_assessments_approvals_and_partial_coverage(in
     assert partial["coverage"]["status"] == "partial"
     assert partial["groups"]["skills"]["items"][0]["assessment_status"] == "partial"
     st.execute("UPDATE inventory_components SET last_seen_at=last_seen_at+interval '1 second' WHERE id=$1", skill["id"])
+    st.execute("INSERT INTO skill_reviews(tenant_id,skill_id,sha256,approved) VALUES($1,$2,NULL,NULL)",
+               sensor["tenant_id"], skill["id"])
     changed = read(client, token)["groups"]["skills"]["items"][0]
     assert changed["approval_status"] == "unavailable" and changed["assessment_status"] == "pending" and changed["findings"] == []
     st.execute("""INSERT INTO inventory_osv_packages(tenant_id,ecosystem,identifier,version,
