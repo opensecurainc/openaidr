@@ -30,6 +30,8 @@ from contextlib import nullcontext
 from ..store import new_id
 
 
+# Time a guardrail check gives company-knowledge retrieval.
+CONTEXT_BUDGET_S = 0.050
 KINDS = ("prompt", "response", "tool.call", "tool.result", "command", "file.read", "file.write", "network")
 
 
@@ -978,7 +980,7 @@ class InlineGuardrail:
         if not event["context_enabled"]:
             return event
         st = self.st
-        deadline = time.monotonic() + 0.050
+        deadline = time.monotonic() + CONTEXT_BUDGET_S
         with _bounded_transaction(st, deadline) as conn:
             self._authorize(sensor, event["registration_id"], conn)
             scope = get_context_scope(st, sensor["tenant_id"], event["registration_id"], conn)

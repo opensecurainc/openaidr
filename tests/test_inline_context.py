@@ -18,6 +18,21 @@ from test_session_ownership import wait_for_blocker
 from test_store import db as db
 
 
+@pytest.fixture(autouse=True)
+def retrieval_budget(monkeypatch):
+    """Widen the 50 ms retrieval budgets so runner speed cannot turn a match
+    into ``unavailable``. The connection wait and statement timeout use real
+    time, so a fake clock alone cannot hold them. Overrun cases move a fake
+    clock past the deadline instead."""
+    from openaidr.server import knowledge_retrieval
+    from openaidr.server.guardrail import inline
+
+    monkeypatch.setattr(knowledge_retrieval, "BUDGET_S", 10.0)
+    monkeypatch.setattr(knowledge_retrieval, "CONNECTION_WAIT_S", 5.0)
+    monkeypatch.setattr(knowledge_retrieval, "STATEMENT_MS", 5000)
+    monkeypatch.setattr(inline, "CONTEXT_BUDGET_S", 10.0)
+
+
 def publish(system, *, version="1", production=True):
     st, tenant = system.db, system.tenant["id"]
     current = knowledge_ingest.settings(st, tenant)

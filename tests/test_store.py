@@ -137,6 +137,46 @@ def test_serving_timeout_preserves_tighter_connection_limit(db):
                     assert conn.execute("SHOW statement_timeout").fetchone()["statement_timeout"] == expected
 
 
+def test_ingestion_uses_the_full_hook_request_index(db, monkeypatch):
+    tenant_id = tenant(db)["id"]
+    device, _, _ = sensor(db, tenant_id)
+    peer, _, _ = sensor(db, tenant_id)
+    db.execute("""INSERT INTO ordinary_hook_checks
+        (id,tenant_id,sensor_id,request_id,payload_sha256,product,hook_event,session_id,
+         mode,settings_version,policy_version,status,evaluated_decision,returned_decision,deadline_at,assessment)
+        SELECT md5('check-'||n)::uuid,$1,$2,md5('request-'||n)::uuid,
+               'fixture','claude-code','PreToolUse','session','shadow',1,1,'evaluated','allow','allow',now(),'{}'::jsonb
+        FROM generate_series(1,2000) n""", tenant_id, device["id"])
+    db.execute("ANALYZE ordinary_hook_checks")
+    check = db.one("SELECT id,request_id FROM ordinary_hook_checks WHERE request_id=md5('request-1')::uuid")
+    request_id = check["request_id"]
+    plans = []
+    many = db.many
+
+    def observe(query, *args, conn=None):
+        if "FROM ordinary_hook_checks" in query and args[:2] == (tenant_id, device["id"]):
+            plans.append([row["QUERY PLAN"] for row in many("EXPLAIN " + query, *args, conn=conn)])
+        return many(query, *args, conn=conn)
+
+    monkeypatch.setattr(db, "many", observe)
+    for reporting_sensor, source_id, expected in (
+        (device, request_id, check["id"]), (peer, request_id, None),
+        (device, new_id(), None), (device, request_id.upper(), None), (device, "invalid", None),
+    ):
+        captured = {"id": new_id(), "time": now().isoformat(), "kind": "command",
+                    "agent": {"product": "claude-code"}, "command": {"text": "git status"},
+                    "source": {"collector": "hook", "hook_request_id": source_id}}
+        db.ingest_batch(reporting_sensor, [captured])
+        risk = db.get_event(tenant_id, captured["id"])["risk"]
+        if expected is None:
+            assert risk == {"status": "pending", "reason": "classification_pending"}
+        else:
+            assert risk["hook_check_id"] == expected
+    assert plans
+    for plan in plans:
+        assert any("Index Cond:" in line and "request_id =" in line for line in plan), plan
+
+
 def test_tenants_auth_and_invites(db):
     t = tenant(db)
     other = tenant(db)

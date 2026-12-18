@@ -565,6 +565,19 @@
         "tests/test_raw_retention.py",
         "tests/test_telemetry_retention.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "7d9c5023bd829ff71a1e28ef099c4950511b2de3",
+      "source_base_commit": "19e652acc3f370fe5443ee60a1728f52cdf26c21",
+      "target_base_commit": "0b59504733469526bc2c1bb5764097fd899d8fe6",
+      "paths": [
+        "src/openaidr/server/guardrail/inline.py",
+        "src/openaidr/server/hook_policy.py",
+        "src/openaidr/server/knowledge_retrieval.py",
+        "tests/test_inline_context.py",
+        "tests/test_store.py"
+      ]
     }
   ]
 }

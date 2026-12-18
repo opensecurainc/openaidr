@@ -4,6 +4,7 @@ from .customer_views import guardrail_assessment
 
 import asyncio
 import hashlib
+import re
 import time
 from contextlib import nullcontext
 from pathlib import PurePosixPath, PureWindowsPath
@@ -526,7 +527,9 @@ def captured_assessment(st, sensor, event, conn):
     request_id = source.get("hook_request_id") if isinstance(source, dict) else None
     args = [sensor["tenant_id"], sensor["id"]]
     if request_id:
-        condition = "request_id::text=$3"
+        if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", request_id):
+            return {"status": "pending", "reason": "classification_pending"}
+        condition = "request_id=$3::uuid"
         args.append(request_id)
     else:
         call_id = (event.get("tool") or {}).get("call_id")
