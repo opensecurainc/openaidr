@@ -20,16 +20,17 @@ from .docker_setup import environment
 from .config import configuration_lock
 
 ORIGIN = "http://localhost:8080"
-SOURCE = "b0cd3841cc543f93cf0630fc1f4194e1b3ac7eb6"
-SOURCE_TIME = "1797596639"
+SOURCE = "7e40cec27a69ef28f577ceda03ae0d397f8db795"
+SOURCE_TIME = "1797627541"
 COMPATIBLE_SOURCES = (
+    "b0cd3841cc543f93cf0630fc1f4194e1b3ac7eb6",
     "dfe6151f309ff0b170d41f00d69c2b17a6a753a9",
     "4d52ae0063d7af8ec18267041f6fd66866d03d5b",
     "cb7471e3bf24b75451b4e89e7a0b78295d33bd7a",
     "ade7e73ea7b5661f41598e3026688ed5cb4ab60b",
 )
 ARCHIVE = Path(__file__).with_name("local_runtime_source.tar.gz")
-ARCHIVE_SHA256 = "73152eebcaf319479824d8a8197343156084af0bdef9a6eb693d1754e5561223"
+ARCHIVE_SHA256 = "1ddb7aebe6310615804c27dc687dee7c311a640723e45c645711216b12b52756"
 
 
 def directory(config):

@@ -9,7 +9,7 @@ import tarfile
 
 from check_publication import check_file
 
-SOURCE = "b0cd3841cc543f93cf0630fc1f4194e1b3ac7eb6"
+SOURCE = "7e40cec27a69ef28f577ceda03ae0d397f8db795"
 ROOT_FILES = {"pyproject.toml", "setup.py", "MANIFEST.in", "README.md", "LICENSE", "compose.yaml",
               ".dockerignore", "package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml"}
 PREFIXES = ("src/", "dependencies/api-runtime/", "packages/ui/", "apps/dashboard/",
