@@ -1149,9 +1149,10 @@ dependencies publish separate arm64 and x86_64 wheels, and pip on a newer Mac
 can select wheels that require that macOS version. `macos_universal.py`
 replaces each such installed native file with both slices from the same
 release's wheels for macOS 12.0, changing the active environment only. Use a
-dedicated virtual environment. cryptography 49.0.0 and later publish only arm64
-macOS wheels, so [the constraints file](macos-universal-constraints.txt) pins
-48.0.1, the last release with Intel wheels; it records what that release lacks.
+dedicated virtual environment. The macOS wheels for cryptography 49.0.0 and
+bcrypt 5.1.0 dropped Intel support. For universal builds,
+[the constraints file](macos-universal-constraints.txt) pins cryptography 48.0.1
+and bcrypt 5.0.0 and lists the limitations of each version.
 The build freezes the sensor with PyInstaller's
 `universal2` target and the app with Tauri's `universal-apple-darwin` target.
 It fails unless every Mach-O file in the app contains arm64 and x86_64 and

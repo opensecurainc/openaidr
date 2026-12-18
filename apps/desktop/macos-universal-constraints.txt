@@ -8,3 +8,9 @@
 # Remove this pin when the universal build compiles cryptography for x86_64
 # or Intel Mac support ends.
 cryptography==48.0.1
+
+# bcrypt 5.1.0 removed x86_64 macOS support and publishes only arm64 wheels.
+# 5.0.0 is the last release with universal2 wheels; 5.1.0 contains only
+# packaging and Python-version matrix updates (and only openaidr.server imports
+# bcrypt; the frozen sensor does not collect it).
+bcrypt==5.0.0
