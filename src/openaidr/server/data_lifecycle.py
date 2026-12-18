@@ -87,14 +87,15 @@ def preview(st, tenant, kind, ids, conn=None):
     if kind == 'findings':
         jobs = [row['investigation_job_id'] for row in st.many('''SELECT DISTINCT investigation_job_id
             FROM findings WHERE tenant_id=$1 AND id=ANY($2::uuid[]) AND investigation_job_id IS NOT NULL''', tenant, ids, conn=conn)]
-    # Bind all copies in the confirmed preview, including transitive reuse.
+    # Selecting any copy must include its source and every other copy.
     jobs = [r['id'] for r in st.many('''WITH RECURSIVE edges AS (
         SELECT j.id AS source,k.id AS copy FROM session_investigation_jobs j
         JOIN session_investigation_jobs k ON k.snapshot_id=j.snapshot_id AND k.tenant_id=j.tenant_id
         WHERE j.tenant_id=$1
         UNION
-        SELECT a.job_id,b.job_id FROM session_investigation_attempts a
+        SELECT link.source,link.copy FROM session_investigation_attempts a
         JOIN session_investigation_attempts b ON b.source_attempt_id=a.id AND b.tenant_id=a.tenant_id
+        CROSS JOIN LATERAL (VALUES (a.job_id,b.job_id),(b.job_id,a.job_id)) AS link(source,copy)
         WHERE a.tenant_id=$1
     ), closure(id) AS (
         SELECT unnest($2::uuid[])

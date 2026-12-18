@@ -138,9 +138,11 @@ def test_reused_results_expand_preview_and_reject_stale_confirmation(db, configu
     with pytest.raises(APIError):
         life.request(db, cfg, cfg.tenant_id, stale, {})
     assert register.requests(cfg.tenant_id) == []
-    preview, payload = submission(db, cfg, 'investigations', [original['job']])
-    assert set(preview['plan']['investigations']) == {copy['job'] for copy in copies}
-    assert set(preview['plan']['snapshots']) == {copy['snapshot'] for copy in copies}
+    for selected in copies:
+        preview, payload = submission(db, cfg, 'investigations', [selected['job']])
+        assert set(preview['plan']['investigations']) == {copy['job'] for copy in copies}
+        assert set(preview['plan']['snapshots']) == {copy['snapshot'] for copy in copies}
+    # Confirm from the last copy, which has no dependents of its own.
     life.request(db, cfg, cfg.tenant_id, payload, {})
     for table in ('session_investigation_jobs', 'session_investigation_attempts', 'risk_cases'):
         assert db.scalar(f'SELECT count(*) FROM {table} WHERE tenant_id=$1', cfg.tenant_id) == 0
