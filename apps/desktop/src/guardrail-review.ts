@@ -79,6 +79,7 @@ export function initCheckReview(panel:HTMLElement, request:Request, agentName:(p
   const note = el('note') as HTMLTextAreaElement, noteDetails = el('note-details') as HTMLDetailsElement;
   let context:Context|undefined, revision = 0, scope = '', next = '', cursor = '', selected:Detail|undefined;
   let decision:'ask'|'deny' = 'deny';
+  let feedbackAllowed = false;
   const checkName = () => decision === 'ask' ? 'Ask checks' : 'Denied checks';
   const decisionLabel = (mode:string) => mode === 'shadow' ? decision === 'ask' ? 'Would ask' : 'Would deny' : decision === 'ask' ? 'Ask decision' : 'Deny decision';
   let reviewVersion = 0, pendingSave:{key:string;payload:Record<string,unknown>}|undefined;
@@ -107,7 +108,7 @@ export function initCheckReview(panel:HTMLElement, request:Request, agentName:(p
   function renderEvidence(actions:unknown[]) {
     const first = record(actions[0]), command = record(first.command), tool = record(first.tool), file = record(first.file), network = record(first.network);
     const preview = command.text ?? first.text ?? tool.input ?? tool.output ?? file.path ?? network.url ?? network.host ?? actions[0];
-    const missing = decision === 'ask' ? 'Request content was not retained.' : 'Request content was not captured.';
+    const missing = feedbackAllowed ? 'Request content was not captured.' : 'Request content was not retained.';
     el('preview').textContent = (typeof preview === 'string' ? preview : JSON.stringify(preview, null, 2)) ?? missing;
     el('request').querySelector('summary')!.textContent = actions.length > 1 ? `Full request (${actions.length} actions)` : 'Full request';
     el('raw').textContent = JSON.stringify(actions, null, 2);
@@ -146,19 +147,19 @@ export function initCheckReview(panel:HTMLElement, request:Request, agentName:(p
     });
     button('close').disabled = false;
     const reported = selected?.label === 'false_positive';
-    button('report').hidden = decision === 'ask';
-    el('sharing').hidden = decision === 'ask';
-    button('report').disabled ||= decision === 'ask' || !selected || reported;
+    button('report').hidden = !feedbackAllowed;
+    el('sharing').hidden = !feedbackAllowed;
+    button('report').disabled ||= !feedbackAllowed || !selected || reported;
     button('report').textContent = reported ? 'Reported' : 'This is incorrect';
     button('report').classList.toggle('reported', reported);
-    noteDetails.hidden = decision === 'ask' || !reported;
+    noteDetails.hidden = !feedbackAllowed || !reported;
     noteDetails.querySelector('summary')!.textContent = selected?.note ? 'Edit note' : 'Add a note';
-    button('save-note').disabled ||= decision === 'ask' || !reported;
-    el('saved-review').hidden = decision === 'ask' || !selected?.label || reported;
+    button('save-note').disabled ||= !feedbackAllowed || !reported;
+    el('saved-review').hidden = !feedbackAllowed || !selected?.label || reported;
     el('saved-review').textContent = selected?.label && !reported ? `Saved review: ${labels[selected.label]}${selected.note ? '\n' + selected.note : ''}` : '';
   }
   function reset() {
-    revision++; context = undefined; selected = undefined; scope = ''; busy = false; reviewVersion = 0; pendingSave = undefined;
+    revision++; context = undefined; selected = undefined; scope = ''; busy = false; reviewVersion = 0; pendingSave = undefined; feedbackAllowed = false;
     items = []; el('list').replaceChildren(); el('evidence').textContent = ''; note.value = '';
     for (const id of ['preview','raw','prior','policy','assessment','gaps','reason','assessment-reason','prompt-text']) el(id).replaceChildren();
     section.hidden = true; panel.querySelector('#guardrails-' + decision)!.setAttribute('aria-expanded', 'false');
@@ -180,7 +181,7 @@ export function initCheckReview(panel:HTMLElement, request:Request, agentName:(p
       const row = document.createElement('button'); row.type = 'button'; row.className = 'button-secondary guardrail-denial-row';
       const title = document.createElement('strong'), detail = document.createElement('span');
       title.textContent = `${agentName(check.product)} · ${decisionLabel(check.mode)}`;
-      detail.textContent = `${new Date(check.created_at).toLocaleString()} · ${check.hook_event}${decision === 'deny' ? ` · ${check.label ? labels[check.label] : 'Not reviewed'}` : ''}`;
+      detail.textContent = `${new Date(check.created_at).toLocaleString()} · ${check.hook_event}${feedbackAllowed ? ` · ${check.label ? labels[check.label] : 'Not reviewed'}` : ''}`;
       row.append(title, detail); row.addEventListener('click', () => void detailView(check)); return row;
     }));
     controls();
@@ -262,7 +263,7 @@ export function initCheckReview(panel:HTMLElement, request:Request, agentName:(p
   el('detail').addEventListener('submit', async event => {
     event.preventDefault();
     const action = (event as SubmitEvent).submitter?.getAttribute('value');
-    if (decision === 'ask' || busy || !available || !selected || !['report','note'].includes(action ?? '')
+    if (!feedbackAllowed || busy || !available || !selected || !['report','note'].includes(action ?? '')
       || (action === 'report' ? selected.label === 'false_positive' : selected.label !== 'false_positive')) return;
     const read = revision, id = selected.id;
     busy = true; controls(); message(action === 'report' ? 'Reporting…' : 'Saving note…');
@@ -297,8 +298,9 @@ export function initCheckReview(panel:HTMLElement, request:Request, agentName:(p
   return {
     reset,
     setAvailability(value:boolean) { available = value; controls(); },
-    open(value:Context, selectedDecision:'ask'|'deny') {
+    open(value:Context, selectedDecision:'ask'|'deny', allowFeedback = true) {
       reset(); decision = selectedDecision;
+      feedbackAllowed = decision === 'deny' && allowFeedback;
       section.dataset.decision = decision; section.setAttribute('aria-label', checkName());
       el('heading').textContent = checkName();
       el('explanation-heading').textContent = decision === 'ask' ? 'Why Guardrail recommends asking' : 'Why Guardrail recommends denial';

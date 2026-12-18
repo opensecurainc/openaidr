@@ -110,12 +110,29 @@ mod tests {
         reply
     }
 
+    fn pending_request(address: SocketAddr, request: &str) -> TcpStream {
+        let mut client = TcpStream::connect(address).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(request.as_bytes()).unwrap();
+        client
+    }
+
+    fn assert_closed_without_reply(mut client: TcpStream) {
+        match client.read(&mut [0]) {
+            Ok(0) => {}
+            Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted) => {}
+            result => panic!("expected the handoff to close without a reply, got {result:?}"),
+        }
+    }
+
     #[test]
     fn handoff_rejects_other_requests_then_transfers_once() {
         let session = format!("oass_{}", "a".repeat(43));
         let nonce = "b".repeat(43);
         let handoff = Handoff::new(&session, &nonce, 8080).unwrap();
-        let address = handoff.listener.local_addr().unwrap();
+        // Reserve this address until the second request connects, even if the server has exited.
+        let listener = handoff.listener.try_clone().unwrap();
+        let address = listener.local_addr().unwrap();
         let host = format!("localhost:{}", address.port());
         assert!(!handoff.url().contains(&session));
         let server = thread::spawn(move || handoff.serve(Duration::from_secs(10)));
@@ -132,12 +149,15 @@ mod tests {
             assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
             assert!(!reply.contains(&session));
         }
-        let reply = exchange(address, &format!("GET /{nonce} HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: none\r\n\r\n"));
+        let request = format!("GET /{nonce} HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: none\r\n\r\n");
+        let reply = exchange(address, &request);
         assert!(reply.starts_with("HTTP/1.1 303"), "{reply}");
         assert!(reply.contains("Location: http://localhost:8080/\r\n"));
         assert!(reply.contains(&format!("Set-Cookie: openaidr_session={session}; Path=/; HttpOnly; SameSite=Lax")));
+        let second = pending_request(address, &request);
+        drop(listener);
         server.join().unwrap();
-        assert!(TcpStream::connect(address).is_err());
+        assert_closed_without_reply(second);
     }
 
     #[test]
@@ -148,7 +168,8 @@ mod tests {
         assert!(Handoff::new(&session, "guessable", 8080).is_err());
         let handoff = Handoff::new(&session, &nonce, 8080).unwrap();
         let address = handoff.listener.local_addr().unwrap();
+        let pending = pending_request(address, &format!("GET /{nonce} HTTP/1.1\r\nHost: localhost:{}\r\n\r\n", address.port()));
         handoff.serve(Duration::ZERO);
-        assert!(TcpStream::connect(address).is_err());
+        assert_closed_without_reply(pending);
     }
 }

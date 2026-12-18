@@ -241,6 +241,39 @@ def test_recovery_admission_does_not_scan_legacy_history(tmp_path, clock):
     assert work[1] < max(work[0] * 3, 10), f"Legacy history must not cause full admission scans: {work}"
 
 
+def test_recovery_admission_streams_compacted_native_keys_without_temporary_index(tmp_path, clock):
+    cfg = config(tmp_path)
+    queue = ExportQueue(Path(cfg["data_dir"]) / "telemetry.sqlite3", usage_scope="original")
+    when = (clock.current - timedelta(days=2)).timestamp()
+    expired = (clock.current - timedelta(days=35)).timestamp()
+    try:
+        with queue.db:
+            queue.db.executemany("INSERT INTO usage_compacted VALUES (?,?)",
+                                 [(f"native:{i:06}", when) for i in range(10000)])
+            queue.db.executemany("INSERT INTO usage_sources VALUES (?,'codex','native',?)",
+                                 [(f"native:{i:06}", when) for i in range(15000)])
+            queue.db.executemany("INSERT INTO usage_compacted VALUES (?,?)",
+                                 [("history:excluded", when), ("expired:excluded", expired)])
+        queries = []
+        queue.db.set_trace_callback(queries.append)
+        try:
+            assert usage_recovery.allowed(queue.db, "claude_code")
+        finally:
+            queue.db.set_trace_callback(None)
+        # A temporary EXCEPT index causes repeated disk writes on shipped SQLite 3.50.4.
+        for query in queries:
+            plan = [row[3] for row in queue.db.execute("EXPLAIN QUERY PLAN " + query)]
+            assert not any("TEMP B-TREE" in step for step in plan), plan
+        with queue.db:
+            queue.db.execute("INSERT INTO usage_compacted VALUES ('native:unmatched',?)", (when,))
+        assert not usage_recovery.allowed(queue.db, "claude_code")
+        with queue.db:
+            queue.db.execute("INSERT INTO usage_sources VALUES ('native:unmatched','codex','native',?)", (when,))
+        assert usage_recovery.allowed(queue.db, "claude_code")
+    finally:
+        queue.close()
+
+
 @pytest.mark.parametrize("compact", [False, True])
 def test_failed_native_correction_rolls_back_recovery_and_export_together(tmp_path, clock, monkeypatch, compact):
     import sqlite3

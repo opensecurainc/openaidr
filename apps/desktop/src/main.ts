@@ -8,7 +8,7 @@ import { initGuardrails, agentEntries, AGENT_NAMES, type Agent, type HookState }
 import { initUpdates, updateWarningDeferred, type DesktopUpdate } from './updates';
 import { initAbout } from './about';
 import { initAlerts } from './alerts';
-import { initCloudCredit, type CloudProtection } from './cloud-credit';
+import { initCloudCredit, verifiedCredit, type CloudProtection } from './cloud-credit';
 import { initMenuBar } from './menu-bar';
 import { initLocalRuntime } from './local-runtime';
 import { initProxy, type ProxyStatus } from './proxy';
@@ -776,7 +776,10 @@ function render(status: SensorStatus) {
   text('counter-note', cached ? 'Last known counters before the update.' : status.running ? 'Record counters are from the current sensor session.' : 'Last known counters before the sensor stopped.');
   let label = tone === 'online' ? hasContact ? connectedLabel : 'Running' : tone === 'error' ? status.running ? 'Setup failed' : 'Offline' : tone === 'loading' ? cached ? 'Updating' : 'Connecting' : status.disabled ? 'Disabled' : 'Attention';
   if (tone === 'warning' && connectionLost && !status.disabled) label = 'Connection lost';
-  presentHealth(tone, label, showFacts, label === connectedLabel ? 'Connected' : label);
+  const creditsExhausted = tone === 'online' && !status.desktop_removal && status.cloud_protection
+    && verifiedCredit(status.cloud_protection).state === 'exhausted';
+  if (creditsExhausted) presentHealth('warning', 'Cloud checks off', showFacts);
+  else presentHealth(tone, label, showFacts, label === connectedLabel ? 'Connected' : label);
   el('sensor-details').hidden = !showFacts;
   if (healthCard.classList.contains('compact-status')) el('collection-guidance').hidden = true;
   const removalErrors = status.desktop_removal?.errors || [];

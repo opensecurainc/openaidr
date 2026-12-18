@@ -1429,6 +1429,21 @@ mod macos {
             assert_eq!(fs::read_to_string(&data).unwrap(), "retained records");
         }
 
+        // A child spawned by a parallel test holds a copy of every open descriptor
+        // until it executes, so a lock this test just released can still look held.
+        // Wait for it as update_operation_lock does, instead of failing.
+        fn clear_settled(root: &std::path::Path, mode: Mode) -> Result<(), String> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match clear_deleted_removal(root, mode) {
+                    Err(error) if error == OPERATION_BUSY && std::time::Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    result => return result,
+                }
+            }
+        }
+
         #[test]
         fn fresh_launch_clears_only_completed_data_deletion() {
             let scratch = tempfile::tempdir().unwrap();
@@ -1438,7 +1453,7 @@ mod macos {
                 "data_deletion_started":true, "data_deleted":true});
             for mode in [Mode::Check, Mode::Finish, Mode::Window] {
                 fs::write(&marker, serde_json::to_vec(&deleted).unwrap()).unwrap();
-                clear_deleted_removal(&root, mode).unwrap();
+                clear_settled(&root, mode).unwrap();
                 assert_eq!(marker.exists(), mode != Mode::Window);
                 assert!(!root.join("sensor.yaml").exists());
             }
@@ -1449,11 +1464,11 @@ mod macos {
                 saved[field] = value;
                 let bytes = serde_json::to_vec(&saved).unwrap();
                 fs::write(&marker, &bytes).unwrap();
-                clear_deleted_removal(&root, Mode::Window).unwrap();
+                clear_settled(&root, Mode::Window).unwrap();
                 assert_eq!(fs::read(&marker).unwrap(), bytes);
             }
             fs::write(&marker, b"damaged record").unwrap();
-            clear_deleted_removal(&root, Mode::Window).unwrap();
+            clear_settled(&root, Mode::Window).unwrap();
             assert_eq!(fs::read(&marker).unwrap(), b"damaged record");
         }
 
@@ -1466,12 +1481,12 @@ mod macos {
             let bytes = br#"{"state":"complete","errors":[],"preferences":{"hooks":[],"telemetry":[]},"data_deletion_started":true,"data_deleted":true}"#;
             fs::write(&marker, bytes).unwrap();
             fs::write(&config, "retained configuration").unwrap();
-            clear_deleted_removal(&root, Mode::Window).unwrap();
+            clear_settled(&root, Mode::Window).unwrap();
             assert_eq!(fs::read(&marker).unwrap(), bytes);
             assert_eq!(fs::read_to_string(&config).unwrap(), "retained configuration");
             fs::remove_file(&config).unwrap();
             symlink(root.join("missing.yaml"), &config).unwrap();
-            clear_deleted_removal(&root, Mode::Window).unwrap();
+            clear_settled(&root, Mode::Window).unwrap();
             assert_eq!(fs::read(&marker).unwrap(), bytes);
             fs::remove_file(&config).unwrap();
             for name in ["desktop-updater.lock", "desktop-operation.lock"] {
@@ -1482,7 +1497,8 @@ mod macos {
             let target = root.join("saved-removal.json");
             fs::rename(&marker, &target).unwrap();
             symlink(&target, &marker).unwrap();
-            assert!(clear_deleted_removal(&root, Mode::Window).is_err());
+            assert_eq!(clear_settled(&root, Mode::Window),
+                       Err("Automatic updates do not use symbolic installation paths.".to_string()));
             assert_eq!(fs::read(&target).unwrap(), bytes);
         }
 

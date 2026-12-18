@@ -102,21 +102,23 @@ def test_native_free_hooks_assess_remotely_and_keep_shadow_results_across_restar
     resumed = actual(Config.load(cfg.path), transport=httpx.MockTransport(remote))
     try:
         assert resumed.summary(1)["summary"] == summary["summary"]
-        if decision == "ask":
+        if decision in ("ask", "deny"):
             from openaidr.sensor import bridge
 
             def inspect(action, **params):
                 return bridge.handle(dict(action="guardrails." + action, config_path=str(cfg.path), params=params))
 
-            page = inspect("denials", decision="ask", days=1, until=summary["until"], cursor="")
-            detail = inspect("check", decision="ask", id=page["items"][0]["id"], scope=page["scope"], review_version=1)
+            filter_params = {"decision": "ask"} if decision == "ask" else {}
+            page = inspect("denials", **filter_params, days=1, until=summary["until"], cursor="")
+            detail = inspect("check", **filter_params, id=page["items"][0]["id"], scope=page["scope"], review_version=1)
             assert detail["evidence"]["assessment"]["score"] == score
+            assert detail["evidence"]["decision"]["evaluated_decision"] == decision
             assert detail["actions"][0]["command"]["text"] == "echo hello"
             assert detail["returned_decision"] == "allow"
             assert "private-password" not in json.dumps(detail)
             assert "billing" not in json.dumps(detail)
             with pytest.raises(ValueError, match="connection changed"):
-                inspect("check", decision="ask", id=detail["id"], scope="wrong")
+                inspect("check", **filter_params, id=detail["id"], scope="wrong")
             with pytest.raises(ValueError, match="Could not save"):
                 inspect("review", id=detail["id"], scope=page["scope"], label="false_positive", note="")
         else:
@@ -130,9 +132,10 @@ def test_native_free_hooks_assess_remotely_and_keep_shadow_results_across_restar
         resumed.close()
 
 
-def test_local_ask_inspection_pages_legacy_checks_and_isolates_evidence(tmp_path):
+@pytest.mark.parametrize("decision,score", [("ask", 65), ("deny", 90)])
+def test_local_check_inspection_pages_legacy_checks_and_isolates_evidence(tmp_path, decision, score):
     cfg = free_config(tmp_path)
-    remote = Service(cfg, score=65)
+    remote = Service(cfg, score=score)
     client = free_runtime.FreeClient(cfg, transport=httpx.MockTransport(remote))
     now = datetime.now(timezone.utc)
     body = dict(request_id=str(uuid4()), product="codex-cli", hook_event="PreToolUse", availability="available",
@@ -140,39 +143,43 @@ def test_local_ask_inspection_pages_legacy_checks_and_isolates_evidence(tmp_path
     try:
         client.check(body, time.monotonic() + 10)
         until = client.summary(1)["until"]
-        window = dict(days=1, until=until, cursor="", decision="ask")
+        window = dict(days=1, until=until, cursor="", decision=decision)
         with client.database() as db:
             for i in range(22):
                 db.execute("INSERT INTO checks VALUES(?,?,?,?,?,?,?,?)", (str(uuid4()),
-                    (now - timedelta(minutes=i+1)).isoformat(), "codex-cli", "PreToolUse", "evaluated", "ask", None, 0))
-            for ident, age, decision in (("old", 31, "ask"), ("allow", 0, "allow"), ("deny", 0, "deny")):
+                    (now - timedelta(minutes=i+1)).isoformat(), "codex-cli", "PreToolUse", "evaluated", decision, None, 0))
+            other = "deny" if decision == "ask" else "ask"
+            for ident, age, saved_decision in (("old", 31, decision), ("older", 2, decision), ("allow", 0, "allow"), ("other", 0, other)):
                 db.execute("INSERT INTO checks VALUES(?,?,?,?,?,?,?,?)", (ident,
-                    (now - timedelta(days=age)).isoformat(), "codex-cli", "PreToolUse", "evaluated", decision, None, 0))
+                    (now - timedelta(days=age)).isoformat(), "codex-cli", "PreToolUse", "evaluated", saved_decision, None, 0))
         first = client.post("guardrails/denials", window)
         second = client.post("guardrails/denials", {**window, "cursor": first["next_cursor"]})
         assert len(first["items"]) == 20 and len(second["items"]) == 3 and second["next_cursor"] == ""
         assert len({row["id"] for row in first["items"] + second["items"]}) == 23
         assert "captured action" not in json.dumps(first)
-        legacy = client.post("guardrails/check", dict(id=second["items"][0]["id"], decision="ask"))
+        month = client.post("guardrails/denials", {**window, "days": 30, "cursor": first["next_cursor"]})
+        assert {row["id"] for row in month["items"]} == {row["id"] for row in second["items"]} | {"older"}
+        legacy = client.post("guardrails/check", dict(id=second["items"][0]["id"], decision=decision))
         assert legacy["actions"] == [] and legacy["evidence"]["assessment"] is None
         assert legacy["evidence"]["decision_basis"] == {}
-        for ident in ("old", "allow", "deny", str(uuid4())):
+        for ident in ("old", "allow", "other", str(uuid4())):
             with pytest.raises(ValueError, match="not found"):
-                client.post("guardrails/check", dict(id=ident, decision="ask"))
+                client.post("guardrails/check", dict(id=ident, decision=decision))
         with pytest.raises(ValueError):
             client.post("guardrails/denials", {**window, "cursor": "invalid"})
-        detail = client.post("guardrails/check", dict(id=body["request_id"], decision="ask"))
-        assert detail["evidence"]["assessment"]["score"] == 65
+        detail = client.post("guardrails/check", dict(id=body["request_id"], decision=decision))
+        assert detail["evidence"]["assessment"]["score"] == score
         assert detail["evidence"]["decision_basis"]["risk_settings"]["ask_threshold"] == 60
+        assert detail["evidence"]["decision_basis"]["risk_settings"]["block_threshold"] == 80
         client.scope = "another-enrollment"
-        hidden = client.post("guardrails/check", dict(id=body["request_id"], decision="ask"))
+        hidden = client.post("guardrails/check", dict(id=body["request_id"], decision=decision))
         assert hidden["actions"] == [] and hidden["evidence"]["assessment"] is None
         with client.database() as db:
             snapshot = db.execute("SELECT evidence FROM check_details").fetchone()[0]
-            for _ in range(1000):
+            for i in range(1000):
                 ident = str(uuid4())
                 db.execute("INSERT INTO checks VALUES(?,?,?,?,?,?,?,?)", (ident, now.isoformat(),
-                    "codex-cli", "PreToolUse", "evaluated", "ask", None, 0))
+                    "codex-cli", "PreToolUse", "evaluated", "ask" if i % 2 else "deny", None, 0))
                 db.execute("INSERT INTO check_details VALUES(?,?,?)", (ident, client.scope, snapshot))
         client.check({**body, "request_id": str(uuid4())}, time.monotonic() + 10)
         with client.database() as db:
@@ -183,8 +190,8 @@ def test_local_ask_inspection_pages_legacy_checks_and_isolates_evidence(tmp_path
             assert not db.execute("SELECT * FROM check_details").fetchall()
             db.execute("CREATE TRIGGER unavailable_details BEFORE INSERT ON check_details BEGIN SELECT RAISE(ABORT,'unavailable'); END")
         result = client.check({**body, "request_id": str(uuid4())}, time.monotonic() + 10)
-        assert result["evaluated_decision"] == "ask" and result["returned_decision"] == "allow"
-        assert client.post("guardrails/check", dict(id=result["id"], decision="ask"))["actions"] == []
+        assert result["evaluated_decision"] == decision and result["returned_decision"] == "allow"
+        assert client.post("guardrails/check", dict(id=result["id"], decision=decision))["actions"] == []
         assert len(remote.requests) == 3
     finally:
         client.close()
@@ -664,6 +671,13 @@ def test_local_rules_decide_personal_checks_and_enforce_returns_them(tmp_path, m
         assert recent["deny"]["mode"] == mode
         assert recent["deny"]["returned_decision"] == ("deny" if mode == "enforce" else "allow")
         assert recent["allow"]["returned_decision"] == "allow"
+        calls = len(remote.requests)
+        denial = sensor.client.post("guardrails/check", dict(id=recent["deny"]["id"]))
+        assert denial["returned_decision"] == recent["deny"]["returned_decision"]
+        assert denial["evidence"]["decision"]["evaluated_decision"] == "deny"
+        rule = denial["evidence"]["decision_basis"]["rule_decision"]
+        assert rule["action"] == "deny" and rule["rule"]["id"] == "no-force-delete"
+        assert len(remote.requests) == calls
         from openaidr.sensor import bridge
 
         def inspect(action, **params):

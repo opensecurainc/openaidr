@@ -23,7 +23,7 @@ from .config import IDENTITY_FIELDS, Config, configuration_lock
 from openaidr.core.files import atomic_write
 from . import desktop_edition, hooks, integrations, network_proxy, service, updates
 from .runtime import NOT_ENROLLED, Client, check_reenrollment, discard_policy_cache, enroll
-from .telemetry import settings, token_fingerprint
+from .telemetry import current_error, settings, token_fingerprint
 from .tls import same_origin, validate_ca_certificate
 
 ACTIONS = {
@@ -341,11 +341,7 @@ def status(config, *, deadline=None, private=False):
                     "SELECT COUNT(*),COALESCE(SUM(length(body)),0) FROM exports"
                 ).fetchone()
                 telemetry.update(queue_depth=row[0], queue_bytes=row[1])
-                error = db.execute(
-                    "SELECT last_error FROM exports WHERE last_error<>'' ORDER BY seq DESC LIMIT 1"
-                ).fetchone()
-                if error:
-                    telemetry["last_error"] = error[0]
+                telemetry["last_error"] = current_error(db)
             finally:
                 db.close()
         except sqlite3.Error:

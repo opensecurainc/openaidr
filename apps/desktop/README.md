@@ -1697,8 +1697,11 @@ threshold when retained. Shadow responses remain allow; displayed decisions do
 not confirm delivery or enforcement. Free-plan and API-key connections also
 return allow unless their local rules file sets Enforce.
 
-For these local connections, the sensor retains already captured, redacted
-actions and assessment fields for up to 1,000 new ask checks, at most 64 KiB each,
+For these local connections, both ask and deny inspection are read-only. If
+cloud credits run out, the status changes to **Cloud checks off**. Local
+rules and collection remain available. The sensor retains already captured,
+redacted actions and assessment fields for the latest 1,000 ask and deny checks
+combined, at most 64 KiB each,
 in the private `free-checks.sqlite3` database. Details are bound to the connection
 identity, become inaccessible after 30 days, and are deleted with expired checks
 when the sensor next runs a check. Inspection sends no new

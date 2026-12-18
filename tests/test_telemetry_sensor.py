@@ -18,7 +18,7 @@ import tomlkit
 
 from openaidr.sensor import bridge, cli, hook_runtime, hooks, integrations, service, updates
 from openaidr.sensor.config import Config
-from openaidr.sensor.telemetry import ExportQueue, QueueFull, Telemetry, settings
+from openaidr.sensor.telemetry import ExportQueue, QueueFull, Telemetry, current_error, settings
 from openaidr.core.telemetry import (
     attributes,
     decode_export,
@@ -206,6 +206,51 @@ def test_partial_success_and_permanent_errors_retain_export(tmp_path):
         assert telemetry.queue.status()["queue_depth"] == 1
     finally:
         telemetry.close()
+
+
+def test_upload_error_clears_after_a_later_delivery_succeeds(tmp_path):
+    cfg = config(tmp_path)
+    telemetry = Telemetry(cfg)
+    export = lambda: telemetry.accept(
+        "logs", encode_export("logs", payload(), "application/json"), "application/json")
+
+    def client(status):
+        telemetry.http.close()
+        telemetry.http = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(status, content=b"")))
+
+    def bridge_error():
+        # The desktop bridge reads the queue file directly when the service does not answer.
+        with sqlite3.connect(telemetry.queue.path.resolve().as_uri() + "?mode=ro", uri=True) as db:
+            return current_error(db)
+
+    try:
+        stale = [export(), export()]
+        client(503)
+        assert telemetry.forward_once() and telemetry.forward_once()
+        assert "503" in telemetry.queue.status()["last_error"] and "503" in bridge_error()
+        for batch_id in stale:  # Keep them waiting out a retry delay.
+            telemetry.queue.retry(batch_id, "HTTP 503", delay=3600)
+        # Uploads recover while the failed batches still wait out their retry delay.
+        export()
+        telemetry.http.close()
+        telemetry.http = httpx.Client(transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, content=response_bytes("logs", "application/json"),
+                                     headers={"content-type": "application/json"})))
+        assert telemetry.forward_once()
+        status = telemetry.queue.status()
+        assert status["queue_depth"] == 2 and status["last_error"] == "" and bridge_error() == ""
+        # A failure after that delivery is current again.
+        telemetry.queue.retry(stale[0], "backend unavailable", delay=0)
+        assert telemetry.queue.status()["last_error"] == "backend unavailable" == bridge_error()
+    finally:
+        telemetry.close()
+
+
+def test_upload_error_from_an_older_queue_database_is_still_reported(tmp_path):
+    with sqlite3.connect(tmp_path / "telemetry.sqlite3") as db:
+        db.execute("CREATE TABLE exports (seq INTEGER PRIMARY KEY, last_error TEXT NOT NULL DEFAULT '')")
+        db.execute("INSERT INTO exports (last_error) VALUES ('timed out')")
+        assert current_error(db) == "timed out"
 
 
 def test_upgrade_discards_queued_traces_and_delivers_logs_and_metrics(tmp_path):
