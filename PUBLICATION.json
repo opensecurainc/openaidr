@@ -678,7 +678,6 @@
       "target_base_commit": "17d1d2be0f4d2314479da51d0770cc49f7a34b51",
       "paths": [
         "src/openaidr/server/app.py",
-        "src/openaidr/server/desktop_posture.py",
         "src/openaidr/server/migrations/0191_skill_labels.sql",
         "src/openaidr/server/migrations/0193_skill_label_roles.sql",
         "src/openaidr/server/skill_content.py",
