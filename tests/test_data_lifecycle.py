@@ -130,9 +130,15 @@ def test_register_cannot_share_tenant_database(db, configured):
         life.authority(db, replace(cfg, deletion_register_url=url))
 
 
-def test_restore_rejects_unexamined_new_storage_schema(db, configured):
+@pytest.mark.parametrize('change', [
+    "INSERT INTO schema_migrations(version,name) VALUES(9999,'9999_new_raw_store.sql')",
+    "INSERT INTO schema_migrations(version,name) VALUES(190,'0190_new_raw_store.sql')",
+    "UPDATE schema_migrations SET name='0189_new_raw_store.sql' WHERE version=189",
+    "DELETE FROM schema_migrations WHERE version=158",
+])
+def test_restore_rejects_unexamined_new_storage_schema(db, configured, change):
     cfg, _ = configured
-    db.execute("INSERT INTO schema_migrations(version,name) VALUES(9999,'9999_new_raw_store.sql')")
+    db.execute(change)
     with pytest.raises(ValueError, match='storage inventory'):
         life.replay(db, cfg, restore=True)
 
