@@ -16,9 +16,10 @@ from openaidr.core.telemetry import decode_export, encode_export
 RULES_PATH = Path(shared_redact.__file__).with_name("secret-redaction.yaml")
 RULES = yaml.safe_load(RULES_PATH.read_text())
 # All credentials in these fixtures are synthetic and never used for authentication.
-CASES = json.loads(
-    (Path(__file__).parent / "fixtures/secret-redaction.json").read_text()
-)
+CASES = [
+    case for path in sorted((Path(__file__).parent / "fixtures").glob("secret-redaction*.json"))
+    for case in json.loads(path.read_text(encoding="utf-8"))
+]
 
 
 def redactor_from_rules(tmp_path, patterns):
@@ -102,6 +103,153 @@ def test_namespaced_secret_assignments_and_serialized_tool_inputs(field):
     event = {"tool": {"input": {field: "synthetic-password"}}}
     redact_event(event, {"redact": True, "tool_input": True})
     assert event["tool"]["input"] == {field: "[REDACTED:assignment]"}
+
+
+def redacted_input(value, **capture):
+    event = {"kind": "tool.call", "tool": {"input": value}}
+    redact_event(event, {"redact": True, "tool_input": True, **capture})
+    return event
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        # Quotes inside a written file are escaped once the input is serialized.
+        ({"content": 'DB = {"password": "synthetic-password"}'},
+         {"content": 'DB = {"password": "[REDACTED:assignment]"}'}),
+        ({"content": "password='synthetic-password'\nnext = 1"},
+         {"content": "password='[REDACTED:assignment]'\nnext = 1"}),
+        # A match beside a quote used to break the JSON and drop the whole input.
+        ({"path": "a.py", "content": 'run "password=synthetic-password" first'},
+         {"path": "a.py", "content": 'run "password=[REDACTED:assignment]" first'}),
+        ({"password": 12345678, "note": "kept"},
+         {"password": "[REDACTED:assignment]", "note": "kept"}),
+        # A credential field is hidden completely, whatever its value contains.
+        ({"password": "short"}, {"password": "[REDACTED:assignment]"}),
+        ({"user": {"password": "synthetic&pass;word,1"}, "name": "kept"},
+         {"user": {"password": "[REDACTED:assignment]"}, "name": "kept"}),
+        ({"accessKeySecret": "synthetic value"}, {"accessKeySecret": "[REDACTED:assignment]"}),
+        ({"sessionKey": "synthetic", "app_key": "synthetic1!value", "sessionId": "kept"},
+         {"sessionKey": "[REDACTED:assignment]", "app_key": "[REDACTED:assignment]",
+          "sessionId": "kept"}),
+        ({"headers": {"Authorization": "Basic c3ludGhldGljOnBhc3M="}},
+         {"headers": {"Authorization": "Basic [REDACTED:http-basic-auth]"}}),
+        # JSON carried in a string is read the same way.
+        ({"body": '{"password": "synthetic\\"password", "page": 2}'},
+         {"body": '{"password":"[REDACTED:assignment]","page":2}'}),
+        ({"edits": [{"new": "token: synthetic-token"}, 3, None]},
+         {"edits": [{"new": "token: [REDACTED:assignment]"}, 3, None]}),
+        ({"npm_" + "aB3dE5" * 6: 1}, {"[REDACTED:npm-access-token]": 1}),
+        ({"headers": {"authorization": ["Basic c3ludGhldGljOnBhc3M="], "api_key": ["synthetic"]}},
+         {"headers": {"authorization": ["Basic [REDACTED:http-basic-auth]"],
+                      "api_key": ["[REDACTED:assignment]"]}}),
+    ],
+    ids=["double-quoted", "single-quoted", "beside-quote", "number", "short", "separators",
+         "camel-case", "session-key", "basic-auth", "json-string", "list", "key", "header-list"],
+)
+def test_tool_input_fields_are_redacted_without_losing_the_input(value, expected):
+    event = redacted_input(value)
+    assert event["tool"]["input"] == expected
+    assert event["redacted"] is True
+    # Replayed evidence is unchanged.
+    assert redacted_input(expected)["tool"]["input"] == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"token_count": 123456, "max_tokens": 4096, "password_length": 12},
+        {"password": "", "secret": None, "token": True},
+        {"body": '{ "page": 2,  "items": [1, 2] }', "text": "{not json}"},
+        {"body": '{"a": 1, "a": 2}'},
+        {"command": "cat /private/tmp/session/-Uexample.html"},
+        {"description": "Explain how a password reset token works."},
+    ],
+)
+def test_ordinary_tool_input_is_unchanged(value):
+    event = redacted_input(value)
+    assert event["tool"]["input"] == value
+    assert "redacted" not in event
+
+
+def test_every_rule_applies_inside_nested_tool_input():
+    for case in CASES:
+        source = case["before"] + case["secret"] + case["after"]
+        event = redacted_input(
+            {"content": source, "edits": [source], "body": json.dumps({"text": source})}
+        )
+        assert case["secret"] not in json.dumps(event["tool"]["input"]), case["name"]
+        assert event["tool"]["input"]["content"] == redact_string(source)[0]
+        assert set(event["tool"]["input"]) == {"content", "edits", "body"}
+
+
+def test_redacted_keys_never_overwrite_another_field():
+    event = redacted_input({"npm_" + "aB3dE5" * 6: 1, "npm_" + "bC4eF6" * 6: 2})
+    assert sorted(event["tool"]["input"].values()) == [1, 2]
+
+
+def test_duplicate_members_in_a_json_string_are_kept_and_redacted():
+    event = redacted_input({"body": '{"password": "synthetic-one", "password": "synthetic-two"}'})
+    assert json.loads(event["tool"]["input"]["body"]) == {
+        "password": "[REDACTED:assignment]", "password [duplicate]": "[REDACTED:assignment]",
+    }
+
+
+def test_escaped_keys_and_short_duplicate_values_cannot_bypass_field_rules():
+    source = r'{"\u0073essionKey":"one","\u0073essionKey":"two","sessionKey [duplicate]":"keep"}'
+    safe = redacted_input({"body": source})["tool"]["input"]
+    assert json.loads(safe["body"]) == {
+        "sessionKey": "[REDACTED:assignment]", "sessionKey [duplicate] [duplicate]": "[REDACTED:assignment]",
+        "sessionKey [duplicate]": "keep",
+    }
+    assert redacted_input(safe)["tool"]["input"] == safe
+
+
+def test_truncated_tool_input_is_redacted_before_it_is_cut():
+    event = redacted_input(
+        {"password": "synthetic-password", "content": "x" * 200}, max_text_bytes=64
+    )
+    assert event["tool"]["input"]["_truncated"] is True
+    assert "synthetic" not in json.dumps(event["tool"]["input"])
+    assert event["truncated"] is True
+
+
+def test_raw_records_use_the_same_field_redaction():
+    event = {"kind": "tool.call", "raw": {"line": 'say "password=synthetic-password"'}}
+    redact_event(event, {"redact": True, "raw": True})
+    assert event["raw"] == {"line": 'say "password=[REDACTED:assignment]"'}
+
+
+def test_extremely_deep_tool_input_is_redacted_and_kept():
+    value = {"note": "password=synthetic-password"}
+    for _ in range(600):
+        value = {"level": value}
+    text = json.dumps(redacted_input(value, max_text_bytes=1 << 20)["tool"]["input"])
+    assert "synthetic-password" not in text
+    assert text.count("level") == 600
+
+
+def test_large_tool_input_only_runs_rules_that_can_match(monkeypatch):
+    from openaidr.core import redact
+
+    searched = []
+
+    class Pattern:
+        def finditer(self, text):
+            searched.append(text)
+            return iter(())
+
+    rules = [(name, Pattern(), group, words) for name, _, group, words in redact._REDACTOR.patterns]
+    monkeypatch.setattr(redact._REDACTOR, "patterns", rules)
+    redacted_input({"rows": [{"id": n, "note": "ordinary text"} for n in range(1000)], "seen": "npm_"})
+    assert searched == ["seen: npm_"]
+
+
+def test_redaction_can_be_disabled_for_tool_input():
+    value = {"password": "synthetic-password"}
+    event = redacted_input(value, redact=False)
+    assert event["tool"]["input"] == value
+    assert "redacted" not in event
 
 
 @pytest.mark.parametrize(

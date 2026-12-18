@@ -41,6 +41,7 @@ def test_source_archive_builds_an_independent_installed_wheel(tmp_path):
     run("-m", "pip", "install", "--no-deps", "--target", str(installed), str(wheel), cwd=tmp_path)
     proof = r'''
 import importlib.abc
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -52,6 +53,9 @@ class ApplicationImportsForbidden(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, ApplicationImportsForbidden())
 sys.path.insert(0, sys.argv[1])
+installed = Path(sys.argv[1]).resolve()
+for name in ('openaidr_common.event', 'openaidr_common.policy', 'openaidr_common.redact'):
+    assert Path(importlib.util.find_spec(name).origin).resolve().is_relative_to(installed)
 from openaidr_common.event import EVIDENCE_GAPS, PRODUCTS
 from openaidr_common.policy import compile_glob, compile_rules
 from openaidr_common.redact import redact_string, redact_value
@@ -70,7 +74,27 @@ for case in json.loads(Path(sys.argv[2]).read_text()):
     assert result.endswith(']' + case['after'])
     assert redact_string(result) == (result, [])
 assert redact_value({'password': 'synthetic-password'}) == {'password': '[REDACTED]'}
+
+# Exercise the repaired behavior from the rebuilt wheel, not checkout imports.
+secret = 'ghp_' + 'a' * 36
+marker = '[REDACTED:github-token]'
+original = {secret: 'earlier evidence', marker: 'literal key'}
+safe = redact_value(original)
+assert safe == {marker + '#1': 'earlier evidence', marker: 'literal key'}
+assert original == {secret: 'earlier evidence', marker: 'literal key'}
+assert redact_value(safe) == safe
+quoted = '"' + ''.join('\\u%04x' % ord(char) for char in secret) + '"'
+assert json.loads(redact_value(quoted)) == marker
+duplicates = '{"evidence":"earlier","evidence":"later","tail":3}'
+safe = redact_value(duplicates)
+assert list(json.loads(safe).items()) == [
+    ('evidence', 'earlier'), ('evidence [2]', 'later'), ('tail', 3),
+]
+assert redact_value(safe) == safe
 '''
     fixtures = tmp_path / "redaction.json"
-    fixtures.write_bytes((ROOT / "tests/fixtures/secret-redaction.json").read_bytes())
+    fixtures.write_text(json.dumps([
+        case for path in sorted((ROOT / "tests/fixtures").glob("secret-redaction*.json"))
+        for case in json.loads(path.read_text(encoding="utf-8"))
+    ]))
     run("-I", "-c", proof, str(installed), str(fixtures), cwd=tmp_path)

@@ -7,4 +7,4 @@ Notes for published versions are attached to each
 
 ## Unreleased
 
-- Usage now estimates missing historical costs from current model rates and retained token counts. Pricing coverage stays visible, and history recovery details can be expanded.
+- OpenAIDR masks passwords, session keys, and app keys in tool inputs and raw records while keeping the surrounding evidence.
