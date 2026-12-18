@@ -59,7 +59,7 @@ def admit(st, job, settings, conn):
            LEFT JOIN session_finalizations f ON f.registration_id=s.registration_id AND f.tenant_id=s.tenant_id
            JOIN sensors sensor ON sensor.id=s.sensor_id AND sensor.tenant_id=s.tenant_id
              AND NOT sensor.disabled AND sensor.deleted_at IS NULL
-           WHERE s.tenant_id=$1 AND (s.registration_id IS NULL OR EXISTS(
+           WHERE s.tenant_id=$1 AND NOT s.history_only AND (s.registration_id IS NULL OR EXISTS(
              SELECT 1 FROM session_registrations r JOIN tenant_users u
                ON u.id=r.owner_user_id AND u.tenant_id=r.tenant_id AND u.status='active'
              WHERE r.id=s.registration_id AND r.tenant_id=s.tenant_id
@@ -90,6 +90,8 @@ def select_many(st, tenant_id, session_ids, settings, conn):
     The denominator is recent ended/idle sessions, including those with missing
     scores. Active urgent sessions are exceptions. A retrieved context session
     is never counted as selected. Scores remain ordinal severity measurements.
+    Imported history sessions are never candidates and are not counted, but
+    their signals still contribute to a verified user's pattern.
     """
     if _benchmark_all(st, conn):
         return {ident: {"reason": "benchmark", "signals": {"diagnostic": True}} for ident in session_ids}
@@ -110,7 +112,7 @@ def select_many(st, tenant_id, session_ids, settings, conn):
               SELECT 1 FROM session_registrations r WHERE r.id=s.registration_id AND r.tenant_id=s.tenant_id
                 AND r.assessment_mode='inline' AND r.verified_at IS NOT NULL)))
         ), signals AS (
-          SELECT p.id,p.owner_user_id,p.last_event_at,p.settled,g.peak,
+          SELECT p.id,p.owner_user_id,p.last_event_at,p.settled,p.history_only,g.peak,
             COALESCE(g.high_actions,0) AS high_actions
           FROM population p LEFT JOIN session_detection_signals g ON g.session_id=p.id
             AND g.tenant_id=p.tenant_id AND g.action_risk_threshold=$4
@@ -122,7 +124,7 @@ def select_many(st, tenant_id, session_ids, settings, conn):
         ), candidates AS (
           SELECT s.*,COALESCE(h.high_actions,0) AS user_high_actions,
             COALESCE(h.sessions,0) AS user_sessions,
-            CASE WHEN s.peak>=$5 THEN 'urgent_risk'
+            CASE WHEN s.history_only THEN NULL WHEN s.peak>=$5 THEN 'urgent_risk'
               WHEN s.settled AND h.latest=s.id AND h.high_actions>=$7 AND h.sessions>=2 THEN 'user_pattern'
               WHEN s.settled AND s.high_actions>=$6 THEN 'session_risk' END AS reason
           FROM signals s LEFT JOIN history h ON h.owner_user_id=s.owner_user_id
@@ -130,14 +132,14 @@ def select_many(st, tenant_id, session_ids, settings, conn):
           SELECT id,row_number() OVER(ORDER BY peak DESC,high_actions DESC,last_event_at DESC,id) AS rank
           FROM candidates WHERE reason IN ('session_risk','user_pattern')
         ) SELECT c.*,r.rank,
-          (SELECT count(*) FROM population WHERE settled) AS population_count,
+          (SELECT count(*) FROM population WHERE settled AND NOT history_only) AS population_count,
           (SELECT count(*) FROM population p LEFT JOIN session_detection_signals g ON g.session_id=p.id
             LEFT JOIN (SELECT session_id,max(created_at) AS changed_at FROM ordinary_session_input_dirty
                        WHERE tenant_id=$1 GROUP BY session_id) d ON d.session_id=p.id
-            WHERE p.settled AND (g.session_id IS NULL OR g.action_risk_threshold<>$4
+            WHERE p.settled AND NOT p.history_only AND (g.session_id IS NULL OR g.action_risk_threshold<>$4
               OR d.changed_at>g.updated_at
               OR EXISTS(SELECT 1 FROM session_input_dirty d WHERE d.registration_id=p.registration_id AND d.created_at>g.updated_at))) AS pending_signals,
-          ceil((SELECT count(*) FROM population WHERE settled)*$8::numeric/100) AS risk_slots
+          ceil((SELECT count(*) FROM population WHERE settled AND NOT history_only)*$8::numeric/100) AS risk_slots
           FROM candidates c LEFT JOIN ranked r ON r.id=c.id WHERE c.id=ANY($9::uuid[])""",
         tenant_id, settings["history_days"], settings["idle_seconds"],
         settings["action_risk_threshold"], settings["urgent_risk_threshold"],

@@ -22,6 +22,14 @@ ALL_SERVICES = ("ingest", "api", "detect") + (("admin",) if PLATFORM_AVAILABLE e
 DEFAULT_DB_STATEMENT_TIMEOUT_MS = 30_000
 
 
+HISTORY_IMPORT_LIMITS = {
+    "history_import_leases": 10,
+    "history_import_tenant_rate": 1000,
+    "history_import_sensor_events": 50,
+    "history_import_sensor_bytes": 262144,
+}
+
+
 def validate_statement_timeout(value):
     if type(value) is not int or not 1 <= value <= 2_147_483_647:
         raise ValueError("db_statement_timeout_ms must be a positive PostgreSQL timeout in milliseconds")
@@ -102,6 +110,13 @@ class Config:
     db_pool_timeout: float = 5
     db_statement_timeout_ms: int = DEFAULT_DB_STATEMENT_TIMEOUT_MS
     ingest_concurrency: int = 16
+    # History import admission. Operators can pause
+    # every import or lower the defaults, never raise them.
+    history_import_paused: bool = False
+    history_import_leases: int = 10
+    history_import_tenant_rate: int = 1000
+    history_import_sensor_events: int = 50
+    history_import_sensor_bytes: int = 262144
     host_metrics_path: str = ""
     database_diagnostics: bool = False
     database_workload_history_path: str = ""
@@ -233,6 +248,9 @@ class Config:
             if type(getattr(self, name)) is not int or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be a positive integer")
         validate_statement_timeout(self.db_statement_timeout_ms)
+        for name, default in HISTORY_IMPORT_LIMITS.items():
+            if type(getattr(self, name)) is not int or not 1 <= getattr(self, name) <= default:
+                raise ValueError(f"{name} must be an integer from 1 to {default}")
         if (type(self.application_classification_concurrency) is not int
                 or not 1 <= self.application_classification_concurrency <= 100):
             raise ValueError("application_classification_concurrency must be an integer from 1 to 100")
@@ -355,6 +373,8 @@ def from_env():
         db_pool_timeout=float(env("DB_POOL_TIMEOUT", "5")),
         db_statement_timeout_ms=int(env("DB_STATEMENT_TIMEOUT_MS", str(DEFAULT_DB_STATEMENT_TIMEOUT_MS))),
         ingest_concurrency=int(env("INGEST_CONCURRENCY", "16")),
+        history_import_paused=env("HISTORY_IMPORT_PAUSED", "false").lower() in ("true", "1"),
+        **{name: int(env(name.upper(), str(default))) for name, default in HISTORY_IMPORT_LIMITS.items()},
         host_metrics_path=env("HOST_METRICS_PATH"),
         database_workload_history_path=env("DATABASE_WORKLOAD_HISTORY_PATH"),
         database_diagnostics=env("DATABASE_DIAGNOSTICS", "false").lower() in ("true", "1"),

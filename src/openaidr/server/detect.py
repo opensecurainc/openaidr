@@ -20,6 +20,8 @@ from .detect_paths import (
     has_production_marker,
 )
 from .detect_constants import RULES, AGENT_CONFIG_PATHS
+from .downtime_recovery import STALE_HOURS
+from .history_import import is_history, is_recovered
 
 RULE_INDEX = {rule["id"]: rule for rule in RULES}
 
@@ -727,11 +729,27 @@ def evaluate_session(events, allow=None):
     return hits
 
 
+@dataclass
+class Replay:
+    """Progress of one session's history replay, resumed across ticks."""
+
+    session_id: str
+    queued_at: datetime
+    context: SessionContext
+    phase: str = "history"
+    after: tuple | None = None
+    history_ids: set = field(default_factory=set)
+
+
 class Engine:
     def __init__(self, store, log=None, tenant_id=""):
         self.store, self.log = store, log or logging.getLogger(__name__)
         self.interval, self.batch_size, self.idle_expiry = 2, 1000, timedelta(hours=2)
         self.sessions, self.last_run = {}, None
+        # Imported history: events replayed per tenant and tick, history events
+        # queued per tick, and quiet seconds before a session is replayed.
+        self.history_budget, self.history_queue_limit, self.history_settle_seconds = 500, 5000, 60
+        self.replays = {}
         self.triager = lambda sc, event, candidate: candidate
         # A tenant-bound backend evaluates only its own tenant.
         self.tenant_id = tenant_id or ""
@@ -765,8 +783,18 @@ class Engine:
     def tick(self):
         written = 0
         self.backfill()
+        # In-memory test stores have no history tables.
+        replay = callable(getattr(self.store, "transaction", None))
         for tenant_id in self.tenant_ids():
             written += self.process_tenant(tenant_id)
+            if not replay:
+                continue
+            try:
+                written += self.process_history(tenant_id)
+            except Exception:
+                # A failed replay restarts later; it never blocks live detection.
+                self.replays.pop(tenant_id, None)
+                self.log.exception("history detection")
         cutoff = datetime.now(timezone.utc) - self.idle_expiry
         self.sessions = {
             key: sc
@@ -777,8 +805,6 @@ class Engine:
         return written
 
     def process_tenant(self, tenant_id):
-        import json
-
         cursor = self.store.get_detect_cursor(tenant_id)
         written = 0
         while True:
@@ -795,63 +821,21 @@ class Engine:
                     cursor = {"time": row["received_at"], "id": row["id"]}
                     if not row.get("session_id") or row["kind"] == "sensor":
                         continue
-                    event = row.get("body") or {}
-                    if isinstance(event, str):
-                        try:
-                            event = json.loads(event)
-                        except ValueError:
-                            self.log.warning("Cannot decode event %s", row["id"])
-                            continue
-                    event = dict(event)
-                    for key in ("id", "kind", "time"):
-                        event[key] = event.get(key) or row[key]
+                    event = self._event(row)
+                    # Imported history is evaluated by process_history in source order.
+                    if event is None or is_history(event):
+                        continue
                     key = (tenant_id, row["session_id"])
                     if key not in snapshot:
                         snapshot[key] = copy.deepcopy(self.sessions.get(key))
                     sc = self.sessions.setdefault(key, SessionContext(*key))
                     sc.allow = allow
-                    for rule in RULES:
-                        if disabled.get(rule["id"]):
-                            continue
-                        for candidate in evaluate_rule(rule["id"], sc, event):
-                            try:
-                                candidate = self.triager(sc, event, candidate)
-                            except Exception:
-                                self.log.warning(
-                                    "triage failed for rule %s",
-                                    rule["id"],
-                                    exc_info=True,
-                                )
-                                continue
-                            if candidate is None:
-                                continue
-                            ids = list(
-                                dict.fromkeys(
-                                    candidate.get("event_ids", []) + [row["id"]]
-                                )
-                            )
-                            finding = dict(
-                                tenant_id=tenant_id,
-                                rule_id=rule["id"],
-                                category=candidate.get("category") or rule["category"],
-                                severity=candidate.get("severity") or rule["severity"],
-                                title=candidate["title"],
-                                summary=candidate["summary"],
-                                agent_id=row.get("agent_id"),
-                                session_id=row.get("session_id"),
-                                sensor_id=row.get("sensor_id"),
-                                host=event.get("host", {}),
-                                product=event.get("agent", {}).get("product")
-                                or row.get("product", ""),
-                                account=event.get("agent", {}).get("account", ""),
-                                event_ids=ids,
-                                primary_event_id=candidate.get("primary_event_id")
-                                or row["id"],
-                                first_event_at=candidate.get("first_event_at")
-                                or event["time"],
-                            )
-                            if self.store.insert_finding(finding):
-                                written += 1
+                    # Recovered activity is evaluated as live, but activity that
+                    # arrives over a day late is no longer current: its findings
+                    # are historical and send no notifications.
+                    stale = ({str(row["id"])} if is_recovered(event)
+                             and row["received_at"] - row["time"] > timedelta(hours=STALE_HOURS) else None)
+                    written += self._evaluate(tenant_id, sc, row, event, disabled, stale)
                     sc.observe(event)
                 self.store.set_detect_cursor(tenant_id, cursor)
             except Exception:
@@ -863,3 +847,107 @@ class Engine:
                 raise
             if len(rows) < self.batch_size:
                 return written
+
+    def process_history(self, tenant_id):
+        """Replay sessions that received imported history, within a fixed budget.
+
+        Each tick queues sessions for newly arrived history, then evaluates at
+        most ``history_budget`` events of settled sessions. A replay longer than
+        the budget resumes on the next tick, so live detection latency does not
+        depend on how much history arrives.
+        """
+        from . import history_detection as history
+
+        history.queue_sessions(self.store, tenant_id, self.history_queue_limit)
+        budget, written, rules = self.history_budget, 0, None
+        while budget > 0:
+            replay = self.replays.get(tenant_id)
+            if replay is None:
+                settled = history.settled_sessions(self.store, tenant_id, self.history_settle_seconds, 1)
+                if not settled:
+                    break
+                session = settled[0]
+                replay = self.replays[tenant_id] = Replay(
+                    session["session_id"], session["last_received_at"],
+                    SessionContext(tenant_id, session["session_id"]))
+            if rules is None:
+                rules = (Allowlist.from_policy(self.store.get_policy(tenant_id)),
+                         self.store.disabled_rules(tenant_id))
+            replay.context.allow = rules[0]
+            size = min(budget, self.batch_size)
+            page = history.history_page if replay.phase == "history" else history.live_page
+            rows = page(self.store, tenant_id, replay.session_id, replay.after, size)
+            for row in rows:
+                if replay.phase == "history":
+                    replay.after = (row["evidence_stream"], row["evidence_sequence"], row["evidence_part"],
+                                    row["time"], row["id"])
+                    replay.history_ids.add(str(row["id"]))
+                else:
+                    replay.after = (row["received_at"], row["id"])
+                event = self._event(row)
+                if event is None:
+                    continue
+                written += self._evaluate(tenant_id, replay.context, row, event, rules[1], replay.history_ids)
+                replay.context.observe(event)
+            budget -= max(1, len(rows))
+            if len(rows) < size:
+                if replay.phase == "history":
+                    replay.phase, replay.after = "live", None
+                else:
+                    history.finish(self.store, tenant_id, replay.session_id, replay.queued_at)
+                    del self.replays[tenant_id]
+        return written
+
+    def _event(self, row):
+        import json
+
+        event = row.get("body") or {}
+        if isinstance(event, str):
+            try:
+                event = json.loads(event)
+            except ValueError:
+                self.log.warning("Cannot decode event %s", row["id"])
+                return None
+        event = dict(event)
+        for key in ("id", "kind", "time"):
+            event[key] = event.get(key) or row[key]
+        return event
+
+    def _evaluate(self, tenant_id, sc, row, event, disabled, history_ids=None):
+        """Store findings for one event; history replay marks imported ones historical."""
+        written = 0
+        for rule in RULES:
+            if disabled.get(rule["id"]):
+                continue
+            for candidate in evaluate_rule(rule["id"], sc, event):
+                try:
+                    candidate = self.triager(sc, event, candidate)
+                except Exception:
+                    self.log.warning("triage failed for rule %s", rule["id"], exc_info=True)
+                    continue
+                if candidate is None:
+                    continue
+                ids = list(dict.fromkeys(candidate.get("event_ids", []) + [row["id"]]))
+                primary = candidate.get("primary_event_id") or row["id"]
+                finding = dict(
+                    tenant_id=tenant_id,
+                    rule_id=rule["id"],
+                    category=candidate.get("category") or rule["category"],
+                    severity=candidate.get("severity") or rule["severity"],
+                    title=candidate["title"],
+                    summary=candidate["summary"],
+                    agent_id=row.get("agent_id"),
+                    session_id=row.get("session_id"),
+                    sensor_id=row.get("sensor_id"),
+                    host=event.get("host", {}),
+                    product=event.get("agent", {}).get("product") or row.get("product", ""),
+                    account=event.get("agent", {}).get("account", ""),
+                    event_ids=ids,
+                    primary_event_id=primary,
+                    first_event_at=candidate.get("first_event_at") or event["time"],
+                )
+                if history_ids is not None:
+                    finding["historical"] = str(primary) in history_ids
+                if self.store.insert_finding(finding):
+                    written += 1
+        return written

@@ -1073,6 +1073,31 @@
         "tests/test_ordinary_session_detection.py",
         "tests/test_telemetry_privileges.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "63d0da2b76f2a232a880be9f8ae1920137edae0c",
+      "source_base_commit": "cac391708bb08113e2c30e60add4f0e06f21873b",
+      "target_base_commit": "f63475f639a84b8769cb00b42b0edb5a713e29df",
+      "paths": [
+        "src/openaidr/server/_sql.py",
+        "src/openaidr/server/activity_ingestion.py",
+        "src/openaidr/server/app.py",
+        "src/openaidr/server/config.py",
+        "src/openaidr/server/detect.py",
+        "src/openaidr/server/detection_selection.py",
+        "src/openaidr/server/downtime_recovery.py",
+        "src/openaidr/server/history_admission.py",
+        "src/openaidr/server/history_detection.py",
+        "src/openaidr/server/history_import.py",
+        "src/openaidr/server/history_scoring.py",
+        "src/openaidr/server/ordinary_session_detection.py",
+        "src/openaidr/server/permissions.py",
+        "src/openaidr/server/store.py",
+        "tests/test_activity_ingestion.py",
+        "tests/test_history_admission.py",
+        "tests/test_history_detection.py"
+      ]
     }
   ]
 }
