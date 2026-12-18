@@ -2,6 +2,8 @@
 
 from dataclasses import replace
 from datetime import timedelta
+import json
+from unittest.mock import patch
 
 import pytest
 from psycopg.types.json import Jsonb
@@ -87,6 +89,17 @@ def test_sensor_updates_while_paging_and_authority_is_rechecked(db, account, mon
     else:
         assert evidence.prepare(db, work, connection)["attempt_id"] == work["attempt_id"]
         assert pages == [work["snapshot_id"]]
+
+
+def test_capture_validates_the_exact_persisted_request(db, account):
+    work = claim(db, account)
+    model = submissions._contracts().InvestigationCreate
+    with patch.object(model, "model_validate", wraps=model.model_validate) as validate:
+        row = evidence.prepare(db, work, account[0])
+    request = json.loads(row["request"])
+    assert request["max_credits"] == "2.5"
+    assert request["request_id"] == work["attempt_id"]
+    validate.assert_called_once_with(request)
 
 
 def test_repeat_poll_uses_only_validated_metadata(db, account, monkeypatch):

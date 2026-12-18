@@ -196,7 +196,7 @@ def _prepare(st, claim, connection, wire):
         _history(st, c, wire, request)
         inv._checkpoint(c)
         raw = wire.canonical(request)
-        submissions.validate_input(wire, attempt["id"], request, raw)
+        request = submissions.validate_input(wire, attempt["id"], raw)
         target_bytes = sum(len(wire.canonical(item)) for item in request["target"]["items"])
 
     # Use a fresh snapshot to see revocations and replacements that committed

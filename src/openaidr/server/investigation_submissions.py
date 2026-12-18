@@ -97,17 +97,18 @@ def save(st, tenant, attempt_id, connection, request, *, conn):
     if conn is None:
         raise ValueError("Investigation admission requires a caller transaction")
     raw = wire.canonical(request)
-    request = json.loads(raw)
-    validate_input(wire, attempt_id, request, raw)
+    request = validate_input(wire, attempt_id, raw)
     return _save_validated(st, tenant, attempt_id, connection, request, raw, conn=conn)
 
 
-def validate_input(wire, attempt_id, request, raw):
+def validate_input(wire, attempt_id, raw):
     if len(raw) > wire.MAX_INPUT:
         raise ValueError("Investigation input exceeds the byte limit")
+    request = json.loads(raw)
     wire.InvestigationCreate.model_validate(request)
     if request["request_id"] != attempt_id:
         raise ValueError("Investigation request identity mismatch")
+    return request
 
 
 def _save_validated(st, tenant, attempt_id, connection, request, raw, *, conn):
