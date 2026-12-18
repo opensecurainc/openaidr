@@ -396,7 +396,7 @@ def complete(st, tenant, data, *, worker_protocol=skill_llm.LEGACY_PROTOCOL, mod
     return {"accepted": True}
 
 
-def worker_request(st, cfg, authorization, operation, data, buffer, *, customer=False):
+def require_worker(cfg, authorization):
     require(
         cfg.enabled("api") and cfg.tenant_id and cfg.skill_scanner_token,
         "scanner is disabled",
@@ -409,6 +409,10 @@ def worker_request(st, cfg, authorization, operation, data, buffer, *, customer=
         "invalid worker credential",
         401,
     )
+
+
+def worker_request(st, cfg, authorization, operation, data, buffer, *, customer=False):
+    require_worker(cfg, authorization)
     protocol = skill_llm.LEGACY_PROTOCOL
     if customer:
         from openaidr_api_client.client import Unavailable

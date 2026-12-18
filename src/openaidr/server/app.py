@@ -50,6 +50,7 @@ from .permissions import assigned_roles, authorize, has_role, page_allowed, requ
 
 # Commands an administrator can queue for a sensor; disable/enable are queued
 # by the sensor and response-action routes. The sensor runtime applies them.
+INFERENCE_BUNDLE_LIMIT = MAX_SCAN_REQUEST_BYTES + (1 << 20)
 SENSOR_COMMANDS = ("install_hook", "uninstall_hook", "refresh_policy")
 HOOK_AGENTS = (*HOOK_PRODUCTS, "all")
 log = logging.getLogger(__name__)
@@ -2504,7 +2505,7 @@ class Service:
                 from .skill_scanning import worker_request
 
                 require(request.method == "POST", "no such route", 404)
-                limit = MAX_SCAN_REQUEST_BYTES + (1 << 20) if path.endswith("/inference-bundle") else MAX_WORKER_REQUEST_BYTES
+                limit = INFERENCE_BUNDLE_LIMIT if path.endswith("/inference-bundle") else MAX_WORKER_REQUEST_BYTES
                 result = worker_request(self.st, self.cfg, request.headers.get("authorization", ""), path.rsplit("/", 1)[1], body(request, limit), self.skill_content, customer=self.customer)
                 return JSONResponse(jsonable_encoder(result), headers={"Cache-Control": "no-store"})
             if PLATFORM_AVAILABLE:
@@ -3168,13 +3169,23 @@ def create_app(cfg, st, *, customer=False):
             or owner_paths.fullmatch(request.url.path)
             or operator_paths.fullmatch(request.url.path)
         )
+        bundle = request.url.path == "/internal/v1/skill-scans/inference-bundle"
+        if bundle:
+            from .skill_scanning import require_worker
+
+            try:
+                require(request.method == "POST", "no such route", 404)
+                require_worker(cfg, request.headers.get("authorization", ""))
+            except APIError as exc:
+                result = response({"error": {"code": exc.code, "message": exc.message}}, exc.status)
+                result.headers["X-Request-Id"] = request_id
+                return result
         body_limit = (
             service.uploads.CHUNK_BYTES if request.url.path.startswith("/ingest/v1/uploads/")
             or request.url.path == "/api/v1/knowledge/uploads/chunks"
             else MCP_MAX_BODY if request.url.path in MCP_PATHS or request.url.path.startswith("/api/v1/mcp/")
-            else MAX_SCAN_REQUEST_BYTES + (1 << 20) if request.url.path == "/internal/v1/skill-scans/inference-bundle"
+            else INFERENCE_BUNDLE_LIMIT if bundle
             else 1 << 20 if request.url.path == "/ingest/v1/usage/antigravity-requests"
-            else MAX_CONTENT_REQUEST_BYTES if request.url.path == "/ingest/v1/inventory/skills/content"
             else 64 << 20 if cowork_paths.fullmatch(request.url.path) and request.url.path.endswith("/inference")
             else 8 << 20 if cowork_paths.fullmatch(request.url.path) and request.url.path.endswith("/logs")
             else 64 << 10 if cowork_paths.fullmatch(request.url.path)

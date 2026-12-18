@@ -120,6 +120,40 @@ def test_inventory_remains_complete_through_interruption_and_bad_hash(connected,
     assert max(s.sizes) <= uploads.CHUNK_BYTES
 
 
+def test_large_skill_requests_require_authentication_before_buffering(db, monkeypatch):
+    from contextlib import closing
+    from secrets import token_urlsafe
+    from starlette.requests import Request
+
+    cfg = Config(database_url=db.url)
+    cfg.set_services("ingest,api")
+    cfg.tenant_id = tenant(db)["id"]
+    token = cfg.skill_scanner_token = token_urlsafe()
+    route = "/internal/v1/skill-scans/inference-bundle"
+    with closing(TestClient(create_app(cfg, db))) as http:
+        original = Request.stream
+        reads = []
+
+        async def observed(request):
+            reads.append(request.url.path)
+            async for chunk in original(request):
+                yield chunk
+
+        with monkeypatch.context() as guard:
+            guard.setattr(Request, "stream", observed)
+            for headers in ({}, {"Authorization": "Bearer incorrect"}):
+                assert http.post(route, json={}, headers=headers).status_code == 401
+            cfg.skill_scanner_token = ""
+            assert http.post(route, json={}).status_code == 404
+            assert reads == []
+        cfg.skill_scanner_token = token
+        # Only an authenticated worker can reach the parser beyond the previous 12 MiB cap.
+        body = b" " * (12 << 20) + b"!"
+        parsed = http.post(route, content=body, headers={"Authorization": "Bearer " + token})
+        assert parsed.status_code == 400 and parsed.json()["error"]["message"] == "invalid json"
+        assert http.post("/ingest/v1/inventory/skills/content", content=body).status_code == 413
+
+
 def test_large_skill_bundle_arrives_intact(connected, tmp_path):
     s = connected
     skill = tmp_path / "skill"
