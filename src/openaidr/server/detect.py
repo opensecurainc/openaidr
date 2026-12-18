@@ -792,9 +792,14 @@ class Engine:
             try:
                 written += self.process_history(tenant_id)
             except Exception:
-                # A failed replay restarts later; it never blocks live detection.
-                self.replays.pop(tenant_id, None)
+                from .history_detection import defer
+
                 self.log.exception("history detection")
+                if failed := self.replays.pop(tenant_id, None):
+                    try:
+                        defer(self.store, tenant_id, failed.session_id, failed.queued_at)
+                    except Exception:
+                        self.log.exception("could not defer history session")
         cutoff = datetime.now(timezone.utc) - self.idle_expiry
         self.sessions = {
             key: sc

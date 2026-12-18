@@ -95,3 +95,37 @@ def test_recovered_activity_is_live_unless_it_arrives_a_day_late(db):
     assert findings(db, own["id"]) == {("recent", "data-egress-command", False), ("late", "data-egress-command", True)}
     assert db.scalar("SELECT count(*) FROM detect_history_sessions WHERE tenant_id=$1", own["id"]) == 0
     assert db.scalar("SELECT count(*) FROM agent_sessions WHERE tenant_id=$1 AND history_only", own["id"]) == 0
+
+
+def test_failed_history_session_waits_while_other_sessions_replay(db, monkeypatch):
+    from openaidr.server import history_detection
+
+    own = tenant(db)
+    device, _, _ = sensor(db, own["id"])
+    engine = Engine(db, tenant_id=own["id"])
+    db.ingest_batch(device, [secret("retry", 1, sequence=10)])
+    db.ingest_batch(device, [secret("other", 2, sequence=10)])
+    engine.tick()
+    db.execute("UPDATE detect_history_sessions SET last_received_at=now()-interval '2 minutes'")
+    first = db.scalar("SELECT id FROM agent_sessions WHERE tenant_id=$1 AND external_id='retry'", own["id"])
+    db.execute("UPDATE detect_history_sessions SET last_received_at=now()-interval '3 minutes' WHERE session_id=$1", first)
+    read = history_detection.history_page
+    attempts = []
+
+    def fail_session(st, tenant_id, session_id, after, limit):
+        if str(session_id) == str(first):
+            attempts.append(session_id)
+            raise ValueError("cannot replay this session")
+        return read(st, tenant_id, session_id, after, limit)
+
+    monkeypatch.setattr(history_detection, "history_page", fail_session)
+    for _ in range(3):
+        engine.tick()
+    assert len(attempts) == 1
+    assert findings(db, own["id"]) == {("other", "secret-file-access", True)}
+    assert db.scalar("SELECT count(*) FROM detect_history_sessions") == 1
+    monkeypatch.setattr(history_detection, "history_page", read)
+    db.execute("UPDATE detect_history_sessions SET last_received_at=now()-interval '2 minutes'")
+    engine.tick()
+    assert ("retry", "secret-file-access", True) in findings(db, own["id"])
+    assert db.scalar("SELECT count(*) FROM detect_history_sessions") == 0

@@ -327,3 +327,19 @@ def test_downtime_recovery_is_off_by_default_and_its_setting_gates_heartbeats_an
     other_tenant = tenant(db)
     stranger = enrolled(db, other_tenant["id"], "machine-9")[0]["id"]
     assert client.get(f"/api/v1/sensors/{stranger}/downtime", headers=cookies["owner"]).status_code == 404
+
+
+def test_blocked_history_in_a_mixed_batch_never_stalls_live_activity(admission):
+    db, own, _, _, _ = admission
+    batch = [history("a", 1), event(), recovered("b", 2)]
+    reply = upload(admission, "alice", batch)
+    assert reply.status_code == 200 and reply.json()["accepted"] == 1
+    assert [(r["index"], r["reason"]) for r in reply.json()["rejected"]] == [
+        (0, "history_disabled"), (2, "recovery_disabled")]
+    assert db.scalar("SELECT count(*) FROM events WHERE tenant_id=$1", own["id"]) == 1
+    configure(admission, enabled=True, paused=True)
+    reply = upload(admission, "alice", [event(), history("a", 2)])
+    assert reply.status_code == 200 and reply.json()["accepted"] == 1
+    assert [r["reason"] for r in reply.json()["rejected"]] == ["history_throttled"]
+    assert db.scalar("SELECT count(*) FROM history_import_streams") == 0
+    assert db.scalar("SELECT count(*) FROM downtime_recovery_streams") == 0

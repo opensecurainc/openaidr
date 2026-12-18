@@ -84,6 +84,15 @@ def live_page(st, tenant_id, session_id, after, limit):
     )
 
 
+def defer(st, tenant_id, session_id, queued_at):
+    """Requeue a failure for another settle period unless new history already did so."""
+    st.execute(
+        """UPDATE detect_history_sessions SET last_received_at=clock_timestamp()
+           WHERE tenant_id=$1 AND session_id=$2 AND last_received_at=$3""",
+        tenant_id, session_id, queued_at,
+    )
+
+
 def finish(st, tenant_id, session_id, queued_at):
     """Remove a replayed session unless more history arrived meanwhile."""
     st.execute(

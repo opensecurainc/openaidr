@@ -12,8 +12,8 @@ from openaidr.core.event import validate_event
 from openaidr.core.protocol import default_sensor_config
 from . import evidence_masking, ingest_evidence
 from .event_normalization import normalize_host
-from .history_import import is_history, origin
-from .httpx import parse_time, require
+from .history_import import origin
+from .httpx import APIError, parse_time, require
 
 
 def _validation(event):
@@ -106,6 +106,36 @@ def _retain(st, sensor, event, reason, index, conn):
     return {"index": index, "id": ident, "reason": reason, "retained_id": retained["id"]}
 
 
+def _gated_rejections(st, sensor, events, cfg, batch_max):
+    """Separate queues normally upload separately. Never block live traffic in a mixed request."""
+    from .history_admission import Throttled, admit_upload
+
+    groups = {"history": [], "recovery": []}
+    for index, event in enumerate(events):
+        if not isinstance(event, dict):
+            continue
+        source = origin(event)
+        if source == "history":
+            groups["history"].append(index)
+        elif source == "recovered" or _reports_downtime(event):
+            groups["recovery"].append(index)
+    blocked = {}
+    for name, indices in groups.items():
+        if not indices:
+            continue
+        count = len(indices)
+        try:
+            admit_upload(st, sensor, count if name == "history" else 0, cfg, batch_max,
+                         recovered=count if name == "recovery" else 0)
+        except (APIError, Throttled) as exc:
+            # A dedicated upload needs 409/429 so the sensor stops or retries its queue.
+            if count == len(events) or (isinstance(exc, APIError) and exc.status != 409):
+                raise
+            reason = name + ("_throttled" if isinstance(exc, Throttled) else "_disabled")
+            blocked.update(dict.fromkeys(indices, reason))
+    return blocked
+
+
 def receive(st, sensor, raw, cfg=None):
     require(len(raw) <= 8 << 20, "request body too large", 413)
     try:
@@ -128,16 +158,14 @@ def receive(st, sensor, raw, cfg=None):
     events = data.get("events", [])
     batch_max = default_sensor_config()["batch_max_events"]
     require(len(events) <= batch_max, "batch exceeds batch_max_events", 413)
-    if cfg is not None:
-        from .history_admission import admit_upload
-
-        admit_upload(st, sensor, sum(isinstance(event, dict) and is_history(event) for event in events),
-                     cfg, batch_max,
-                     recovered=sum(isinstance(event, dict) and (origin(event) == "recovered" or _reports_downtime(event))
-                                   for event in events))
+    blocked = _gated_rejections(st, sensor, events, cfg, batch_max) if cfg is not None else {}
     valid, indices, rejected = [], [], []
     with st.transaction() as conn:
         for index, event in enumerate(events):
+            if index in blocked:
+                # Consent applies to rejected evidence storage as well.
+                rejected.append({"index": index, "reason": blocked[index]})
+                continue
             if reason := _validation(event):
                 rejected.append(_retain(st, sensor, event, reason, index, conn))
                 continue
