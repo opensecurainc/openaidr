@@ -48,8 +48,10 @@ credentials or delete the pairing file to work around a failed sign-in; retry
 the same request so the server can reconcile its existing approval.
 
 **Posture** shows this device's inventory with Overview, AI Apps, Supply Chain,
-and AI Skills pages. Review findings and
-collection details, search loaded records, or filter items needing attention.
+and AI Skills pages. Each inventory page opens on **Needs attention**. Choose
+**All assets** to search the full loaded list. Copies of an app with the same
+product and name share one entry. Open the entry for installation details.
+Skill details show the most severe scored findings first.
 Organization approval is separate from security assessment. Missing or partial
 collection and truncated lists remain visible; the view does not scan the device,
 change approvals, or modify agent configuration. Free and API-key connections

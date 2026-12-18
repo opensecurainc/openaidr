@@ -76,10 +76,12 @@ def enrich(config, items, store, enabled):
         held = prepared.get("legacy_held", False) or any(row.get("state") == "unknown"
             or row.get("state") == "complete" and not settled(row) for row in tasks)
         coverage = prepared["coverage"]
+        incomplete = not keys or not coverage["capture_complete"]
         item.update(assessment_status="failed" if failed or held else "partial" if reports or not keys else "pending" if enabled else "disabled",
+                    assessment_incomplete=incomplete,
                     findings=findings[:10],
                     findings_truncated=len(findings) > 10 or any(report.get("findings_truncated") or len(report["findings"]) > 10 for report in reports),
-                    attention=item["attention"] or bool(findings) or failed or held or not keys or not coverage["capture_complete"])
+                    attention=item["attention"] or bool(findings) or failed or held or incomplete)
         if "legacy_keys" not in prepared:
             review = f"Previous review: {complete} of {len(keys)} content batches. Whole-skill preparation pending."
         elif prepared.get("legacy_complete"):

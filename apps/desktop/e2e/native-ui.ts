@@ -20,8 +20,9 @@ const browserOnly: Record<string, string> = {
     '#denials-retry', '#denials-report', '#denials-save-note', '#denials-cancel-note'].map(selector =>
     [selector, 'Retained evidence, review writes, pagination, and recovery: Ask inspection, Denied check, and Denial browser cases'])),
   ...Object.fromEntries(['#posture-tab', '#posture-overview-tab', '#posture-apps-tab', '#posture-components-tab', '#posture-skills-tab',
-    '#posture-refresh', '#posture-next', '#posture-previous', '#posture-done', 'posture-detail: Close asset details'].map(selector =>
-    [selector, 'Populated organization inventory, pagination, and asset details: Posture browser cases'])),
+    '#posture-flagged', '#posture-all', '#posture-refresh', '#posture-next', '#posture-previous', '#posture-done',
+    'posture-detail: Close asset details'].map(selector =>
+    [selector, 'Populated organization inventory, attention filters, pagination, and asset details: Posture browser cases'])),
   '#posture-configure': 'Personal automatic checks are unavailable to organization connections; the enterprise Posture case checks this control is hidden',
   ...Object.fromEntries(['#free-plan-toggle', '#free-plan-refresh'].map(selector =>
     [selector, 'Organization billing balances and refresh: Connected enterprise-paid credits browser cases'])),

@@ -5,7 +5,9 @@ import {exerciseAppControls} from '../e2e/native-flows';
 import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createServer} from 'node:http';
-import {readFileSync} from 'node:fs';
+import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 
 const link = 'https://tenant.example/enroll#token=oaet_' + 'a'.repeat(43);
 const preview = {server_url:'https://tenant.example',tenant:{id:'01000000-0000-7000-8000-000000000001',name:'Example organization'},auth_mode:'bearer',expires_at:'2099-01-01T00:00:00Z'};
@@ -7918,8 +7920,22 @@ for (const maxWindowHeight of [720, 320]) {
   });
 }
 
+const dashboardCompilerTimeout = 60_000;
+const localRuntimeSetupTest = test.extend<{}, {dashboardHandoffExecutable:string}>({
+  dashboardHandoffExecutable: [async ({}, use) => {
+    const dir = mkdtempSync(join(tmpdir(),'openaidr-dashboard-handoff-'));
+    const executable = join(dir,process.platform === 'win32' ? 'dashboard-handoff.exe' : 'dashboard-handoff');
+    try {
+      execFileSync('rustc',['--edition=2021','tests/local-dashboard-handoff.rs','-o',executable],{timeout:dashboardCompilerTimeout});
+      await use(executable);
+    } finally {
+      rmSync(dir,{recursive:true,force:true});
+    }
+  }, {scope:'worker',timeout:dashboardCompilerTimeout}],
+});
+
 for (const maxWindowHeight of [720,320]) {
-  test(`local runtime setup fits a ${maxWindowHeight}px work area and connects without a link`, async ({page}, testInfo) => {
+  localRuntimeSetupTest(`local runtime setup fits a ${maxWindowHeight}px work area and connects without a link`, async ({page,dashboardHandoffExecutable}, testInfo) => {
     await page.clock.install();
     await boot(page, {status:unenrolled,maxWindowHeight,pendingAction:'local-runtime.prepare',afterEnroll:{...converged,server_url:'http://localhost:8080'}});
     const cards = await page.locator('.connection-option').evaluateAll(nodes => nodes.map(node => {
@@ -7952,8 +7968,6 @@ for (const maxWindowHeight of [720,320]) {
     ]);
     expect((await requests(page)).some(item => item.action === 'enrollment.connect')).toBe(false);
     expect((await requests(page)).some(item => item.action === 'local-runtime.credentials')).toBe(false);
-    const executable = testInfo.outputPath('dashboard-handoff');
-    execFileSync('rustc', ['--edition=2021', 'tests/local-dashboard-handoff.rs', '-o', executable]);
     const session = 'oass_' + 'a'.repeat(43);
     const backend = createServer((request,response) => {
       response.setHeader('Content-Type', 'text/plain');
@@ -7963,7 +7977,7 @@ for (const maxWindowHeight of [720,320]) {
     await once(backend, 'listening');
     const port = (backend.address() as {port:number}).port;
     const origin = `http://localhost:${port}/`;
-    const native = spawn(executable, [String(port)]);
+    const native = spawn(dashboardHandoffExecutable, [String(port)]);
     try {
       const [output] = await once(native.stdout, 'data');
       const handoff = output.toString().trim();
@@ -8146,6 +8160,53 @@ test('closing Settings dismisses local setup and permits opening it again', asyn
   await expect(page.locator('#local-runtime-view')).toBeHidden();
 });
 
+test('Posture groups app launchers and shows Claude and Ollama artwork', async ({page}) => {
+  const posture = postureFixture();
+  const base = posture.groups.apps.items[1];
+  const apps = [
+    {...base,id:'chatgpt',name:'ChatGPT',product:'codex',path:'/Applications/ChatGPT.app'},
+    {...base,id:'claude-desktop',name:'Claude',product:'claude',path:'/Applications/Claude.app'},
+    {...base,id:'claude-code',name:'Claude Code',product:'claude-code',path:'/opt/agents/bin/claude'},
+    {...base,id:'codex',name:'Codex',product:'codex',path:'/opt/agents/bin/codex'},
+    {...base,id:'hermes',name:'hermes-agent',product:'hermes-agent',version:'0.0.0',path:'/Users/example/.local/bin/hermes'},
+    {...base,id:'hermes-acp',name:'hermes-agent',product:'hermes-agent',version:'0.0.0',path:'/Users/example/.local/bin/hermes-acp'},
+    {...base,id:'hermes-agent',name:'hermes-agent',product:'hermes-agent',version:'0.1.0',path:'/opt/agents/bin/hermes-agent',
+      assessment_status:'failed',attention:true},
+    {...base,id:'ollama',name:'Ollama',product:'ollama',path:'/Applications/Ollama.app'},
+  ];
+  posture.groups.apps = {items:apps,total:apps.length,truncated:false};
+  await boot(page,{status:guardrailStatus(),posture});
+  await page.getByRole('tab',{name:'Posture',exact:true}).click();
+  const overview = page.getByRole('button',{name:'View AI Apps',exact:true});
+  await expect(overview.locator('strong')).toHaveText('6');
+  await expect(overview).toContainText('1 needs attention');
+  await page.getByRole('tab',{name:'AI Apps',exact:true}).click();
+  const rows = page.locator('#posture-rows .posture-row');
+  await expect(page.getByRole('button',{name:'Needs attention (1)',exact:true})).toHaveAttribute('aria-pressed','true');
+  await expect(rows.locator('strong')).toHaveText('hermes-agent');
+  await page.getByRole('button',{name:'All apps (6)',exact:true}).click();
+  await expect(rows).toHaveCount(6);
+  const claude = rows.filter({has:page.getByText('Claude',{exact:true})});
+  const ollama = rows.filter({has:page.getByText('Ollama',{exact:true})});
+  await expect(claude.locator('img')).toHaveAttribute('src','/agent-icons/claude.png');
+  await expect(claude.locator('img')).toHaveJSProperty('naturalWidth',128);
+  await expect(ollama.locator('img')).toHaveAttribute('src','/agent-icons/ollama.png');
+  await expect(ollama.locator('img')).toHaveJSProperty('naturalWidth',64);
+  await expect(rows.filter({has:page.getByText('Claude Code',{exact:true})})).toBeVisible();
+  await expect(rows.filter({has:page.getByText('ChatGPT',{exact:true})})).toBeVisible();
+  await expect(rows.filter({has:page.getByText('Codex',{exact:true})})).toBeVisible();
+  await page.getByRole('searchbox').fill('hermes-acp');
+  await expect(rows).toHaveCount(1);
+  await rows.click();
+  const detail = page.getByRole('dialog');
+  for (const app of apps.filter(app => app.product === 'hermes-agent')) {
+    await expect(detail.getByText(app.path,{exact:true})).toBeVisible();
+  }
+  await expect(detail).toContainText('0.1.0');
+  await page.getByRole('button',{name:'Done',exact:true}).click();
+  await expect(rows).toBeFocused();
+});
+
 function postureFixture(local = false) {
   const item = (id:string,name:string,kind:string,attention = false) => ({id,name,kind,source:'Organization inventory',path:`/Users/example/Projects/website/${id}`,
     version:'1.2.3' as string|null,publisher:'Publisher' as string|null,scope:'User',last_seen_at:'2026-11-04T19:51:00Z',root_status:'ok',product:null as string|null,attention,
@@ -8165,6 +8226,51 @@ function postureFixture(local = false) {
   return {supported:true,schema_version:1,...(local ? {source:'local'} : {}),assessments:local ? {enabled:false,state:'disabled',billing:{status:'active',available:'162.47',reserved:'0.5',used:'37.53',resets_at:'2026-12-01T00:00:00Z',checked_at:'2026-11-04T19:50:00Z'},usage:{credits_charged:'4.02',credits_reserved:'0.01',unknown_attempts:1}} : undefined,collected_at:'2026-11-04T19:50:00Z',groups:{apps:{items:apps,total:apps.length,truncated:false},components:{items:components,total:components.length,truncated:false},skills:{items:skills,total:skills.length,truncated:false}},coverage:{status:local ? 'partial' : 'complete',sources:[{source:'AI inventory',status:local ? 'partial' : 'ok',collected_at:'2026-11-04T19:50:00Z',message:local ? 'Some skill files could not be read.' : ''}]}};
 }
 
+test('Posture counts item-level issues consistently and keeps collection gaps in coverage', async ({page}) => {
+  const posture = postureFixture();
+  const {apps,components,skills} = posture.groups;
+  Object.assign(apps.items[1],{attention:true,root_status:'partial'});
+  Object.assign(components.items[0],{name:'Checked package',kind:'Package',attention:true,root_status:'partial',assessment_status:'complete'});
+  Object.assign(components.items[1],{name:'Stale package',kind:'Package',assessment_status:'stale'});
+  Object.assign(components.items[2],{name:'Pending package',kind:'Package',assessment_status:'pending'});
+  Object.assign(skills.items[0],{attention:true,approval_status:'approved',findings:[],findings_truncated:true,
+    root_status:'partial',assessment_status:'partial',finding_needs_review:true,assessment_incomplete:true});
+  Object.assign(skills.items[1],{attention:true,assessment_status:'partial'});
+  Object.assign(skills.items[2],{attention:true,assessment_status:'partial',root_status:'partial'});
+  Object.assign(skills.items[3],{attention:true,root_status:'partial',assessment_status:'partial',
+    finding_needs_review:false,assessment_incomplete:false,findings:[{title:'Informational finding',detail:'Reported for context.'}]});
+  Object.assign(skills.items[4],{findings:[{title:'Legacy informational finding',detail:'Reported for context.'}]});
+  posture.coverage.status = 'partial';
+  posture.coverage.sources[0].status = 'partial';
+  await boot(page,{status:guardrailStatus(),posture});
+  await page.getByRole('tab',{name:'Posture',exact:true}).click();
+  await expect(page.locator('#posture-attention-count')).toHaveText('5');
+  await expect(page.locator('#posture-coverage-title')).toHaveText('Collection incomplete');
+
+  const names = page.locator('#posture-rows .posture-row strong');
+  for (const [tab, count, expected] of [
+    ['AI Apps',1,['Cursor']],
+    ['Supply Chain',2,['Stale package','Example parser']],
+    ['AI Skills',2,['deploy-preview','code-review']],
+  ] as const) {
+    await page.getByRole('tab',{name:tab,exact:true}).click();
+    await expect(page.getByRole('button',{name:`Needs attention (${count})`,exact:true})).toHaveAttribute('aria-pressed','true');
+    await expect(names).toHaveText([...expected]);
+  }
+  await page.getByRole('button',{name:/deploy-preview/}).click();
+  await expect(page.locator('.posture-guidance li')).toHaveText([
+    'Review findings in the dashboard under AI Skills before use.',
+    'Ask IT to check what the assessment missed.',
+  ]);
+  await page.getByRole('button',{name:'Done',exact:true}).click();
+  await page.getByRole('button',{name:'All skills (8)',exact:true}).click();
+  await expect(names).toContainText(['test-runner']);
+  await page.getByRole('button',{name:/frontend-design/}).click();
+  await page.getByText('Reported findings (1)',{exact:true}).click();
+  await expect(page.getByText('Informational finding',{exact:true})).toBeVisible();
+  await expect(page.getByRole('heading',{name:'Suggested next step'})).toBeHidden();
+});
+
 test('Posture navigates real app pages, searches loaded assets, and preserves finding text', async ({page}) => {
   await page.clock.install();
   const posture = postureFixture();
@@ -8177,7 +8283,7 @@ test('Posture navigates real app pages, searches loaded assets, and preserves fi
   await page.getByRole('tab',{name:'Usage',exact:true}).focus(); await page.keyboard.press('End');
   await expect(page.getByRole('tab',{name:'Posture',exact:true})).toBeFocused();
   await expect(page.locator('.posture-stat strong')).toHaveText(['4','8','8']);
-  await expect(page.locator('#posture-attention .posture-row-copy small')).toHaveText(['Awaiting review','Dependency advisory reported','Changed instructions']);
+  await expect(page.locator('#posture-attention .posture-reason')).toHaveText(['No organization approval','Review advisories','Review findings · 1 more']);
   await expect(page.locator('#posture-configure')).toBeHidden();
   await page.getByRole('button',{name:'Refresh',exact:true}).click();
   await expect(page.locator('.posture-stat strong')).toHaveText(['4','8','8']);
@@ -8186,22 +8292,27 @@ test('Posture navigates real app pages, searches loaded assets, and preserves fi
     await expect(page.locator(`#posture-${tab}-tab`)).toHaveAttribute('aria-selected','true');
   }
   await page.getByRole('button',{name:'View AI Apps',exact:true}).click();
+  await page.getByRole('button',{name:'All apps (4)',exact:true}).click();
   await expect(page.locator('#posture-rows .posture-row')).toHaveCount(4);
   await expect(page.getByRole('searchbox')).toHaveAttribute('placeholder','Search apps');
   await expect(page.locator('#posture-rows .posture-row-copy small').first()).toHaveText('1.2.3 · Publisher');
   await page.locator('#posture-rows .posture-row').first().click();
+  await expect(page.locator('.posture-facts')).toBeHidden();
+  await page.getByText('Installation details',{exact:true}).click();
+  await expect(page.locator('.posture-facts')).toBeVisible();
   await expect(page.locator('.posture-facts')).toContainText('KindAI editor');
   await expect(page.locator('.posture-facts')).toContainText('SourceOrganization inventory');
   await expect(page.locator('.posture-facts')).toContainText('Version1.2.3');
   await page.getByRole('button',{name:'Close asset details'}).click();
-  await page.getByRole('checkbox',{name:'Needs attention',exact:true}).check();
+  await page.getByRole('button',{name:'Needs attention (1)',exact:true}).click();
   await expect(page.locator('#posture-rows .posture-row')).toHaveCount(1);
-  await page.getByRole('checkbox',{name:'Needs attention',exact:true}).uncheck();
+  await page.getByRole('button',{name:'All apps (4)',exact:true}).click();
   await page.getByRole('searchbox',{name:'Search loaded assets'}).fill('codex');
   await expect(page.locator('#posture-rows .posture-row')).toHaveCount(1);
   await page.getByRole('searchbox',{name:'Search loaded assets'}).fill('no-match');
-  await expect(page.locator('#posture-rows')).toContainText('No matching assets');
+  await expect(page.locator('#posture-rows')).toContainText('No matching apps');
   await page.getByRole('tab',{name:'Supply Chain',exact:true}).click();
+  await page.getByRole('button',{name:'All components (8)',exact:true}).click();
   await expect(page.getByRole('searchbox')).toHaveAttribute('placeholder','Search components');
   await expect(page.locator('#posture-rows .posture-row-copy small').first()).toHaveText('MCP server · 1.2.3 · Publisher');
   await expect(page.locator('#posture-rows .posture-badge')).toHaveText(Array(6).fill('Not assessed'));
@@ -8211,14 +8322,37 @@ test('Posture navigates real app pages, searches loaded assets, and preserves fi
   await expect(page.locator('#posture-result')).toHaveText('1–6 of 8 components');
   await page.getByRole('button',{name:'Next asset page'}).click();
   await page.getByRole('button',{name:/Example parser/}).click();
-  await expect(page.getByRole('dialog')).toContainText('1 finding');
+  await expect(page.getByRole('dialog')).toContainText('Reported findings (1)');
   await expect(page.getByRole('dialog')).toContainText('Assessment: Complete');
   await page.getByRole('button',{name:'Close asset details'}).click();
   await page.getByRole('tab',{name:'AI Skills',exact:true}).click();
   await expect(page.getByRole('searchbox')).toHaveAttribute('placeholder','Search skills');
-  await expect(page.locator('#posture-rows .posture-row-copy small').first()).toHaveText('1.2.3 · Publisher');
+  const flagged = page.getByRole('button',{name:'Needs attention (1)',exact:true});
+  const all = page.getByRole('button',{name:'All skills (8)',exact:true});
+  await expect(flagged).toHaveAttribute('aria-pressed','true');
+  await expect(page.locator('#posture-rows .posture-row')).toHaveCount(1);
+  await expect(page.locator('#posture-rows .posture-reason')).toHaveText('Review findings · 1 more');
+  await page.getByRole('searchbox').fill('Changed instructions');
+  await expect(page.locator('#posture-rows .posture-row strong')).toHaveText('deploy-preview');
+  await page.getByRole('searchbox').fill('debugging');
+  await expect(page.locator('#posture-rows .posture-row')).toHaveCount(0);
+  await all.click();
+  await expect(page.locator('#posture-rows .posture-row strong')).toHaveText('debugging');
+  await page.getByRole('searchbox').fill('');
+  await expect(page.locator('#posture-rows .posture-row')).toHaveCount(8);
+  await flagged.click();
   await page.locator('#posture-rows .posture-row').first().click();
-  await expect(page.getByRole('dialog',{name:'deploy-preview'})).toContainText(evidence);
+  const skillDetails = page.getByRole('dialog',{name:'deploy-preview'});
+  const guidance = skillDetails.locator('.posture-guidance');
+  await expect(guidance).toContainText('Suggested next steps');
+  await expect(guidance).toContainText('dashboard under AI Skills');
+  await expect(guidance).toContainText('Ask IT if you can use this skill.');
+  await expect(guidance).not.toContainText('Changed instructions');
+  const findingText = skillDetails.locator('.posture-disclosure-body').getByText(evidence,{exact:true});
+  await expect(findingText).toBeHidden();
+  await skillDetails.getByText('Reported findings (1+)',{exact:true}).click();
+  await expect(skillDetails.getByText('Changed instructions',{exact:true})).toBeVisible();
+  await expect(findingText).toBeVisible();
   await expect(page.getByRole('dialog')).toContainText('Additional findings are available in the dashboard.');
   await expect(page.getByRole('dialog').locator('a, img')).toHaveCount(0);
   expect(await page.evaluate(() => (window as unknown as {postureInjected?:boolean}).postureInjected)).toBeUndefined();
@@ -8243,13 +8377,29 @@ for (const local of [false,true]) for (const colorScheme of ['light','dark'] as 
   test(`Posture layout fits ${colorScheme} at ${maxWindowHeight}px with populated ${local ? 'local' : 'organization'} inventory`, async ({page},testInfo) => {
     await page.emulateMedia({colorScheme});
     const posture = postureFixture(local);
+    const findingTitle = 'The skill assessment flagged an unexpected change in the installed configuration. '.repeat(4).trim();
+    const findingDetail = 'Compare the installed configuration against the reviewed version before using the skill. '.repeat(6).trim();
     if (!local) {
-      const apps = posture.groups.apps.items;
-      posture.groups.apps = {items:Array.from({length:7},(_,i) => ({...apps[i%apps.length],id:`app-${i}`,attention:true,approval_status:'approved'})),total:7,truncated:false};
+      const app = posture.groups.apps.items[0];
+      const apps = [['chatgpt','ChatGPT','codex'],['claude','Claude','claude'],['hermes','hermes-agent','hermes'],
+        ['ollama','Ollama','ollama'],['gemini','Gemini CLI','gemini-cli'],['kiro','Kiro','kiro-cli'],['codex','Codex','codex']];
+      posture.groups.apps = {items:apps.map(([id,name,product]) => ({...app,id,name,product,
+        attention:true,root_status:'partial',approval_status:id === 'ollama' ? 'unapproved' : 'approved'})),total:apps.length,truncated:false};
       const component = posture.groups.components.items[0];
-      posture.groups.components = {items:Array.from({length:200},(_,i) => ({...component,id:`component-${i}`,name:`${component.name} ${i+1}`,attention:true})),total:474,truncated:true};
+      posture.groups.components = {items:Array.from({length:200},(_,i) => ({...component,id:`component-${i}`,name:`@npmcli/example-${i+1}`,kind:'Package',
+        attention:true,root_status:'partial',assessment_status:'complete',
+        findings:i < 7 ? [{title:'Dependency advisory reported',detail:'This version is affected.'}] : []})),total:474,truncated:true};
       const skill = {...posture.groups.skills.items[0],version:null,publisher:null,source:'openaidr-skills'};
-      posture.groups.skills = {items:Array.from({length:159},(_,i) => ({...skill,id:`skill-${i}`,name:i ? `code-review-${i}` : skill.name})),total:159,truncated:false};
+      const skills = Array.from({length:155},(_,i) => {
+        const attention = i % 2 === 0 || i < 22;
+        const hasFinding = attention && i % 3 === 0;
+        return {...skill,id:`skill-${i}`,name:i ? `code-review-${i}` : skill.name,attention,findings:hasFinding ? skill.findings : [],
+          assessment_status:attention && !hasFinding ? 'stale' : 'complete',approval_status:hasFinding ? 'monitoring' : 'unavailable'};
+      });
+      posture.groups.skills = {items:skills,total:skills.length,truncated:false};
+      skills[0].findings = Array.from({length:10},(_,index) => ({title:`${index+1}. ${findingTitle}`,detail:`${index+1}. ${findingDetail}`}));
+      skills[0].findings_truncated = true;
+      skills[0].assessment_status = 'partial';
       posture.coverage.status = 'partial'; posture.coverage.sources[0].status = 'partial';
       posture.coverage.sources[0].message = 'Some inventory sources could not be read.';
     }
@@ -8262,9 +8412,9 @@ for (const local of [false,true]) for (const colorScheme of ['light','dark'] as 
       await page.getByRole('tab',{name,exact:true}).click();
       await expect(page.locator('.posture-heading p')).toHaveCount(0);
       if (name === 'Overview' && !local) {
-        await expect(page.locator('.posture-stat strong')).toHaveText(['7','474','159']);
-        await expect(page.locator('#posture-attention-count')).toHaveText('366 loaded');
-        await expect(page.locator('#posture-attention .posture-row-copy small')).toHaveCount(0);
+        await expect(page.locator('.posture-stat strong')).toHaveText(['7','474','155']);
+        await expect(page.locator('#posture-attention-count')).toHaveText('97 loaded');
+        await expect(page.locator('#posture-attention .posture-reason')).toHaveText(['No organization approval','Review advisories','Review findings · 1 more']);
       }
       if (local && name === 'Overview') {
         await page.getByRole('button',{name:'Enable automatic checks'}).scrollIntoViewIfNeeded();
@@ -8281,7 +8431,9 @@ for (const local of [false,true]) for (const colorScheme of ['light','dark'] as 
         if (!local) expect(await page.locator('main').evaluate(node => node.getBoundingClientRect().height)).toBeLessThanOrEqual(name === 'Overview' ? 580 : 640);
         await page.screenshot({path:testInfo.outputPath(`posture-${name.replaceAll(' ','-')}-${colorScheme}.png`),animations:'disabled'});
       } else {
-        if (name !== 'Overview') {
+        if (name === 'AI Apps' || name === 'Supply Chain') {
+          if (name === 'AI Apps' && !local) await page.getByRole('button',{name:'All apps (7)'}).click();
+          if (name === 'Supply Chain' && local) await page.getByRole('button',{name:'All components (8)'}).click();
           const next = page.getByRole('button',{name:'Next asset page'});
           await next.scrollIntoViewIfNeeded();
           await expect(next).toBeInViewport({ratio:1});
@@ -8315,19 +8467,65 @@ for (const local of [false,true]) for (const colorScheme of ['light','dark'] as 
         await expect(page.locator('#posture-sources')).toBeHidden();
       } else if (!local) {
         await expect(page.locator('#posture-loaded')).toHaveText('Supply Chain: 200 of 474 loaded');
-        if (name === 'Supply Chain') await expect(page.locator('#posture-result')).toHaveText('1–6 of 200 loaded components');
+        if (name === 'Supply Chain') {
+          const filtered = page.getByRole('button',{name:'Needs attention (7 loaded)'});
+          await filtered.scrollIntoViewIfNeeded();
+          await expect(filtered).toBeInViewport({ratio:1});
+          await expect(filtered).toHaveAttribute('aria-pressed','true');
+          await expect(page.locator('#posture-result')).toHaveText('1–6 of 7 loaded components');
+          if (maxWindowHeight === 720) await expect(page.locator('#status-footer')).toBeInViewport({ratio:1});
+          await page.getByRole('button',{name:'All components (200 loaded)'}).click();
+          await expect(page.locator('#posture-result')).toHaveText('1–6 of 200 loaded components');
+        }
         if (name === 'AI Skills') {
-          await expect(page.locator('#posture-result')).toHaveText('1–6 of 159 skills');
-          await expect(page.locator('#posture-rows .posture-row-copy small').first()).toHaveText('openaidr-skills');
+          await expect(page.getByRole('button',{name:'Next asset page'})).toBeHidden();
+          const list = page.locator('#posture-rows');
+          await expect(list.locator('.posture-row')).toHaveCount(89);
+          await expect(list.locator('.posture-reason').nth(1)).toHaveText('Assessment out of date');
+          await expect(page.locator('#posture-result')).toHaveText('89 of 155 skills');
+          const scroller = maxWindowHeight === 720 ? list : app;
+          expect(await scroller.evaluate(node => node.scrollHeight > node.clientHeight)).toBe(true);
+          const last = list.getByRole('button',{name:/code-review-154/});
+          await last.scrollIntoViewIfNeeded();
+          await expect(last).toBeInViewport({ratio:1});
+          expect(await scroller.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
+          await last.click();
+          await expect(page.getByRole('dialog',{name:'code-review-154'})).toBeVisible();
+          await page.keyboard.press('Escape');
+          await page.getByRole('button',{name:'All skills (155)'}).click();
+          await expect(list.locator('.posture-row')).toHaveCount(155);
+          expect(await list.evaluate(node => node.scrollTop)).toBe(0);
         }
       }
     }
+    if (local) await page.getByRole('button',{name:'All skills (8)'}).click();
     await page.locator('#posture-rows .posture-row').first().click();
     const dialog = page.getByRole('dialog',{name:'deploy-preview'});
     await expect(dialog).toBeInViewport({ratio:1});
     expect(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
-    await page.getByRole('button',{name:'Done',exact:true}).focus();
-    await expect(page.getByRole('button',{name:'Done',exact:true})).toBeInViewport({ratio:1});
+    const done = page.getByRole('button',{name:'Done',exact:true});
+    await expect(done).toBeInViewport({ratio:1});
+    await expect(dialog.locator('.posture-facts')).toBeHidden();
+    if (!local && colorScheme === 'light' && maxWindowHeight === 720) {
+      await testInfo.attach('Compact skill details', {
+        body:await dialog.screenshot({animations:'disabled'}),
+        contentType:'image/png',
+      });
+    }
+    if (!local) {
+      const findings = dialog.locator('summary').filter({hasText:'Reported findings (10+)'});
+      await findings.focus(); await page.keyboard.press('Enter');
+      const firstTitle = dialog.getByText(`1. ${findingTitle}`,{exact:true});
+      const firstDetail = dialog.getByText(`1. ${findingDetail}`,{exact:true});
+      await expect(firstTitle).toBeVisible();
+      expect(await firstTitle.evaluate(node => node.scrollHeight > node.clientHeight)).toBe(true);
+      await expect(firstDetail).toBeHidden();
+      await firstTitle.click();
+      await expect(firstDetail).toBeVisible();
+      expect(await firstTitle.evaluate(node => node.scrollHeight === node.clientHeight)).toBe(true);
+    }
+    await done.focus();
+    await expect(done).toBeInViewport({ratio:1});
     await page.keyboard.press('Enter'); await expect(dialog).toBeHidden();
     expect(await page.locator('#posture-page img').evaluateAll(images => images.every(image => image.complete && image.naturalWidth > 0))).toBe(true);
   });
@@ -8340,8 +8538,10 @@ for (const connection_mode of ['free','api_key']) {
     await page.getByRole('tab',{name:'Posture',exact:true}).click();
     await expect(page.locator('.posture-stat strong')).toHaveText(['4','8','8']);
     await expect(page.locator('#posture-note')).toContainText('Collection alone does not assess security.');
-    for (const [name,label] of [['AI Apps','Not assessed'],['Supply Chain','Not assessed'],['AI Skills','Disabled']]) {
+    for (const [name,noun,count,label] of [['AI Apps','apps',4,'Not assessed'],['Supply Chain','components',8,'Not assessed'],['AI Skills','skills',8,'Disabled']]) {
       await page.getByRole('tab',{name,exact:true}).click();
+      await expect(page.locator('#posture-rows')).toHaveText(`No loaded ${noun} need attention.`);
+      await page.getByRole('button',{name:`All ${noun} (${count})`}).click();
       await expect(page.locator('#posture-review-column')).toHaveText('Assessment');
       await expect(page.locator('#posture-rows .posture-badge').first()).toHaveText(label);
       await page.locator('#posture-rows .posture-row').first().click();
@@ -8360,11 +8560,11 @@ test('Posture distinguishes truncated, partial, empty, unavailable, and failed d
   posture.coverage.status = 'partial'; posture.coverage.sources[0].status = 'error'; posture.coverage.sources[0].message = 'A source could not be read.';
   await boot(page,{status:guardrailStatus(),posture});
   await page.getByRole('tab',{name:'Posture',exact:true}).click();
-  await expect(page.locator('#posture-note')).toContainText('AI Apps: 4 of 250 loaded');
+  await expect(page.locator('#posture-note')).toContainText('AI Apps: 4 of 250 installation records loaded');
   await expect(page.locator('#posture-attention-count')).toHaveText('3 loaded');
   await expect(page.locator('#posture-coverage-title')).toHaveText('Collection incomplete');
   await expect(page.locator('#posture-loaded')).toBeVisible();
-  await expect(page.locator('#posture-loaded')).toHaveText('AI Apps: 4 of 250 loaded');
+  await expect(page.locator('#posture-loaded')).toHaveText('AI Apps: 4 of 250 installation records loaded');
   await page.locator('#posture-coverage-details summary').click();
   await expect(page.locator('#posture-sources')).toContainText('A source could not be read.');
   await expect(page.locator('#posture-note')).toBeVisible();
@@ -8386,7 +8586,18 @@ test('Posture distinguishes truncated, partial, empty, unavailable, and failed d
   await expect(page.locator('#posture-coverage-title')).toHaveText('Collection unavailable');
   await expect(page.locator('#posture-loaded')).toBeHidden();
   await page.getByRole('tab',{name:'AI Apps',exact:true}).click();
-  await expect(page.locator('#posture-rows')).toContainText('No assets have been reported');
+  await expect(page.locator('#posture-rows')).toContainText('No apps loaded.');
+  const partialSkills = postureFixture();
+  const skill = partialSkills.groups.skills.items[1];
+  partialSkills.groups.skills = {items:[skill],total:250,truncated:true};
+  await page.evaluate(value => { (window as unknown as {mock:Mock}).mock.posture = value; },partialSkills);
+  await page.getByRole('button',{name:'Refresh',exact:true}).click();
+  await page.getByRole('tab',{name:'AI Skills',exact:true}).click();
+  await expect(page.locator('#posture-rows')).toHaveText('No loaded skills need attention.');
+  await expect(page.getByRole('button',{name:'Needs attention (0 loaded)'})).toHaveAttribute('aria-pressed','true');
+  await page.getByRole('button',{name:'All skills (1 loaded)'}).click();
+  await expect(page.locator('#posture-rows .posture-row strong')).toHaveText(skill.name);
+  await expect(page.locator('#posture-loaded')).toHaveText('AI Skills: 1 of 250 loaded');
 });
 
 test('Posture rejects a mismatched response and discards late responses after enrollment changes', async ({page}) => {
@@ -8411,8 +8622,13 @@ test('Posture rejects a mismatched response and discards late responses after en
 
 test('Posture automatic checks require explicit consent and distinguish account credits from local receipts', async ({page}) => {
   const posture = postureFixture(true);
-  posture.groups.skills.items[0].assessment_status = 'partial';
-  posture.groups.skills.items[0].metadata = {assessment_scope:'Instruction and content AI review only. Static scanning is not included.',assessment_coverage:'Skill reviewed in one billed request.',assessment_prepared_at:1793821800};
+  const sample = {assessment_status:'partial',assessment_incomplete:false,metadata:{
+    assessment_scope:'Instruction and content AI review only. Static scanning is not included.',
+    assessment_coverage:'Skill reviewed in one billed request.',assessment_prepared_at:1793821800,
+  }};
+  Object.assign(posture.groups.skills.items[0],sample,{assessment_incomplete:true,
+    metadata:{...sample.metadata,assessment_coverage:'Skill reviewed in one billed request. One file could not be read.'}});
+  Object.assign(posture.groups.skills.items[1],sample);
   await boot(page,{status:freeStatus(),posture});
   await page.getByRole('tab',{name:'Posture',exact:true}).click();
   await expect(page.locator('#posture-check-state')).toHaveText('Paused');
@@ -8432,8 +8648,13 @@ test('Posture automatic checks require explicit consent and distinguish account 
     {action:'posture.configure',automatic:true,scope:'a'.repeat(64)}, {action:'posture.configure',automatic:false,scope:'a'.repeat(64)},
   ]);
   await page.getByRole('tab',{name:'AI Skills',exact:true}).click();
+  await expect(page.getByRole('button',{name:'Needs attention (1)',exact:true})).toHaveAttribute('aria-pressed','true');
+  await expect(page.locator('#posture-rows .posture-reason')).toHaveText('Assessment incomplete');
   await page.locator('#posture-rows .posture-row').first().click();
   await expect(page.getByRole('dialog')).toContainText('Assessment: Partial');
+  await expect(page.getByRole('dialog').locator('.posture-guidance')).toContainText('Check Review coverage in Installation details and inspect any missed files.');
+  await page.getByText('Installation details',{exact:true}).click();
+  await expect(page.getByText('Review coverage',{exact:true})).toBeVisible();
   await expect(page.getByRole('dialog')).toContainText('Static scanning is not included.');
   await expect(page.getByRole('dialog')).toContainText('Skill reviewed in one billed request.');
   await expect(page.getByRole('dialog')).toContainText('Prepared');

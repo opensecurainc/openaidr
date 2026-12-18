@@ -103,32 +103,46 @@ def test_posture_preserves_unknown_assessments_approvals_and_partial_coverage(in
     assert read(client, token)["groups"]["apps"]["items"][0]["approval_status"] == "approved"
     stamp = st.scalar("SELECT last_seen_at FROM inventory_components WHERE id=$1", skill["id"])
     sha = "a" * 64
-    report = {"complete": True, "needs_attention": True, "issues": [{"title": "Review literal evidence",
-              "description": "Preserve quoted evidence exactly."}], "private_provider": "PRIVATE-PROVIDER"}
+    information = [{"title": f"Informational item {index}", "severity": "INFO"} for index in range(10)]
+    high = {"title": "Review literal evidence", "severity": "HIGH", "description": "Preserve quoted evidence exactly."}
+    # A HIGH pattern match the AI review rejected stays in the report but is not a desktop risk.
+    rejected = {"title": "Rejected pattern match", "severity": "HIGH", "scored": False}
+    report = {"complete": True, "needs_attention": True, "issues": [rejected, *information, high],
+              "private_provider": "PRIVATE-PROVIDER"}
     st.execute("""INSERT INTO skill_bundles(tenant_id,sha256,manifest,content_bytes,status,report,completed_at)
         VALUES($1,$2,$3,10,'complete',$4,now())""", sensor["tenant_id"], sha,
         Jsonb({"complete": True, "private_manifest": "PRIVATE-MANIFEST"}), Jsonb(report))
     st.execute("""INSERT INTO skill_installations(component_id,tenant_id,sensor_id,sha256,observed_at)
         VALUES($1,$2,$3,$4,$5)""", skill["id"], sensor["tenant_id"], sensor["id"], sha, stamp)
-    # Only a stored decision can change the desktop approval status.
-    for score in (50, 51, 0):
+    # Automatic monitoring shares the dashboard threshold without rejecting new skills.
+    for score, approval in ((50, "unavailable"), (51, "monitoring"), (0, "unavailable")):
         st.execute("UPDATE skill_bundles SET report=$3 WHERE tenant_id=$1 AND sha256=$2",
                    sensor["tenant_id"], sha, Jsonb({**report, "score": score}))
-        assert read(client, token)["groups"]["skills"]["items"][0]["approval_status"] == "unapproved"
+        assert read(client, token)["groups"]["skills"]["items"][0]["approval_status"] == approval
     st.execute("INSERT INTO skill_reviews(tenant_id,skill_id,sha256,approved) VALUES($1,$2,$2,true)", sensor["tenant_id"], sha)
     cfg.skill_scanner_token = "synthetic-enabled-scanner"
     assessed = read(client, token)
     installed = assessed["groups"]["skills"]["items"][0]
     assert installed["assessment_status"] == "complete" and installed["approval_status"] == "approved" and installed["attention"]
-    assert installed["findings"] == [{"title": "Review literal evidence", "detail": "Preserve quoted evidence exactly."}]
+    assert installed["finding_needs_review"] is True and installed["assessment_incomplete"] is False
+    assert installed["findings_truncated"] is True
+    assert installed["findings"][0] == {"title": "Review literal evidence", "detail": "Preserve quoted evidence exactly."}
+    assert [finding["title"] for finding in installed["findings"][1:]] == [issue["title"] for issue in information[:9]]
+    assert "Rejected pattern match" not in json.dumps(assessed)
     assert "PRIVATE-" not in json.dumps(assessed)
     st.execute("UPDATE inventory_roots SET status='partial' WHERE sensor_id=$1 AND source='openaidr-skills'", sensor["id"])
     partial = read(client, token)
     assert partial["coverage"]["status"] == "partial"
-    assert partial["groups"]["skills"]["items"][0]["assessment_status"] == "partial"
+    partial_skill = partial["groups"]["skills"]["items"][0]
+    assert partial_skill["assessment_status"] == "partial" and partial_skill["assessment_incomplete"] is False
+    st.execute("UPDATE skill_bundles SET report=$3 WHERE tenant_id=$1 AND sha256=$2",
+               sensor["tenant_id"], sha, Jsonb({**report, "complete": False, "needs_attention": False, "issues": information}))
+    incomplete = read(client, token)["groups"]["skills"]["items"][0]
+    assert incomplete["root_status"] == incomplete["assessment_status"] == "partial"
+    assert incomplete["attention"] and incomplete["assessment_incomplete"] is True
+    assert incomplete["finding_needs_review"] is False and incomplete["findings_truncated"] is False
+    assert [finding["title"] for finding in incomplete["findings"]] == [issue["title"] for issue in information]
     st.execute("UPDATE inventory_components SET last_seen_at=last_seen_at+interval '1 second' WHERE id=$1", skill["id"])
-    st.execute("INSERT INTO skill_reviews(tenant_id,skill_id,sha256,approved) VALUES($1,$2,NULL,NULL)",
-               sensor["tenant_id"], skill["id"])
     changed = read(client, token)["groups"]["skills"]["items"][0]
     assert changed["approval_status"] == "unavailable" and changed["assessment_status"] == "pending" and changed["findings"] == []
     st.execute("""INSERT INTO inventory_osv_packages(tenant_id,ecosystem,identifier,version,
