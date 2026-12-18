@@ -9,11 +9,15 @@ from ..store import Cursor, decode_cursor, now
 RANGES = {"15m": timedelta(minutes=15), "1h": timedelta(hours=1), "24h": timedelta(days=1)}
 RISKS = ("none", "secret_exfiltration", "data_exfiltration", "destructive_command", "supply_chain",
          "excessive_agency", "hallucination", "unknown", "unassessed")
-DECISIONS = ("allow", "ask", "deny", "warn", "unavailable", "unknown")
+DECISIONS = ("allow", "ask", "deny", "warn", "unavailable", "unknown", "observed")
+# Agents recorded from their own session files rather than hooks. Their actions
+# have no policy check; the flow shows them as observed, with the event's risk.
+COLLECTED_PRODUCTS = ("kiro", "kiro-cli")
+COLLECTED_KINDS = ("prompt", "command", "tool.call", "file.read", "file.write", "network", "tool.result")
 
 # Read only identity and grouping fields here. Full action evidence and delivery
 # receipts are fetched only for the requested page of checks.
-CTE = """
+BASE = """
 WITH activity AS (
     SELECT c.id,c.created_at,'endpoint'::text AS source,c.product,
         'endpoint:' || c.product AS product_key,
@@ -50,12 +54,45 @@ WITH activity AS (
     FROM gateway_requests r JOIN gateway_instances g ON g.id=r.gateway_id AND g.tenant_id=r.tenant_id
     WHERE r.tenant_id=$1 AND r.created_at>=$2 AND r.created_at<$3
         AND (r.status<>'pending' OR r.deadline_at<=$4) AND $6 IN ('all','gateways')
-), filtered AS MATERIALIZED (
+"""
+
+COLLECTED = """    UNION ALL
+    SELECT e.id,e.time,'endpoint',e.product,'endpoint:' || e.product,
+        jsonb_build_array('sensor',e.sensor_id,s.username)::text,
+        jsonb_build_object('source','endpoint','account','','username',s.username,'hostname',s.hostname),
+        jsonb_build_array('endpoint',e.sensor_id,e.product,a.external_id)::text,
+        COALESCE(NULLIF(a.cwd,''),NULLIF(e.body->'session'->>'cwd',''),NULLIF(s.hostname,''),a.external_id),
+        CASE e.kind WHEN 'prompt' THEN 'UserPromptSubmit' WHEN 'tool.result' THEN 'PostToolUse' ELSE 'PreToolUse' END,
+        'observed','observed',
+        CASE WHEN e.risk->>'status' IS DISTINCT FROM 'scored' THEN 'unassessed'
+            WHEN e.risk->>'category'=ANY($5) THEN e.risk->>'category' ELSE 'unknown' END
+    FROM agent_sessions a JOIN events e ON e.session_id=a.id AND e.tenant_id=a.tenant_id
+        JOIN sensors s ON s.id=e.sensor_id AND s.tenant_id=e.tenant_id
+    WHERE a.tenant_id=$1 AND a.product IN (""" + ",".join(f"'{p}'" for p in COLLECTED_PRODUCTS) + """)
+        AND a.last_event_at>=$2 AND e.time>=$2 AND e.time<$3
+        AND e.kind IN (""" + ",".join(f"'{k}'" for k in COLLECTED_KINDS) + """)
+        AND $6 IN ('all','endpoints')
+"""
+
+FILTERED = """), filtered AS MATERIALIZED (
     SELECT * FROM activity WHERE ($7='' OR identity_key=$7) AND ($8='' OR product_key=$8)
         AND ($9='' OR risk=$9) AND ($10='' OR decision=$10) AND ($11='' OR session_key=$11)
         AND ($12='' OR boundary=$12)
 )
 """
+CTE = BASE + FILTERED
+
+
+def _cte(collected):
+    """Hook checks and gateway requests, plus observed collected activity when requested."""
+    return BASE + COLLECTED + FILTERED if collected else CTE
+
+
+def _collected(query):
+    value = query.get("collected", "")
+    require(value in ("", "0", "1"), "invalid collected activity option")
+    return value == "1"
+
 
 COUNTS = """count(*)::bigint AS checks,count(DISTINCT identity_key)::bigint AS identities,
     count(DISTINCT session_key)::bigint AS sessions,
@@ -96,6 +133,7 @@ def _groups(column):
 
 def summary(st, tenant, query):
     args = _scope(tenant, query)
+    cte = _cte(_collected(query))
     view = query.get("view", "identities")
     require(view in ("identities", "sessions", "checks"), "invalid activity view")
     search = query.get("search", "").strip()
@@ -108,7 +146,8 @@ def summary(st, tenant, query):
     with st.transaction() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         conn.execute("SET LOCAL statement_timeout = '5s'")
-        totals = st.one(CTE + "SELECT " + COUNTS + """,
+        totals = st.one(cte + "SELECT " + COUNTS + """,
+            count(*) FILTER (WHERE decision='observed')::bigint AS observed,
             count(*) FILTER (WHERE boundary='UserPromptSubmit')::bigint AS prompts,
             count(*) FILTER (WHERE boundary='PreToolUse')::bigint AS tool_calls,
             count(*) FILTER (WHERE boundary IN ('PostToolUse','PostToolUseFailure'))::bigint AS tool_results,
@@ -116,19 +155,19 @@ def summary(st, tenant, query):
             count(*) FILTER (WHERE mode='shadow')::bigint AS shadow,
             count(*) FILTER (WHERE mode='enforce')::bigint AS enforce
             FROM filtered""", *args, conn=conn)
-        grouped = st.many(CTE + "SELECT product_key,product,source,risk,decision,count(*)::bigint AS checks,"
+        grouped = st.many(cte + "SELECT product_key,product,source,risk,decision,count(*)::bigint AS checks,"
                           "count(DISTINCT identity_key)::bigint AS identities,"
                           "count(DISTINCT session_key)::bigint AS sessions FROM filtered "
                           "GROUP BY GROUPING SETS ((product_key,product,source),(risk),(decision))",
                           *args, conn=conn)
-        top = st.many(CTE + _groups("identity_key") + " ORDER BY checks DESC,key LIMIT 10", *args, conn=conn)
-        recent = st.many(CTE + "SELECT id,source,product_key,risk FROM filtered "
+        top = st.many(cte + _groups("identity_key") + " ORDER BY checks DESC,key LIMIT 10", *args, conn=conn)
+        recent = st.many(cte + "SELECT id,source,product_key,risk FROM filtered "
                          "ORDER BY created_at DESC,id DESC,source DESC LIMIT 100",
                          *args, conn=conn) if view == "checks" else []
         items, total = [], totals["checks"]
         if view != "checks":
             columns = "identity_key" if view == "identities" else "session_key"
-            groups = CTE + ", groups AS (" + _groups(columns) + "), matching AS ("
+            groups = cte + ", groups AS (" + _groups(columns) + "), matching AS ("
             groups += "SELECT * FROM groups WHERE strpos(lower(search_text),lower($13))>0) "
             total = st.scalar(groups + "SELECT count(*) FROM matching", *args, search, conn=conn)
             items = st.many(groups + "SELECT * FROM matching ORDER BY checks DESC,key LIMIT $14 OFFSET $15",
@@ -145,8 +184,24 @@ def summary(st, tenant, query):
             "offset": offset, "has_more": offset + len(items) < total if view != "checks" else False}
 
 
+def observed(row):
+    """A collected action in the shape of an endpoint check, with no decision."""
+    boundary = {"prompt": "UserPromptSubmit", "tool.result": "PostToolUse"}.get(row["kind"], "PreToolUse")
+    return {
+        "source": "endpoint", "id": row["id"], "created_at": row["created_at"], "product": row["product"],
+        "sensor_id": row["sensor_id"], "sensor_username": row["sensor_username"],
+        "sensor_hostname": row["sensor_hostname"], "session_id": row["session_id"],
+        "hook_event": boundary, "mode": "observed", "status": "observed",
+        "evaluated_decision": None, "returned_decision": None, "delivery_status": "observed",
+        "delivered_decision": None, "reason": "", "rule_name": "", "failure_reason": "",
+        "actions": [{**row["body"], "id": row["id"], "kind": row["kind"]}],
+        "assessment": customer_views.guardrail_assessment(row["risk"]),
+    }
+
+
 def checks(st, tenant, query):
     args = _scope(tenant, query)
+    cte = _cte(_collected(query))
     try:
         limit = int(query.get("limit", "100"))
         raw, separator, source = query.get("cursor", "").partition(":")
@@ -159,7 +214,7 @@ def checks(st, tenant, query):
     with st.transaction() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         conn.execute("SET LOCAL statement_timeout = '5s'")
-        rows = st.many(CTE + "SELECT id,created_at,source FROM filtered "
+        rows = st.many(cte + "SELECT id,created_at,source FROM filtered "
                        "WHERE ($13::timestamptz IS NULL OR (created_at,id,source)<($13,$14::uuid,$15::text)) "
                        "ORDER BY created_at DESC,id DESC,source DESC LIMIT $16",
                        *args, cursor.time, cursor.id or None, source, limit + 1, conn=conn)
@@ -173,6 +228,15 @@ def checks(st, tenant, query):
                                tenant, endpoint_ids, conn=conn):
                 row["assessment"] = customer_views.guardrail_assessment(row["assessment"])
                 items[("endpoint", row["id"])] = {**row, "source": "endpoint"}
+            collected = [item for item in endpoint_ids if ("endpoint", item) not in items]
+            if collected:
+                for row in st.many(
+                        "SELECT e.id,e.time AS created_at,e.product,e.kind,e.sensor_id,e.body,e.risk,"
+                        "a.external_id AS session_id,s.username AS sensor_username,s.hostname AS sensor_hostname "
+                        "FROM events e JOIN agent_sessions a ON a.id=e.session_id AND a.tenant_id=e.tenant_id "
+                        "JOIN sensors s ON s.id=e.sensor_id AND s.tenant_id=e.tenant_id "
+                        "WHERE e.tenant_id=$1 AND e.id=ANY($2::uuid[])", tenant, collected, conn=conn):
+                    items[("endpoint", row["id"])] = observed(row)
         if gateway_ids:
             for row in st.many("SELECT r.*,g.name AS gateway_name,g.kind AS gateway_kind "
                                "FROM gateway_requests r JOIN gateway_instances g "

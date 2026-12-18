@@ -980,8 +980,17 @@ class InlineGuardrail:
         if not event["context_enabled"]:
             return event
         st = self.st
-        deadline = time.monotonic() + CONTEXT_BUDGET_S
-        with _bounded_transaction(st, deadline) as conn:
+        context_deadline = time.monotonic() + CONTEXT_BUDGET_S
+        action_deadline = time.monotonic() + (event["deadline_at"] - datetime.now(timezone.utc)).total_seconds()
+
+        def database_deadline():
+            # Scope lookup and evidence pinning are action preparation. An
+            # exhausted context budget must be pinned as incomplete context
+            # rather than failing the check, so these transactions follow the
+            # action deadline and keep at least the context budget each.
+            return max(action_deadline, time.monotonic() + CONTEXT_BUDGET_S)
+
+        with _bounded_transaction(st, database_deadline()) as conn:
             self._authorize(sensor, event["registration_id"], conn)
             scope = get_context_scope(st, sensor["tenant_id"], event["registration_id"], conn)
             remaining = st.scalar(
@@ -992,7 +1001,7 @@ class InlineGuardrail:
             snapshot = retrieve(
                 st, sensor["tenant_id"], event["prepared_state"]["target_event"],
                 trusted_scope=scope["scope_key"],
-                deadline=min(deadline - 0.010, time.monotonic() + max(0, float(remaining))),
+                deadline=min(context_deadline, time.monotonic() + max(0, float(remaining))),
             )
             if snapshot.get("schema_version") != 2:
                 snapshot = _unavailable_context(
@@ -1001,7 +1010,7 @@ class InlineGuardrail:
         except Exception:
             snapshot = _unavailable_context("retrieval_failed")
         prepared, snapshot = augment_state(event["prepared_state"], snapshot)
-        with _bounded_transaction(st, deadline) as conn:
+        with _bounded_transaction(st, database_deadline()) as conn:
             self._authorize(sensor, event["registration_id"], conn)
             row = st.one(
                 "SELECT * FROM inline_guardrail_events WHERE tenant_id=$1 AND id=$2 FOR UPDATE",

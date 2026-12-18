@@ -1,7 +1,7 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./dialog-fixture";
 import { activityFixture } from "./fixtures/activity-flow";
 
-async function mockFlow(page: Page, options: { fail?: () => boolean; gatewayKind?: "kong" | "litellm"; onSummary?: () => void; onDetail?: (view: string, query: URLSearchParams) => Promise<void> } = {}) {
+async function mockFlow(page: Page, options: { fail?: () => boolean; gatewayKind?: "kong" | "litellm"; collected?: boolean; onSummary?: () => void; onDetail?: (view: string, query: URLSearchParams) => Promise<void> } = {}) {
   const now = Date.now();
   const records: Record<string, unknown>[] = Array.from({ length: 256 }, (_, index) => {
     const user = Math.floor(index / 2);
@@ -21,6 +21,15 @@ async function mockFlow(page: Page, options: { fail?: () => boolean; gatewayKind
     id: "gateway-check", source: "gateway", created_at: new Date(now - 3000).toISOString(), gateway_id: "gateway-1", gateway_name: "Production gateway", gateway_kind: options.gatewayKind || "kong", node_id: "node-1", route_id: "chat", consumer_id: "caller-1", consumer_name: "pan.hu", application_name: "Support", mode: "enforce",
     status: "evaluated", evaluated_decision: "deny", returned_decision: "deny", outcome: "blocked", reason: "Secret detected", failure_reason: "",
     assessment: { status: "scored", category: "secret_exfiltration", score: 80, level: "high" }, messages: [], actions: [],
+  });
+  if (options.collected) for (const [index, kind] of (["prompt", "command", "tool.result"] as const).entries()) records.push({
+    id: `kiro-${index}`, created_at: new Date(now - (20 + index) * 1000).toISOString(), sensor_id: "sensor-0", sensor_hostname: "device-0",
+    sensor_username: "pan.hu", product: "kiro", session_id: "sess_kiro", hook_event: ["UserPromptSubmit", "PreToolUse", "PostToolUse"][index],
+    mode: "observed", status: "observed", evaluated_decision: null, returned_decision: null, delivery_status: "observed", delivered_decision: null,
+    assessment: index === 1 ? { status: "scored", score: 85, level: "high", category: "destructive_command" } : null,
+    actions: [{ kind, ...(kind === "prompt" ? { text: "Clean the build" } : { command: { text: "rm -rf build" }, tool: { name: "execute_bash" } }),
+      session: { id: "sess_kiro", cwd: "/work/kiro-repo" }, agent: { product: "kiro" } }],
+    reason: "", rule_name: "", failure_reason: "",
   });
   await page.route("**/api/v1/**", async route => {
     const url = new URL(route.request().url());
@@ -152,6 +161,33 @@ for (const path of ["/guardrail/live", "/"]) test(`${path} shows two rows of fiv
   expect(errors).toEqual([]);
 });
 
+test("the overview adds collected Kiro activity as observed, and Live Guardrail shows checks only", async ({ page }, info) => {
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const summaries: URLSearchParams[] = [];
+  await mockFlow(page, { collected: true, onDetail: async (_view, query) => { summaries.push(query); } });
+  await page.goto("/");
+  const diagram = page.getByRole("region", { name: "Activity flow diagram", exact: true });
+  await expect(diagram.getByRole("button", { name: /^Inspect Kiro, 3 checks/ })).toBeVisible();
+  await expect(diagram.getByRole("button", { name: "Observed · no check 3", exact: true })).toBeVisible();
+  await expect(page.getByTestId("stat-observed")).toHaveText("+ 3 observed actions");
+  await expect(page.getByTestId("stat-decisions")).toHaveText("257");
+  await diagram.getByRole("button", { name: /^Inspect Kiro, 3 checks/ }).click();
+  await flow(page).getByRole("button", { name: "Explore activity", exact: true }).click();
+  const details = page.getByRole("dialog", { name: "Activity details" });
+  await details.getByRole("tab", { name: "Checks" }).click();
+  const row = details.getByRole("row").filter({ hasText: "rm -rf build" }).first();
+  await expect(row).toContainText("Session file");
+  await expect(row).toContainText("Observed · no policy check");
+  await expect(row).toContainText("Kiro");
+  await page.screenshot({ path: info.outputPath("overview-kiro-observed.png") });
+  expect(summaries.every(query => query.get("collected") === "1")).toBe(true);
+  await page.goto("/guardrail/live");
+  await expect(page.getByRole("region", { name: "Activity flow diagram", exact: true }).getByRole("button", { name: /^Inspect Kiro/ })).toHaveCount(0);
+  await expect(page.getByTestId("stat-observed")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("unavailable summaries show an error and can be retried", async ({ page }) => {
   let fail = true;
   await mockFlow(page, { fail: () => fail });
@@ -217,7 +253,9 @@ test("slow detail reads finish across live polling cycles and refresh after comp
 });
 
 for (const selection of ["initials", "directory"]) test(`${selection}: identity stays live when a new Claude Code session starts`, async ({ page }, info) => {
-  await page.clock.install();
+  const start = new Date();
+  await page.clock.install({ time: new Date(start.getTime() - 60_000) });
+  await page.clock.pauseAt(start);
   const records = await mockFlow(page);
   await page.goto("/guardrail/live");
   await expect(page.getByTestId("stat-decisions")).toHaveText("257");
@@ -245,8 +283,6 @@ for (const selection of ["initials", "directory"]) test(`${selection}: identity 
   await expect(flow(page).locator('[data-check-packet="endpoint:new-claude-prompt"]')).toHaveCount(1);
   await page.clock.runFor(300);
   if (selection === "initials") {
-    // Freeze motion without taking a fixed history window, for a reproducible image.
-    await page.clock.pauseAt(await page.evaluate(() => Date.now()));
     await flow(page).screenshot({ path: info.outputPath("identity-new-claude-session.png"), animations: "allow" });
   }
   await page.clock.runFor(5500);
@@ -255,7 +291,9 @@ for (const selection of ["initials", "directory"]) test(`${selection}: identity 
 
 test("new turn checks animate once, follow their connectors, and honor pause and reduced motion", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "no-preference" });
-  await page.clock.install();
+  const start = new Date();
+  await page.clock.install({ time: new Date(start.getTime() - 60_000) });
+  await page.clock.pauseAt(start);
   const records = await mockFlow(page);
   await page.goto("/guardrail/live");
   await expect(page.getByTestId("stat-decisions")).toHaveText("257");

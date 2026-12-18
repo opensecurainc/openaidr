@@ -6,7 +6,7 @@ from ..store import Cursor, decode_cursor
 
 
 def checks(st, tenant, query):
-    if any(key in query for key in ("range", "until", "identity", "product", "risk", "decision", "session", "boundary")):
+    if any(key in query for key in ("range", "until", "identity", "product", "risk", "decision", "session", "boundary", "collected")):
         from .flow import checks as scoped_checks
 
         return scoped_checks(st, tenant, query)

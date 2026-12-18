@@ -99,6 +99,7 @@ export function ClassifiedActions({ history, page, cursor, onPage, decision, onD
             {Object.entries(DECISIONS).map(([key, label]) => <SelectItem key={key} value={key}>{label}</SelectItem>)}
             <SelectItem value="unavailable">Check failed</SelectItem>
             {(decision === "unknown" || records.some((record) => checkDecision(record) === "unknown")) && <SelectItem value="unknown">Unknown decision</SelectItem>}
+            {(decision === "observed" || records.some((record) => checkDecision(record) === "observed")) && <SelectItem value="observed">Observed · no check</SelectItem>}
           </SelectContent>
         </Select>
         <p className="text-xs text-muted-foreground">{cursor ? "Older checks · Fixed time window" : history.updated ? `Updated ${clockTime(history.updated.toISOString())}` : "Connecting"}</p>
@@ -122,6 +123,13 @@ export function ClassifiedActions({ history, page, cursor, onPage, decision, onD
               <TableCell>{record.assessment?.status === "scored" ? <RiskBadge risk={record.assessment} /> : <span className="text-xs text-muted-foreground">Assessment unavailable</span>}</TableCell>
             </TableRow>;
             const evidence = record.actions.map((action) => action.text ?? action.tool?.output ?? eventSummary(action)).join("\n");
+            if (record.status === "observed") return <TableRow key={checkKey(record)}>
+              <TableCell className="whitespace-nowrap">{clockTime(record.created_at)}</TableCell>
+              <TableCell className="max-w-md"><p className="font-medium">{BOUNDARIES[record.hook_event] || record.hook_event}{record.actions[0]?.tool?.name ? ` · ${record.actions[0].tool.name}` : ""} <Badge variant="outline">Session file</Badge></p><p className="truncate text-xs text-muted-foreground" title={evidence}>{evidence || "Content not captured"}</p></TableCell>
+              <TableCell><p>{record.sensor_username || "Unknown OS user"}</p><p className="text-xs text-muted-foreground">{record.sensor_hostname} · {productLabel(record.product)}</p></TableCell>
+              <TableCell><p>Observed · no policy check</p><p className="text-xs text-muted-foreground">Collected from the agent&apos;s session files after the action</p></TableCell>
+              <TableCell>{record.assessment?.status === "scored" ? <RiskBadge risk={record.assessment} /> : <span className="text-xs text-muted-foreground">Assessment unavailable</span>}</TableCell>
+            </TableRow>;
             const failure = FAILURES[record.failure_reason] || record.failure_reason;
             const inconclusive = record.failure_reason === "insufficient_evidence";
             const detail = record.reason || (record.failure_reason === "evaluation_unavailable"
