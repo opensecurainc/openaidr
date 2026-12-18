@@ -442,6 +442,27 @@
         "tests/test_agent_cost_summaries.py",
         "tests/test_desktop_usage.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "46e4a2533ecc6a6b9bb596ba8c51b980d7e39501",
+      "source_base_commit": "7d9c5023bd829ff71a1e28ef099c4950511b2de3",
+      "target_base_commit": "35d18e467fab4e7af3f6f2ca252e80be3b112e45",
+      "paths": [
+        "apps/desktop/CHANGELOG.md",
+        "apps/desktop/README.md",
+        "docs/data-handling.md",
+        "docs/guide.md",
+        "src/openaidr/sensor/antigravity_delivery.py",
+        "src/openaidr/sensor/antigravity_usage.py",
+        "src/openaidr/sensor/runtime.py",
+        "src/openaidr/sensor/usage_import.py",
+        "src/openaidr/sensor/usage_recovery.py",
+        "src/openaidr/server/antigravity_requests.py",
+        "src/openaidr/server/app.py",
+        "tests/test_desktop_usage.py",
+        "tests/test_usage_recovery_import.py"
+      ]
     }
   ]
 }

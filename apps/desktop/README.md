@@ -278,8 +278,11 @@ history within its existing cutoff and corrects stored estimates only when
 it can verify the original usage and prior quote. Compacted usage requires
 matching the full rollup. Corrections persist across a downgrade.
 
-Only usage metadata enters the local ledger, with no transcript content or
-historical uploads. Restarting resumes an interrupted import without adding
+Only usage metadata enters the local ledger. For Antigravity CLI, the app
+shows tokens by model even when the price is unknown. Organization connections
+can report eligible usage from the current enrollment. See
+[Antigravity CLI accounting](../../docs/data-handling.md#antigravity-cli-accounting).
+Restarting resumes an interrupted import without adding
 the same usage twice. Changing enrollment does not import the old history into
 the new device identity. See desktop usage
 for retention, pricing, and compatibility limits.

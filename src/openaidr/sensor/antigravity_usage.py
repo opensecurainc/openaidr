@@ -1,19 +1,102 @@
-"""Quiet status-line adapter and private, bounded session usage snapshots."""
+"""Antigravity CLI response accounting and cumulative status-line snapshots."""
 
 from contextlib import closing
 from datetime import datetime, timezone
+import hashlib
 import ipaddress
 import json
 from pathlib import Path
 import sqlite3
+from stat import S_ISREG
 import time
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import httpx
 
 from openaidr.core.agent_sessions import observations, report
-from openaidr.core.agent_usage import number, token
+from openaidr.core.agent_usage import number, text, token
 from .config import Config
+
+
+def has_parent(transcript, guard):
+    """Read the CLI's lineage flag without opening transcript content or creating SQLite sidecars."""
+    conversation = transcript.parents[2].name
+    try:
+        if str(UUID(conversation)) != conversation:
+            raise ValueError
+    except ValueError as exc:
+        raise OSError("Invalid Antigravity conversation ID") from exc
+    database = transcript.parents[4] / "conversations" / (conversation + ".db")
+
+    def files():
+        result = {}
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            path = database.with_name(database.name + suffix)
+            if guard.check(path) != path:
+                raise PermissionError("Unexpected Antigravity database path")
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                if not suffix:
+                    raise OSError("Antigravity conversation database is missing") from None
+                continue
+            if not S_ISREG(info.st_mode):
+                raise OSError("Antigravity database source is not a regular file")
+            result[suffix] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        return result
+
+    before = files()
+    if "-journal" in before or ("-wal" in before) != ("-shm" in before):
+        raise OSError("Antigravity conversation database is transitioning")
+    # A read-only WAL connection can create missing sidecars. A standalone
+    # database is safe to open immutable only while it stays standalone.
+    standalone = "-wal" not in before
+    uri = database.as_uri() + ("?mode=ro&immutable=1" if standalone else "?mode=ro")
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as db:
+            # A view or a changed schema must not turn this into a content read.
+            db.set_authorizer(lambda op, table, column, schema, caller: sqlite3.SQLITE_OK if caller is None and (
+                op == sqlite3.SQLITE_SELECT or (op == sqlite3.SQLITE_READ and table == "parent_references" and not column)
+            ) else sqlite3.SQLITE_DENY)
+            parented = db.execute("SELECT EXISTS(SELECT 1 FROM parent_references)").fetchone()[0]
+    except sqlite3.Error as exc:
+        raise OSError("Antigravity conversation lineage is unavailable") from exc
+    after = files()
+    if (before.keys() != after.keys() or any(before[key][:2] != after[key][:2] for key in before)
+            or (standalone and before[""] != after[""])):
+        raise OSError("Antigravity conversation database changed during collection")
+    return bool(parented)
+
+
+def request_record(record, conversation_id):
+    from .usage_import import timestamp
+
+    if (record.get("type"), record.get("source"), record.get("status")) != ("PLANNER_RESPONSE", "MODEL", "DONE"):
+        return None, None, 0, 0
+    step = token(record, "step_index")
+    if not conversation_id or step is None:
+        return None, None, 0, 1
+    key = hashlib.sha256(json.dumps(("antigravity", conversation_id, step)).encode()).hexdigest()
+    when = timestamp(record.get("created_at"))
+    # CLI transcripts report uncached input and cache reads separately. Even a
+    # zero cache read is explicit on a completed 1.5.20 response.
+    incoming = token(record, "input_tokens")
+    outgoing = token(record, "output_tokens")
+    cached = token(record, "cache_read_tokens")
+    written = token(record, "cache_write_tokens", optional=True)
+    if when is None or None in (incoming, outgoing, cached, written):
+        return key, None, 1, 0
+    total = incoming + outgoing + cached + written
+    if not total:
+        return key, None, 0, 0
+    return key, dict(
+        key=key, time=when, name="antigravity.api_request",
+        model=text(record, "model") or "Unattributed", reasoning_effort="unknown",
+        usage=dict(tokens=total, input_tokens=incoming, output_tokens=outgoing,
+                   cache_read_tokens=cached, cache_write_tokens=written, cost=None),
+        attributes={},
+    ), 0, 0
 
 
 def payload(state):
@@ -81,6 +164,11 @@ def unchanged(config, body):
 
 
 def initialize(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS antigravity_delivery (
+        scope TEXT NOT NULL, event_key TEXT NOT NULL, happened_at REAL NOT NULL,
+        priced INTEGER, quote_revision TEXT NOT NULL, retry_at REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY (scope,event_key)) WITHOUT ROWID""")
+    db.execute("CREATE INDEX IF NOT EXISTS antigravity_delivery_time ON antigravity_delivery(happened_at)")
     db.execute("""CREATE TABLE IF NOT EXISTS usage_sessions (
         scope TEXT NOT NULL, session_id TEXT NOT NULL, observation_ns INTEGER NOT NULL,
         input_tokens INTEGER, output_tokens INTEGER, estimated_cost_usd TEXT,

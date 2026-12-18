@@ -28,6 +28,23 @@ read), inventories of installed AI applications, MCP servers, plugins, and
 skills, and configuration posture findings about agent settings files. Posture
 checks report file paths and matching rule ids, never credential values.
 
+### Antigravity CLI accounting
+
+The sensor reads completed CLI responses from the standard transcript under
+`~/.gemini/antigravity-cli/brain`. It uses the recorded model and token counts
+to estimate usage. Free and API-key connections keep this accounting local.
+
+With organization enrollment, the sensor first confirms the current enrollment
+with the workspace. It can then send up to 30 local calendar days of usage,
+starting no earlier than that enrollment. Each record contains a hashed response
+ID, timestamp, model, input, output and cache token counts, and an estimated
+cost and price date when available. The accounting request excludes transcript
+content and file paths. The workspace counts retries once.
+
+To stop delivery, disable telemetry or add `antigravity` to
+`telemetry.disabled_agents`. Update the workspace server first. If the server
+cannot accept reports, unconfirmed records stay eligible until they expire.
+
 ## Controls before anything leaves the machine
 
 | Setting | Default | Effect |

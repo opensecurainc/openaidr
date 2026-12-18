@@ -1,9 +1,11 @@
 """Recover retained request records through the installed sensor import path."""
 
+from contextlib import closing
 from datetime import timedelta
 import json
 import os
 from pathlib import Path
+import sqlite3
 import threading
 
 import pytest
@@ -20,6 +22,383 @@ from test_hooks_setup import REAL_CODEX_CONFIG_PATH
 from openaidr.core.telemetry import encode_export
 
 REAL_CODEX_PATHS = hooks.codex_paths
+
+
+def antigravity_conversation(home, conversation_id, parented=False):
+    profile = home / ".gemini/antigravity-cli"
+    database = profile / "conversations" / (conversation_id + ".db")
+    database.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB)")
+        if parented:
+            db.execute("INSERT INTO parent_references VALUES (0, X'01')")
+    return profile / "brain" / conversation_id / ".system_generated/logs/transcript.jsonl"
+
+
+def test_antigravity_recovers_model_switches_and_partial_appends_locally(tmp_path, clock, history_home):
+    cfg = config(tmp_path)
+    path = antigravity_conversation(history_home, "81ef0937-b94a-494b-9d94-d91a0e5abd09")
+    first_time = clock.current - timedelta(hours=3, minutes=10)
+    second_time = first_time + timedelta(hours=1)
+    first = dict(type="PLANNER_RESPONSE", source="MODEL", status="DONE", created_at=first_time.isoformat(), step_index=1,
+                 model="gemini-4-neon-high", input_tokens=20, cache_read_tokens=200,
+                 output_tokens=7, content="private-antigravity-content")
+    second = dict(first, created_at=second_time.isoformat(), step_index=4,
+                  model="gemini-4-carbon-medium", input_tokens=30, cache_read_tokens=0, output_tokens=9)
+    old = dict(first, created_at=(clock.current - timedelta(days=31)).isoformat(), step_index=0)
+    write_history(path, [
+        old, first, dict(second, type="USER_INPUT"), dict(second, status="RUNNING", output_tokens=1),
+        dict(first, step_index=2, output_tokens=False)])
+    tail = json.dumps(second)
+    with path.open("a") as stream:
+        stream.write(tail[:35])
+    telemetry = Telemetry(cfg)
+    try:
+        telemetry.import_usage(threading.Event())
+        report = read(cfg, 1)
+        assert report["summary"]["calls"] == 1
+        assert report["history_recovery"]["invalid_records"] == 1
+        assert report["history_recovery"]["pending_files"] == 1
+        with path.open("a") as stream:
+            stream.write(tail[35:] + "\n" + json.dumps(first) + "\n")
+        telemetry.import_usage(threading.Event())
+    finally:
+        telemetry.close()
+    telemetry = Telemetry(cfg)
+    try:
+        telemetry.import_usage(threading.Event())
+        report = read(cfg, 1)
+        assert report["summary"] == dict(calls=2, priced_calls=0, tokens=266, cost_usd=None,
+            cached_input_tokens=200, uncached_input_tokens=50, output_tokens=16, unclassified_tokens=0)
+        assert {(row["name"], row["tokens"]) for row in report["by_model"]} == {
+            ("gemini-4-neon-high", 227), ("gemini-4-carbon-medium", 39)}
+        hours = [(day["date"][:13], row["application"], row["model"])
+                 for day in report["series"] for row in day["breakdown"]]
+        assert hours == [(first_time.isoformat()[:13], "antigravity", first["model"]),
+                         (second_time.isoformat()[:13], "antigravity", second["model"])]
+        assert read(cfg, 30)["summary"] == report["summary"]
+        assert report["history_recovery"]["pending_files"] == 0
+        assert telemetry.queue.db.execute("SELECT count(*) FROM exports").fetchone()[0] == 0
+        assert "private-antigravity-content" not in "\n".join(telemetry.queue.db.iterdump())
+        # The cache has an exact rate for the first model and only a near match for the second.
+        rates = dict(input_cost_per_token=.002, cache_read_input_token_cost=.001, output_cost_per_token=.01)
+        when = first_time.timestamp()
+        priced = {first["model"]: rates, "gemini-4-carbon": rates}
+        Path(cfg["data_dir"], "model-pricing.json").write_text(json.dumps(dict(
+            checked=when, published_at=when, etag="test", upstream_commit="a" * 40,
+            models={"openai-test": [when, rates]}, other_models=priced, other_effective=dict.fromkeys(priced, when))))
+        priced_report = read(cfg, 1)
+        assert {row["name"]: row["cost_usd"] for row in priced_report["by_model"]} == {
+            first["model"]: pytest.approx(.31), second["model"]: None}
+        assert priced_report["summary"]["priced_calls"] == 1
+        cache = Path(cfg["data_dir"], "model-pricing.json")
+        catalog = json.loads(cache.read_bytes())
+        for model in ("gemini/gemini-4-carbon", "gemini/gemini-4-neon"):
+            catalog["other_models"][model] = dict(rates, output_cost_per_token=.02)
+            catalog["other_effective"][model] = when
+        cache.write_text(json.dumps(catalog))
+        mapped = read(cfg, 1)
+        assert {row["name"]: row["cost_usd"] for row in mapped["by_model"]} == {
+            first["model"]: pytest.approx(.31), second["model"]: pytest.approx(.24)}
+        assert mapped["summary"]["estimated_calls"] == 2
+        assert sum(day["cost_usd"] or 0 for day in mapped["series"]) == pytest.approx(.55)
+        from openaidr.sensor import usage_estimates
+
+        with closing(sqlite3.connect(Path(cfg["data_dir"], "telemetry.sqlite3"))) as db:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            assert usage_estimates.configure(db, cfg, tables)
+            def quote(name, app, stamp):
+                return db.execute("SELECT display_price(?, ?, ?, 'default', 1000000, 1000000, 1000000, 0, '', 0)",
+                                  (name, app, stamp)).fetchone()[0]
+            assert quote(second["model"], "codex", when) is None
+            assert quote("gemini-4-carbon-other", "antigravity", when) is None
+            assert quote(second["model"], "antigravity", when - 1) is None
+            assert quote(second["model"], "antigravity", usage_estimates.CARBON_PRICE_CHANGE) == pytest.approx(24.2)
+    finally:
+        telemetry.close()
+
+
+@pytest.mark.parametrize(("prefix", "catalog_id", "levels"), [
+    ("claude-opus-5-5", "claude-opus-5-5", ("low", "medium", "high")),
+    ("claude-sonnet-5-5", "claude-sonnet-5-5", ("low", "medium", "high")),
+    ("gemini-4-hydrogen", "gemini/gemini-4-hydrogen", ("low", "medium", "high", "xhigh")),
+    ("gemini-4-hydrogen-tiered", "gemini/gemini-4-hydrogen", ("low", "medium", "high", "xhigh")),
+])
+def test_antigravity_prices_retained_responses_by_thinking_level(
+        tmp_path, clock, history_home, prefix, catalog_id, levels):
+    cfg = config(tmp_path)
+    path = antigravity_conversation(history_home, "81ef0937-b94a-494b-9d94-d91a0e5abd09")
+    when = clock.current - timedelta(minutes=10)
+    record = dict(type="PLANNER_RESPONSE", source="MODEL", status="DONE", created_at=when.isoformat(),
+                  input_tokens=100_000, cache_read_tokens=1_000_000, output_tokens=10_000)
+    models = [f"{prefix}-{level}" for level in levels]
+    unknown = f"{prefix}-unknown"
+    write_history(path, [dict(record, step_index=i, model=name) for i, name in enumerate([*models, unknown])])
+    telemetry = Telemetry(cfg)
+    try:
+        telemetry.import_usage(threading.Event())
+        assert read(cfg, 1)["summary"]["priced_calls"] == 0
+        rates = dict(input_cost_per_token=2e-6, cache_read_input_token_cost=1e-7, output_cost_per_token=1e-5)
+        Path(cfg["data_dir"], "model-pricing.json").write_text(json.dumps(dict(
+            checked=when.timestamp(), etag="test", models={"openai-test": [when.timestamp(), rates]},
+            other_models={catalog_id: rates})))
+        report = read(cfg, 1)
+        assert {row["name"]: row["cost_usd"] for row in report["by_model"]} == {
+            **dict.fromkeys(models, pytest.approx(.4)), unknown: None}
+        assert report["summary"]["priced_calls"] == len(models)
+        assert sum(hour["cost_usd"] or 0 for hour in report["series"]) == pytest.approx(.4 * len(models))
+    finally:
+        telemetry.close()
+
+
+def test_antigravity_import_honors_opt_out_and_transcript_paths(tmp_path, clock, history_home):
+    cfg = config(tmp_path, disabled_agents=["antigravity"])
+    record = dict(type="PLANNER_RESPONSE", source="MODEL", status="DONE", created_at=(clock.current - timedelta(minutes=10)).isoformat(),
+                  step_index=2, model="gemini-4-neon-high", input_tokens=1, output_tokens=2, cache_read_tokens=3)
+    path = antigravity_conversation(history_home, "26b8d8b4-7dbf-4c76-8e3b-1a6938a2a1ba")
+    write_history(path, [record])
+    write_history(path.parents[2] / "transcript.jsonl", [dict(record, step_index=3)])
+    outside = write_history(history_home / "Documents/private.jsonl", [dict(record, step_index=4)])
+    linked = antigravity_conversation(history_home, "af215d40-e974-45cb-aca8-d1ae97d0f818")
+    linked.parent.mkdir(parents=True)
+    linked.symlink_to(outside)
+    telemetry = Telemetry(cfg)
+    try:
+        telemetry.import_usage(threading.Event())
+        assert read(cfg)["summary"]["calls"] == 0
+        # Older sensors could retain an unrelated model call without an application identity.
+        with telemetry.queue.db:
+            telemetry.queue.db.execute("INSERT INTO usage_calls VALUES (?,?,?,?,?,?,?)",
+                (telemetry.queue.usage_scope, "legacy-call", clock.current.timestamp() - 120, "legacy", "unknown", 8, None))
+        cfg["telemetry"]["disabled_agents"] = []
+        cfg.save()
+        database = history_home / ".gemini/antigravity-cli/conversations" / (path.parents[2].name + ".db")
+        held = database.rename(database.with_suffix(".held"))
+        telemetry.import_usage(threading.Event())
+        assert read(cfg)["summary"]["calls"] == 1
+        held.rename(database)
+        telemetry.import_usage(threading.Event())
+        report = read(cfg)
+        assert report["summary"]["calls"] == 2
+        assert {(row["application"], row["tokens"]) for row in report["breakdown"]} == {
+            ("unknown", 8), ("antigravity", 6)}
+    finally:
+        telemetry.close()
+
+
+def test_antigravity_workspace_backfill_retries_compacted_requests_and_upgrades_unknown_quotes(
+        tmp_path, clock, history_home, monkeypatch):
+    from openaidr.sensor.antigravity_delivery import Delivery, ENDPOINT
+    from openaidr.sensor.runtime import Client
+
+    cfg = config(tmp_path)
+    cfg["tenant_id"] = "workspace-one"
+    cfg.save()
+    enrolled = clock.current - timedelta(days=4)
+    path = antigravity_conversation(history_home, "86a08ae7-43ae-4634-bf01-8c8504697885")
+    first_time = enrolled + timedelta(days=2)
+    first = dict(type="PLANNER_RESPONSE", source="MODEL", status="DONE", created_at=first_time.isoformat(),
+                 step_index=1, model="gemini-4-neon-high", input_tokens=20, cache_read_tokens=200,
+                 cache_write_tokens=3, output_tokens=7, content="private-transcript")
+    old = dict(first, step_index=0, created_at=(enrolled - timedelta(seconds=1)).isoformat())
+    write_history(path, [first, old])
+    telemetry = Telemetry(cfg)
+    stop = threading.Event()
+    calls = []
+    fail = True
+
+    def post(self, route, data, *, timeout):
+        assert route == ENDPOINT and set(data) == {"requests"}
+        calls.append(data["requests"])
+        if fail and data["requests"]:
+            raise TimeoutError("Lost acknowledgment")
+        return dict(accepted=len(data["requests"]), sensor_id=cfg["sensor_id"], tenant_id=cfg["tenant_id"],
+                    enrolled_at=enrolled.isoformat())
+
+    monkeypatch.setattr(Client, "post", post)
+    try:
+        telemetry.import_usage(stop)
+        with telemetry.queue.lock, telemetry.queue.db:
+            monkeypatch.setattr(usage, "MAX_RECORDS", 0)
+            usage.prune(telemetry.queue.db)
+        assert telemetry.queue.db.execute("SELECT count(*) FROM usage_compacted").fetchone()[0] == 2
+        delivery = Delivery(cfg, telemetry.queue, lambda: False, "test")
+        with pytest.raises(TimeoutError):
+            delivery.deliver(stop)
+        assert len(calls[1]) == 1
+        item = calls[1][0]
+        assert len(item["request_id"]) == 64
+        assert item == dict(request_id=item["request_id"], happened_at=first_time.isoformat(),
+            model=first["model"], input_tokens=20, cache_read_tokens=200, cache_write_tokens=3,
+            output_tokens=7, estimated_cost_usd=None, price_date=None)
+        fail = False
+        delivery.deliver(stop)
+        assert calls == [[], [item], [], [item]]
+        delivery = Delivery(cfg, telemetry.queue, lambda: False, "test")
+        delivery.deliver(stop)
+        assert [batch for batch in calls if batch] == [[item], [item]]
+        late = dict(first, step_index=2, created_at=(enrolled + timedelta(seconds=1)).isoformat())
+        with path.open("a") as stream:
+            stream.write(json.dumps(late) + "\n")
+        telemetry.import_usage(stop)
+        rates = dict(input_cost_per_token=.002, cache_read_input_token_cost=.001,
+                     cache_creation_input_token_cost=.004, output_cost_per_token=.01)
+        checked = enrolled.timestamp()
+        Path(cfg["data_dir"], "model-pricing.json").write_text(json.dumps(dict(checked=checked, etag="test",
+            models={"openai-test": [checked, rates]}, other_models={"gemini/gemini-4-neon": rates})))
+        delivery.deliver(stop)
+        last = calls[-1]
+        assert [r["happened_at"] for r in last] == [late["created_at"], first["created_at"]]
+        assert [r["estimated_cost_usd"] for r in last] == [pytest.approx(.322)] * 2
+        assert all(r["price_date"] == enrolled.date().isoformat() for r in last)
+        assert last[1]["request_id"] == item["request_id"]
+        assert read(cfg)["summary"]["cost_usd"] == pytest.approx(.322 * 3)
+        delivery.deliver(stop)
+        assert calls[-1] is last
+    finally:
+        telemetry.close()
+
+
+def test_antigravity_workspace_isolates_conflicting_request_and_delivers_the_rest(
+        tmp_path, clock, history_home, monkeypatch):
+    import httpx
+    from openaidr.sensor import antigravity_delivery
+    from openaidr.sensor.runtime import Client
+
+    cfg = config(tmp_path)
+    since = clock.current - timedelta(hours=1)
+    path = antigravity_conversation(history_home, "e322e968-0a72-4b6c-8c83-a746ad09c117")
+    record = dict(type="PLANNER_RESPONSE", source="MODEL", status="DONE", created_at=since.isoformat(),
+                  model="gemini-4-neon-high", input_tokens=10, cache_read_tokens=0, output_tokens=5)
+    write_history(path, [dict(record, step_index=i, input_tokens=i) for i in range(1, 5)])
+    telemetry = Telemetry(cfg)
+    stop = threading.Event()
+    accepted, attempts = [], []
+    conflict = True
+
+    def post(self, route, data, *, timeout):
+        values = [item["input_tokens"] for item in data["requests"]]
+        if values:
+            attempts.append(values)
+        if 2 in values and conflict:
+            httpx.Response(409, request=httpx.Request("POST", cfg["server_url"])).raise_for_status()
+        accepted.extend(values)
+        return dict(accepted=len(values), tenant_id="workspace", sensor_id=cfg["sensor_id"],
+                    enrolled_at=since.isoformat())
+
+    monkeypatch.setattr(Client, "post", post)
+    monkeypatch.setattr(antigravity_delivery, "BATCH", 3)
+    try:
+        telemetry.import_usage(stop)
+        delivery = antigravity_delivery.Delivery(cfg, telemetry.queue, lambda: False, "test")
+        delivery.deliver(stop)
+        assert sorted(accepted) == [1, 3, 4]
+        db = telemetry.queue.db
+        assert db.execute("SELECT count(*) FROM antigravity_delivery WHERE priced IS NULL AND retry_at>0").fetchone()[0] == 1
+        attempt_count = len(attempts)
+        delivery.deliver(stop)
+        assert len(attempts) == attempt_count
+        conflict = False
+        with db:
+            db.execute("UPDATE antigravity_delivery SET retry_at=0 WHERE priced IS NULL")
+        delivery.deliver(stop)
+        assert accepted[-1] == 2
+        assert db.execute("SELECT count(*) FROM antigravity_delivery WHERE priced IS NULL").fetchone()[0] == 0
+    finally:
+        telemetry.close()
+
+
+def test_antigravity_workspace_checks_settings_enrollment_and_supported_receiver_before_upload(
+        tmp_path, clock, history_home, monkeypatch):
+    from openaidr.sensor.antigravity_delivery import Delivery
+    from openaidr.sensor.runtime import Client
+
+    cfg = config(tmp_path)
+    cfg["tenant_id"] = "workspace-one"
+    cfg.save()
+    path = antigravity_conversation(history_home, "51372a31-de10-414f-a0d0-946e0566e395")
+    write_history(path, [dict(type="PLANNER_RESPONSE", source="MODEL", status="DONE",
+        created_at=(clock.current-timedelta(minutes=3)).isoformat(), step_index=9,
+        model="gemini-4-neon-high", input_tokens=1, cache_read_tokens=0, output_tokens=2)])
+    telemetry = Telemetry(cfg)
+    stop = threading.Event()
+    calls = []
+    action = "older"
+
+    def post(self, route, data, *, timeout):
+        calls.append(data["requests"])
+        if action == "older":
+            raise ValueError("Unknown endpoint")
+        if action == "re-enroll":
+            cfg["sensor_id"] = "other-sensor"
+            cfg.save()
+        return dict(accepted=0, sensor_id="sensor-id", tenant_id="foreign" if action == "foreign" else "workspace-one",
+                    enrolled_at=(clock.current-timedelta(hours=1)).isoformat())
+
+    monkeypatch.setattr(Client, "post", post)
+    try:
+        telemetry.import_usage(stop)
+        delivery = Delivery(cfg, telemetry.queue, lambda: False, "test")
+        for key, value in (("disabled", True), ("connection_mode", "free"), ("connection_mode", "api_key"),
+                           ("telemetry", {"enabled": False}), ("telemetry", {"disabled_agents": ["antigravity"]})):
+            original = cfg.get(key)
+            cfg[key] = value
+            cfg.save()
+            delivery.deliver(stop)
+            if original is None:
+                cfg.pop(key)
+            else:
+                cfg[key] = original
+            cfg.save()
+        assert calls == []
+        with pytest.raises(ValueError, match="Unknown endpoint"):
+            delivery.deliver(stop)
+        action = "foreign"
+        with pytest.raises(ValueError, match="did not match"):
+            delivery.deliver(stop)
+        action = "re-enroll"
+        delivery.deliver(stop)
+        assert calls == [[], [], []]
+        assert telemetry.queue.db.execute("SELECT count(*) FROM antigravity_delivery").fetchone()[0] == 0
+    finally:
+        telemetry.close()
+
+
+def test_antigravity_counts_new_fork_responses_without_replaying_inherited_steps(tmp_path, clock, history_home):
+    cfg = config(tmp_path)
+    original = antigravity_conversation(history_home, "54d52f93-7800-4961-accd-276605d45bc7")
+    branch = antigravity_conversation(history_home, "b6a892a2-5753-4449-a4e0-564962d635f8", parented=True)
+    record = dict(type="PLANNER_RESPONSE", source="MODEL", status="DONE", step_index=1, model="gemini-4-neon-high",
+                  created_at=(clock.current - timedelta(minutes=20)).isoformat(), input_tokens=10,
+                  output_tokens=5, cache_read_tokens=0)
+    write_history(original, [record])
+    write_history(branch, [record])
+    telemetry = Telemetry(cfg)
+    try:
+        telemetry.import_usage(threading.Event())
+        assert read(cfg)["summary"]["calls"] == 1
+        # The first scan establishes when future steps in this branch can be counted.
+        clock.current += timedelta(minutes=2)
+        fresh = dict(record, step_index=3, created_at=(clock.current - timedelta(seconds=1)).isoformat(),
+                     model="gemini-4-carbon-medium")
+        with branch.open("a") as stream:
+            stream.write(json.dumps(fresh) + "\n")
+        telemetry.import_usage(threading.Event())
+        assert read(cfg)["summary"]["calls"] == 2
+        # Replay a replaced transcript after restart, including the inherited first step.
+        newer = dict(fresh, step_index=5, created_at=clock.current.isoformat())
+        clock.current += timedelta(minutes=1)
+        branch.unlink()
+        write_history(branch, [record, fresh, newer])
+    finally:
+        telemetry.close()
+    telemetry = Telemetry(cfg)
+    try:
+        telemetry.import_usage(threading.Event())
+        assert {row["name"]: row["calls"] for row in read(cfg)["by_model"]} == {
+            record["model"]: 1, fresh["model"]: 2}
+    finally:
+        telemetry.close()
 
 
 def workbuddy_history(when, ident="workbuddy-request", **counts):

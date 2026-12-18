@@ -80,19 +80,22 @@ def allowed(db, application):
     from . import usage
 
     cutoff = usage.local_start(usage.datetime.now(usage.timezone.utc), 30).timestamp()
+    # Antigravity first supplied per-request accounting through transcripts.
+    # Unattributed records from older native exporters therefore cannot overlap.
+    legacy_native = application != "antigravity"
     return not (
         db.execute("""SELECT 1 FROM usage_sources WHERE application=? AND kind='native_unknown'
             AND happened_at>=? LIMIT 1""", (application, cutoff)).fetchone()
         or db.execute("""SELECT 1 FROM usage_calls u LEFT JOIN usage_sources s USING(event_key)
             LEFT JOIN usage_apps a USING(scope,event_key)
             WHERE u.event_key NOT LIKE 'history:%' AND s.event_key IS NULL
-            AND (a.application=? OR a.application IS NULL) AND u.happened_at>=? LIMIT 1""",
-            (application, cutoff)).fetchone()
-        or db.execute("""SELECT 1 FROM (
+            AND (a.application=? OR (? AND a.application IS NULL)) AND u.happened_at>=? LIMIT 1""",
+            (application, legacy_native, cutoff)).fetchone()
+        or (legacy_native and db.execute("""SELECT 1 FROM (
             SELECT event_key FROM usage_compacted
             WHERE event_key NOT LIKE 'history:%' AND happened_at>=?
             EXCEPT SELECT event_key FROM usage_sources
-        ) LIMIT 1""", (cutoff,)).fetchone()
+        ) LIMIT 1""", (cutoff,)).fetchone())
     )
 
 
@@ -262,5 +265,6 @@ def native(db, scope, events):
 
 
 def prune(db, cutoff):
+    db.execute("DELETE FROM antigravity_delivery WHERE happened_at<?", (cutoff,))
     db.execute("DELETE FROM usage_recovered WHERE happened_at<?", (cutoff,))
     db.execute("DELETE FROM usage_sources WHERE happened_at<?", (cutoff,))
