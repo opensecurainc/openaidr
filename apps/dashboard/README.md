@@ -369,7 +369,18 @@ reports that chat is unavailable.
 IT administrators can check authenticated capability configuration. The check does
 not verify provider quota or worker liveness. Provider keys and automatic key import
 are managed outside the tenant dashboard. Historical keys remain stored for rollback.
-See the tenant setup.
+After checking the connection, IT Admins can select **Run all examples**.
+Each example uses fixed sample data and can consume service credits.
+The dashboard shows the outcome and elapsed time for each configured capability.
+Open **Details** to inspect the sample input and result. **Retry research**
+runs the application check again. The investigation example reports progress
+and has a two-minute limit. To draft a rule, use **Guardrail configuration >
+Fixed rules**.
+
+The server verifies one connection at a time per workspace and allows up to
+two concurrent generation examples across Assistant and the overview and
+session summaries. Changing the connection stops outstanding examples in
+the dashboard. Work already submitted may still use service credits.
 
 Each send captures up to 20,000 characters of rendered text inside the current
 page's main content, including scrollable page content. It excludes navigation,
