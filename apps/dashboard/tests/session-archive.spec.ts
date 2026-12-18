@@ -461,6 +461,26 @@ test("queue prioritizes reports with all outcomes and directs policy findings to
   await readOnly(page, trace);
 });
 
+test("large evidence uploads retain progress in attempt history", async ({ page }, info) => {
+  const data = fixture();
+  const upload = { input_bytes: 10 * 1048576, request_bytes: 8 * 1048576, batches: 3, received: [0], complete: false, runtime_seconds: 360 };
+  data.report.attempts[0].input_upload = upload;
+  data.report.attempts[0].state = "dispatched";
+  await mockArchive(page, data, {});
+  await page.goto(REPORT_PINNED);
+  await page.getByText("Investigation attempts (1)", { exact: true }).click();
+  const table = page.getByRole("table", { name: "Investigation attempts" });
+  await expect(table).toContainText("Evidence upload: 1 of 3 batches · 10.0 MiB total · 8 MiB per request. All evidence retained. Time limit: 6 minutes.");
+  upload.received.push(1, 2);
+  upload.complete = true;
+  await page.reload();
+  await page.getByText("Investigation attempts (1)", { exact: true }).click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(table).toContainText("Evidence uploaded: 3 of 3 batches · 10.0 MiB total · 8 MiB per request. All evidence retained. Time limit: 6 minutes.");
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: info.outputPath("evidence-upload-attempt-mobile.png"), fullPage: true, animations: "disabled" });
+});
+
 test("incident reports show analysis, recommendations and pinned timeline evidence", async ({ page }, info) => {
   const data = fixture();
   Object.assign(data.report.report!.findings[0], {
@@ -928,4 +948,177 @@ test("investigation details preserve evidence and attempts without exposing priv
   await expect(investigation).not.toContainText(/gpt-|200,000|\$10\.00|Measured tokens|Reserved USD/);
   await expect(investigation.getByRole("link", { name: "View credit usage" })).toHaveAttribute("href", "/costs/openaidr");
   await readOnly(page, trace);
+});
+
+
+function deletionPlan(kind: "findings" | "investigations", expanded = false) {
+  return { plan: { version: 1, kind, ids: [kind === "findings" ? FINDING : JOB],
+    findings: [FINDING], investigations: [JOB, ...(expanded ? [id(501)] : [])],
+    cases: [id(502)], snapshots: [SNAPSHOT] }, sha256: expanded ? "b".repeat(64) : "a".repeat(64) };
+}
+
+async function openFindingDeletion(page: Page) {
+  await page.goto(`/user-risk/findings?finding=${FINDING}`);
+  await page.getByRole("dialog", { name: "Finding details" }).getByRole("button", { name: "Delete finding", exact: true }).click();
+  return page.getByRole("dialog", { name: "Delete finding?", exact: true });
+}
+
+test("data deletion previews scope, cancels safely and retries the same request after a network failure", async ({ page }) => {
+  await mockArchive(page, fixture(), { userRoles: ["it_admin", "security_analyst"] });
+  const writes: Record<string, unknown>[] = [];
+  let previews = 0;
+  await page.route("**/api/v1/data-deletions**", async route => {
+    expect(route.request().headers()["x-openaidr-csrf"]).toBe("1");
+    if (route.request().url().endsWith("/preview")) {
+      previews++;
+      expect(route.request().postDataJSON()).toEqual({ kind: "findings", ids: [FINDING] });
+      return route.fulfill({ json: deletionPlan("findings", true) });
+    }
+    writes.push(route.request().postDataJSON());
+    if (writes.length === 1) return route.abort("failed");
+    return route.fulfill({ json: { request_id: writes[0].request_id, status: "primary_deleted" } });
+  });
+  let dialog = await openFindingDeletion(page);
+  await expect(dialog.getByLabel("Deletion scope")).toContainText("2 investigations");
+  await expect(dialog.getByLabel("Deletion scope")).toContainText("1 security case");
+  await dialog.getByText("View affected record IDs", { exact: true }).click();
+  await expect(dialog.locator("dd").filter({ hasText: id(501) })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Permanently delete", exact: true })).toBeDisabled();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  expect(writes).toHaveLength(0);
+  await page.getByRole("button", { name: "Delete finding", exact: true }).click();
+  dialog = page.getByRole("dialog", { name: "Delete finding?", exact: true });
+  await expect(dialog.getByLabel("Type DELETE to confirm")).toHaveValue("");
+  await dialog.getByText("View affected record IDs", { exact: true }).click();
+  for (const width of [1440, 390, 320]) {
+    await page.setViewportSize({ width, height: 640 });
+    const box = (await dialog.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(width);
+    expect(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).scrollIntoViewIfNeeded();
+    await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeInViewport();
+  }
+  await dialog.getByLabel("Type DELETE to confirm").fill("DELETE");
+  await dialog.getByRole("button", { name: "Permanently delete", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toBeVisible();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.getByRole("button", { name: "Delete finding", exact: true }).click();
+  await dialog.getByRole("button", { name: "Retry deletion", exact: true }).click();
+  const receipt = page.getByRole("dialog", { name: "Deletion recorded", exact: true });
+  await expect(receipt).toContainText("does not confirm their deletion");
+  expect(writes).toHaveLength(2);
+  expect(writes[1]).toEqual(writes[0]);
+  expect(writes[0]).toMatchObject({ kind: "findings", ids: [FINDING], sha256: "b".repeat(64) });
+  expect(previews).toBe(2);
+  await receipt.getByRole("button", { name: "Done", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "Finding details" })).toBeHidden();
+  await expect(page.getByRole("button", { name: "Captured session finding", exact: true })).toHaveCount(0);
+});
+
+test("data deletion requires a fresh confirmation when the preview scope changes", async ({ page }) => {
+  await mockArchive(page, fixture(), { userRoles: ["it_admin", "security_analyst"] });
+  const writes: Record<string, unknown>[] = [];
+  let changed = false;
+  await page.route("**/api/v1/data-deletions**", async route => {
+    if (route.request().url().endsWith("/preview")) return route.fulfill({ json: deletionPlan("findings", changed) });
+    writes.push(route.request().postDataJSON());
+    if (!changed) { changed = true; return route.fulfill({ status: 409, json: { error: "Deletion scope changed; preview again" } }); }
+    return route.fulfill({ json: { request_id: writes[1].request_id, status: "primary_deleted" } });
+  });
+  const dialog = await openFindingDeletion(page);
+  await dialog.getByLabel("Type DELETE to confirm").fill("DELETE");
+  await dialog.getByRole("button", { name: "Permanently delete", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText("scope changed");
+  await dialog.getByRole("button", { name: "Refresh preview", exact: true }).click();
+  await expect(dialog.getByLabel("Type DELETE to confirm")).toHaveValue("");
+  await expect(dialog.getByLabel("Deletion scope")).toContainText("2 investigations");
+  await expect(dialog.getByRole("button", { name: "Permanently delete", exact: true })).toBeDisabled();
+  await dialog.getByLabel("Type DELETE to confirm").fill("DELETE");
+  await dialog.getByRole("button", { name: "Permanently delete", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "Deletion recorded", exact: true })).toBeVisible();
+  expect(writes[1].sha256).not.toBe(writes[0].sha256);
+  expect(writes[1].request_id).not.toBe(writes[0].request_id);
+});
+
+test("data deletion of investigation results clears the selected report and returns to its session", async ({ page }, info) => {
+  const data = fixture();
+  await mockArchive(page, data, { userRoles: ["it_admin", "security_analyst"] });
+  const writes: Record<string, unknown>[] = [];
+  await page.route("**/api/v1/data-deletions**", async route => {
+    if (route.request().url().endsWith("/preview")) {
+      expect(route.request().postDataJSON()).toEqual({ kind: "investigations", ids: [JOB] });
+      return route.fulfill({ json: deletionPlan("investigations", true) });
+    }
+    writes.push(route.request().postDataJSON());
+    data.summary.investigations.items = [];
+    return route.fulfill({ json: { request_id: writes[0].request_id, status: "primary_deleted" } });
+  });
+  await page.goto(PINNED);
+  await page.getByRole("button", { name: "Delete investigation results", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Delete investigation results?", exact: true });
+  await expect(dialog.getByLabel("Deletion scope")).toContainText("2 investigations");
+  await dialog.getByLabel("Type DELETE to confirm").fill("DELETE");
+  await page.screenshot({ path: info.outputPath("investigation-deletion.png") });
+  await dialog.getByRole("button", { name: "Permanently delete", exact: true }).click();
+  await page.getByRole("dialog", { name: "Deletion recorded", exact: true }).getByRole("button", { name: "Done", exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/sessions/${SESSION}$`));
+  await expect(page.getByText("Retained investigation summary", { exact: true })).toHaveCount(0);
+  expect(writes).toHaveLength(1);
+});
+
+test("data deletion is unavailable to analysts without IT Admin and blocks running investigations", async ({ page }) => {
+  const data = fixture(), controls: Controls = { userRoles: ["security_analyst"] };
+  const trace = await mockArchive(page, data, controls);
+  await page.goto(`/user-risk/findings?finding=${FINDING}`);
+  await expect(page.getByRole("dialog", { name: "Finding details" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Delete finding", exact: true })).toHaveCount(0);
+  await page.goto(PINNED);
+  await expect(page.getByRole("region", { name: "Investigation report" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Delete investigation results", exact: true })).toHaveCount(0);
+  controls.userRoles = ["it_admin", "security_analyst"];
+  data.report.state = "running";
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Delete investigation results", exact: true })).toBeDisabled();
+  expect(trace.mutations.filter(item => item.includes("data-deletions"))).toEqual([]);
+});
+
+
+test("data deletion refuses a mismatched scope and can close without a secure request ID", async ({ page }) => {
+  await mockArchive(page, fixture(), { userRoles: ["it_admin", "security_analyst"] });
+  await page.addInitScript(() => Object.defineProperty(crypto, "randomUUID", { value: undefined }));
+  let previews = 0;
+  await page.route("**/api/v1/data-deletions**", route => {
+    expect(route.request().url()).toMatch(/\/preview$/);
+    return route.fulfill({ json: deletionPlan(++previews === 1 ? "investigations" : "findings") });
+  });
+  const dialog = await openFindingDeletion(page);
+  await expect(dialog.getByRole("alert")).toContainText("did not confirm the deletion scope");
+  await expect(dialog.getByLabel("Type DELETE to confirm")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Refresh preview" }).click();
+  await dialog.getByLabel("Type DELETE to confirm").fill("DELETE");
+  await dialog.getByRole("button", { name: "Permanently delete" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("HTTPS");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toBeHidden();
+  expect(previews).toBe(2);
+});
+
+test("data deletion cannot submit when preview is blocked or unavailable", async ({ page }) => {
+  await mockArchive(page, fixture(), { userRoles: ["it_admin", "security_analyst"] });
+  let attempts = 0;
+  await page.route("**/api/v1/data-deletions**", async route => {
+    expect(route.request().url()).toMatch(/\/preview$/);
+    attempts++;
+    return route.fulfill({ status: attempts === 1 ? 409 : 503,
+      json: { error: attempts === 1 ? "A related investigation is still running" : "Deletion is currently unavailable" } });
+  });
+  const dialog = await openFindingDeletion(page);
+  await expect(dialog.getByRole("alert")).toContainText("still running");
+  await expect(dialog.getByRole("button", { name: "Permanently delete", exact: true })).toHaveCount(0);
+  await expect(dialog.getByLabel("Type DELETE to confirm")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Refresh preview", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText("unavailable");
+  await expect(dialog.getByRole("button", { name: "Permanently delete", exact: true })).toHaveCount(0);
+  expect(attempts).toBe(2);
 });

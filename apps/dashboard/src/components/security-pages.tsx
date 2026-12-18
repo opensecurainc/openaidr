@@ -7,6 +7,7 @@ import { useTimeZone } from "@/components/time-zone-context";
 import { useEffect, useId, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
+import { DataDeletion } from "@/components/data-deletion";
 import { FindingSessionLink } from "@/components/session-links";
 import { DetectionPipeline } from "@/components/detection-pipeline";
 import { DetectionRankings } from "@/components/detection-rankings";
@@ -313,6 +314,7 @@ function FindingQueue({ source, investigation }: { source: FindingSource; invest
   }, [investigating]);
   const status = investigation?.status ?? localStatus;
   const severity = investigation?.severity ?? localSeverity;
+  const [deletedIds, setDeletedIds] = useState<string[]>([]);
   const selected = investigation ? investigation.selected : localSelected;
   const setStatus = (value: string) => investigation
     ? investigation.update({ status: value === "all" ? null : value, finding: null }) : setLocalStatus(value);
@@ -339,7 +341,8 @@ function FindingQueue({ source, investigation }: { source: FindingSource; invest
   // The device filter is a sensor id; name it from a matching finding and keep
   // that name when a narrower filter empties the list.
   const sensorId = investigation?.sensorId ?? null;
-  const reportedHost = sensorId ? list.items.find((f) => f.sensor_id === sensorId)?.host.hostname ?? "" : "";
+  const visibleItems = list.items.filter((item) => !deletedIds.includes(item.id));
+  const reportedHost = sensorId ? visibleItems.find((f) => f.sensor_id === sensorId)?.host.hostname ?? "" : "";
   const [knownHost, setKnownHost] = useState<{ id: string; name: string } | null>(null);
   useEffect(() => {
     if (sensorId && reportedHost) setKnownHost({ id: sensorId, name: reportedHost });
@@ -416,12 +419,12 @@ function FindingQueue({ source, investigation }: { source: FindingSource; invest
         )}
         {list.loading && !list.updated ? (
           <LoadingState label={investigation ? "Loading findings…" : incidents ? "Loading incident reports…" : "Loading policy findings…"} />
-        ) : list.items.length ? (
+        ) : visibleItems.length ? (
           <TableLayout
             footer={
               <CollectionFooter
-                count={list.items.length}
-                label={!investigation && incidents ? (list.items.length === 1 ? "incident report" : "incident reports") : "findings"}
+                count={visibleItems.length}
+                label={!investigation && incidents ? (visibleItems.length === 1 ? "incident report" : "incident reports") : "findings"}
                 hasMore={Boolean(list.nextCursor)}
                 busy={list.loadingMore}
                 onLoadMore={list.loadMore}
@@ -439,7 +442,7 @@ function FindingQueue({ source, investigation }: { source: FindingSource; invest
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {list.items.map((f) => (
+                {visibleItems.map((f) => (
                   <TableRow key={f.id}>
                     <TableCell className={incidents ? "min-w-64 max-w-sm whitespace-normal" : "max-w-sm whitespace-normal"}>
                       {!investigation && incidents && findingSessionHref(f) ? <Link
@@ -525,6 +528,8 @@ function FindingQueue({ source, investigation }: { source: FindingSource; invest
                   <p className="mt-2 whitespace-pre-wrap break-words text-muted-foreground">
                     {detail.data.finding.summary || "No summary recorded."}
                   </p>
+                  <div className="mt-3"><DataDeletion key={detail.data.finding.id} kind="findings" id={detail.data.finding.id}
+                    onDeleted={(plan) => { setDeletedIds((ids) => [...ids, ...plan.findings]); setSelected(null); detail.setData(null); list.reload(); }} /></div>
                 </div>
                 <div className="flex flex-wrap gap-2">
                   <Severity value={detail.data.finding.severity} />

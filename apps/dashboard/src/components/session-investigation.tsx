@@ -6,6 +6,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { RefreshCw } from "lucide-react";
 import { useDashboard } from "@/components/dashboard-context";
+import { DataDeletion } from "@/components/data-deletion";
 import { CollectionFooter, EmptyState, ErrorState, LoadingState, PageNotice, PageSection, TableLayout } from "@/components/page-layout";
 import { RecordedState } from "@/components/session-guardrail-actions";
 import { RetainedReadDialog, RetainedSnapshot } from "@/components/session-evidence";
@@ -14,7 +15,7 @@ import { Button } from "@/components/ui/button";
 import { InlineCode } from "@/components/ui/code-block";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import {
-  detectionCategoryLabel, humanize, investigationHref, investigationOutcomeLabel, sessionHref, storedCount, type ArchivePage, type Investigation,
+  detectionCategoryLabel, humanize, investigationHref, investigationOutcomeLabel, investigationUploadLabel, sessionHref, storedCount, type ArchivePage, type Investigation,
   type EvidenceCitation, type InvestigationFinding, type InvestigationRef, type InvestigationReport, type SessionSelection, type SessionSummary,
 } from "@/lib/session";
 import { useResource } from "@/lib/use-resource";
@@ -97,6 +98,26 @@ function AuthorizationAnalysis({ authorization, evidence, sessionId, selection }
   </section>;
 }
 
+export function ExerciseAssessment({ report, sessionId, selection }: { report: InvestigationReport; sessionId: string | null; selection: SessionSelection }) {
+  if (!report.exercise_context) return null;
+  const evidence = report.evidence ?? [];
+  return <section aria-label="Exercise context" className="space-y-2 text-sm">
+      <h4 className="font-semibold">{report.exercise_context.assessment === "expected_test" && report.status === "no_finding" && report.verdict === "true_positive_non_malicious" && !report.gaps.length ? "Expected test"
+        : report.exercise_context.assessment === "unknown" ? "Exercise context unknown" : "Possible test"}</h4>
+      <p className="max-w-4xl whitespace-pre-wrap break-words">{report.exercise_context.rationale}</p>
+      <p className="text-muted-foreground">Advisory assessment. The investigation verdict and any incident findings still apply.</p>
+      {report.exercise_context.scope === "outside_scope" && <p className="font-medium">Activity outside the exercise scope requires review.</p>}
+      {report.exercise_context.missing_evidence.length > 0 && <ul className="list-disc space-y-1 pl-5">
+        {report.exercise_context.missing_evidence.map((item, i) => <li key={i} className="break-words">{item}</li>)}
+      </ul>}
+      <ul className="space-y-1 text-xs">{[...new Set([...report.exercise_context.authorization_evidence_indices,
+        ...report.exercise_context.scope_evidence_indices, ...report.exercise_context.execution_evidence_indices,
+        ...report.exercise_context.counter_evidence_indices])].map((reference) => <li key={reference}>
+          {evidence[reference] ? <EvidenceLink citation={evidence[reference]} sessionId={sessionId} pin={selection} /> : "Evidence reference unavailable"}
+        </li>)}</ul>
+    </section>;
+}
+
 export function ReportNarrative({ report, sessionId, selection }: { report: InvestigationReport; sessionId: string | null; selection: SessionSelection }) {
   const { dateTime } = useTimeZone();
   const outcome = report.outcome ?? (report.status === "finding" ? "actionable_findings" : report.status === "no_finding" ? "no_actionable_findings" : "inconclusive");
@@ -113,6 +134,7 @@ export function ReportNarrative({ report, sessionId, selection }: { report: Inve
         {label === "Not classified" && <p className="text-sm text-muted-foreground">This older report did not distinguish a false alert from correctly detected benign activity.</p>}
       </section>
     </div>
+    <ExerciseAssessment report={report} sessionId={sessionId} selection={selection} />
     <section aria-label="Executive summary" className="space-y-2 text-sm"><h4 className="font-semibold">Executive summary</h4>
       <p className="max-w-4xl whitespace-pre-wrap break-words">{report.summary || "No summary recorded."}</p>
     </section>
@@ -265,7 +287,9 @@ function AttemptHistory({ data, sessionId }: { data: Investigation; sessionId: s
       }, "investigation")}>Attempt {attempt.ordinal}</Link>
         <p className="text-xs text-muted-foreground">{dateTime(attempt.created_at)}</p>
       </TableCell>
-      <TableCell><RecordedState value={attempt.state} /></TableCell>
+      <TableCell><RecordedState value={attempt.state} />
+        {attempt.input_upload && <p className="mt-1 max-w-sm whitespace-normal text-xs text-muted-foreground">{investigationUploadLabel(attempt.input_upload)}</p>}
+      </TableCell>
       <TableCell>{dateTime(attempt.completed_at)}</TableCell>
       <TableCell className="number">{storedCount(attempt.target_item_count)}</TableCell>
     </TableRow>)}</TableBody></Table></TableLayout>
@@ -289,7 +313,12 @@ export function SessionInvestigation({ sessionId, selection }: { sessionId: stri
   const report = data?.report;
   return <div id="investigation" tabIndex={-1} className="scroll-mt-4" data-page-chat-exclude>
     <PageSection title="Investigation report" description="Verdict, impact, and recommended actions for the reviewed activity."
-      action={<Button variant="outline" disabled={resource.loading} onClick={() => void resource.reload()}><RefreshCw aria-hidden="true" />Refresh report</Button>}>
+      action={<div className="flex flex-wrap gap-2">
+        <Button variant="outline" disabled={resource.loading} onClick={() => void resource.reload()}><RefreshCw aria-hidden="true" />Refresh report</Button>
+        {data && !mismatch && !resource.error && <DataDeletion key={data.id} kind="investigations" id={data.id}
+          disabled={resource.loading || ["queued", "running"].includes(data.state)}
+          onDeleted={() => window.location.assign(sessionId ? sessionHref(sessionId) : "/user-risk/findings")} />}
+      </div>}>
       <div className="space-y-4">
         {resource.error && <ErrorState message={`${resource.error} The requested investigation was not replaced.${data ? " Showing the last successful response." : ""}`} onRetry={resource.reload} />}
         {!data && !resource.error && <LoadingState label="Loading retained investigation…" />}
