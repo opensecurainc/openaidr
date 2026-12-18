@@ -340,6 +340,37 @@ async function returnToWindow(page: Page) {
   await expect(page.locator('#retry')).toHaveAttribute('aria-busy', 'false');
 }
 
+for (const maxWindowHeight of [720, 320]) {
+  test(`organization-connected Usage shows local history at ${maxWindowHeight}px`, async ({page}) => {
+    const usage = populatedUsage();
+    await boot(page, {
+      maxWindowHeight,
+      status:{...converged, connection_mode:'organization', workspace_usage_scope:'e'.repeat(64), tenant_name:'Research'},
+      usageByDays:{30:{...usage,source:'local'},1:{...usageTotals(10000),source:'local'}},
+    });
+    await expect(page.getByRole('group',{name:'Usage source',includeHidden:true})).toHaveCount(0);
+    await expect(page.getByText('Reported to workspace',{exact:true})).toHaveCount(0);
+    await expect(page.locator('#usage-cost-label')).toHaveText('Estimated cost (API equivalent)');
+    await expect(page.locator('#usage-cost')).toHaveText('$42.18');
+    await expect(page.locator('#usage-current-label')).toHaveText('Today');
+    await expect(page.locator('#usage-average')).toHaveText('$42.18');
+
+    const app = page.locator('#app');
+    await expect.poll(() => app.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    if (maxWindowHeight === 720) {
+      await expect.poll(() => app.evaluate(el => el.scrollHeight <= el.clientHeight)).toBe(true);
+    } else {
+      expect(await app.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
+      await page.locator('#usage-efforts').scrollIntoViewIfNeeded();
+      await expect(page.locator('#usage-efforts')).toBeInViewport();
+    }
+
+    await page.getByRole('group',{name:'Usage period'}).getByRole('button',{name:'24 hours'}).click();
+    await expect(page.locator('#usage-current-label')).toHaveText('This hour');
+    await expect(page.locator('#usage-cost')).toHaveText('$1.00');
+    expect((await requests(page)).map(request => request.action)).not.toContain('usage.workspace');
+  });
+}
 async function openSensorStatus(page: Page, diagnostics = true) {
   if (await page.locator('#health-card').evaluate(node => node.classList.contains('status-popover')) && !await page.locator('#health-card').isVisible()) {
     await page.locator('#sensor-status').click();
@@ -1942,11 +1973,11 @@ for (const maxWindowHeight of [720,320]) {
     await page.clock.setSystemTime(new Date('2026-10-07T12:02:00Z'));
     await longPeriod.focus();
     await page.keyboard.press('Enter');
-    await expect(page.locator('#usage-range')).toHaveText('Last 30 days');
+    await expect(page.locator('#usage-chart-title')).toHaveText('Daily estimated cost');
     await expect(page.locator('#usage-tokens')).toHaveText('30 k');
     await shortPeriod.focus();
     await page.keyboard.press('Space');
-    await expect(page.locator('#usage-range')).toHaveText('Last 24 hours');
+    await expect(page.locator('#usage-chart-title')).toHaveText('Hourly estimated cost');
     await expect(page.locator('#usage-tokens')).toHaveText('14 k');
     await expect(shortPeriod).toBeFocused();
     await expect(shortPeriod).toBeInViewport({ratio:1});
@@ -2050,7 +2081,7 @@ test('usage refreshes each second while focused, slows on blur, and pauses in th
   expect((await requests(page)).filter(r => r.action === 'usage.summary')).toHaveLength(6);
 });
 
-test('usage waits for slow reads and preserves an unchanged chart and tooltip', async ({page}) => {
+test('usage waits for slow reads and keeps the hovered day through cost updates', async ({page}) => {
   await page.clock.install({time:new Date('2026-10-07T11:59:00Z')});
   await page.clock.pauseAt(new Date('2026-10-07T12:00:00Z'));
   await boot(page, {status:converged,usage:populatedUsage()});
@@ -2077,6 +2108,11 @@ test('usage waits for slow reads and preserves an unchanged chart and tooltip', 
   expect(await bar!.evaluate(node => node.isConnected)).toBe(true);
   await expect(page.locator('#usage-tooltip')).toBeVisible();
   await expect(page.locator('#usage-tooltip')).toContainText('$42.18');
+  await page.evaluate(usage => { (window as unknown as {mock:Mock}).mock.usage = usage; }, usageWithCurrentCost(43));
+  await page.clock.fastForward(1000);
+  await expect(page.locator('#usage-cost')).toHaveText('$43.00');
+  await expect(page.getByRole('tooltip')).toContainText('Estimated cost$43.00');
+  expect(await bar!.evaluate(node => node.isConnected)).toBe(true);
   await bar!.dispose();
   await page.evaluate(() => { (window as unknown as {mock:Mock}).mock.usageError = 'Read failed.'; });
   await page.clock.fastForward(1000);
@@ -2280,7 +2316,7 @@ test('usage caches both periods and refreshes stale charts in the background', a
   for (const days of [30,1,1]) {
     await page.getByRole('button', {name:days === 1 ? '24 hours' : '30 days',exact:true}).click();
     await expect(page.locator('#usage-content')).toBeVisible();
-    await expect(page.locator('#usage-range')).toHaveText(days === 1 ? 'Last 24 hours' : 'Last 30 days');
+    await expect(page.locator('#usage-chart-title')).toHaveText(days === 1 ? 'Hourly estimated cost' : 'Daily estimated cost');
     await expect(page.locator('#usage-tokens')).toHaveText(days === 1 ? '70' : '300');
   }
   expect((await requests(page)).filter(r => r.action === 'usage.summary')).toHaveLength(1);
@@ -2316,7 +2352,7 @@ test('usage shares the initial request when periods change before loading finish
   expect((await requests(page)).filter(r => r.action === 'usage.summary')).toHaveLength(1);
   await page.evaluate(() => (window as unknown as {completeRequest:() => void}).completeRequest());
   await expect(page.locator('#usage-tokens')).toHaveText('70');
-  await expect(page.locator('#usage-range')).toHaveText('Last 24 hours');
+  await expect(page.locator('#usage-chart-title')).toHaveText('Hourly estimated cost');
   await page.getByRole('button', {name:'30 days',exact:true}).click();
   await expect(page.locator('#usage-tokens')).toHaveText('300');
   expect((await requests(page)).filter(r => r.action === 'usage.summary')).toHaveLength(1);
@@ -2439,7 +2475,7 @@ test('legacy usage preserves cached charts and refresh errors across period read
   }
   expect((await requests(page)).filter(r => r.action === 'usage.summary')).toHaveLength(2);
   await page.evaluate(() => (window as unknown as {completeRequest:() => void}).completeRequest());
-  await expect(page.locator('#usage-range')).toHaveText('Last 30 days');
+  await expect(page.locator('#usage-chart-title')).toHaveText('Daily estimated cost');
   await page.getByRole('button', {name:'24 hours',exact:true}).click();
   await expect(page.locator('#usage-tokens')).toHaveText('70');
   expect((await requests(page)).filter(r => r.action === 'usage.summary')).toHaveLength(2);
@@ -2553,7 +2589,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
     await expect(page.locator('#usage-tokens')).toHaveText('312 k');
     await expectControlHierarchy(page);
     await page.getByRole('button', {name:'24 hours',exact:true}).click();
-    await expect(page.locator('#usage-range')).toHaveText('Last 24 hours');
+    await expect(page.locator('#usage-chart-title')).toHaveText('Hourly estimated cost');
     await expectControlHierarchy(page);
     await expect(page.getByRole('button', {name:'24 hours',exact:true})).toHaveAttribute('aria-pressed', 'true');
     await expect(page.getByRole('button', {name:'30 days',exact:true})).toHaveAttribute('aria-pressed', 'false');
@@ -2862,20 +2898,28 @@ test('new coding agents repair hooks without native telemetry setup', async ({pa
 
 for (const maxWindowHeight of [720,320]) {
   test(`connection grace expires and recovers with a ${maxWindowHeight}px work area`, async ({page}, testInfo) => {
-    await page.clock.install({time:new Date('2026-10-08T12:03:00Z')});
+    await page.clock.install({time:new Date('2026-10-08T12:00:00Z')});
     const error = 'The read operation timed out';
     const status = {...converged,heartbeat:{last_success_at:'2026-10-08T12:00:00Z',error},activity:{queue_depth:113,last_error:error},telemetry:{...converged.telemetry,received:309123,forwarded:309118,queue_depth:1,last_error:error}};
     const counts = {tokens:33670000,calls:100,priced_calls:100,cost_usd:51.50};
-    await boot(page, {status,maxWindowHeight,usage:{summary:counts,pending_exports:0,source:'local',history_incomplete:true,by_model:[{name:'gpt-6-astra',...counts}],by_reasoning_effort:[{name:'high',...counts}],
+    const updateStatus = {state:'downloading',latest:'0.2.0',downloaded_bytes:25,total_bytes:100};
+    await boot(page, {status,maxWindowHeight,alerts:[],alertsError:error,updateStatus,usage:{summary:counts,pending_exports:0,source:'local',history_incomplete:true,by_model:[{name:'gpt-6-astra',...counts}],by_reasoning_effort:[{name:'high',...counts}],
       series:Array.from({length:30},(_,i) => ({...counts,tokens:i === 29 ? counts.tokens : 0,date:new Date(Date.UTC(2026,8,9+i)).toISOString().slice(0,10)}))}});
     const trigger = page.locator('#sensor-status');
     const panel = page.locator('#health-card');
-    await expect(trigger).toHaveAccessibleName('Sensor status: Connected (3 mins ago)');
+    await expect(page.locator('#open-alerts')).toBeVisible();
+    await expect(page.locator('#update-notice')).toHaveText('Downloading update 25%');
+    await expect(page.locator('#update-notice')).toBeInViewport({ratio:1});
+    await expect(trigger).toHaveAccessibleName('Sensor status: Connected (just now)');
+    await expectHeaderRow(page);
+    await expect(page.locator('#status-label')).toHaveText('Connected');
     await expect(trigger.locator('.status-icon')).toHaveCSS('background-color','rgb(60, 114, 61)');
     await expect(trigger).toBeInViewport({ratio:1});
     await openSensorStatus(page, false);
-    await expect(page.locator('#server-state')).toHaveText('Connected (3 mins ago)');
-    await expect(page.locator('#health-description')).toHaveText('Last connected 3 mins ago. Retrying automatically.');
+    await expect(panel).toBeInViewport({ratio:1});
+    expect(await panel.evaluate(node => node.getBoundingClientRect().right)).toBeCloseTo(page.viewportSize()!.width - 12, 1);
+    await expect(page.locator('#server-state')).toHaveText('Connected (just now)');
+    await expect(page.locator('#health-description')).toHaveText('Last connected just now. Retrying automatically.');
     await expect(page.locator('#health-description')).not.toHaveAttribute('title');
     await expect(page.locator('#health-error')).toHaveText(`Organization connection, Activity upload, Telemetry upload: ${error}`);
     await expect(page.locator('#activity-queued')).toHaveText('113');
@@ -2893,25 +2937,34 @@ for (const maxWindowHeight of [720,320]) {
       await expect(page.locator('#close-status')).toBeInViewport({ratio:1});
     }
     await page.screenshot({path:testInfo.outputPath('connection-grace.png')});
-    await page.clock.fastForward(60000);
-    await expect(page.locator('#status-label')).toHaveText('Connected (4 mins ago)');
+    await page.clock.fastForward(4 * 60000);
+    await expect(page.locator('#server-state')).toHaveText('Connected (4 mins ago)');
     await page.clock.fastForward(10 * 60000 + 45000);
-    await expect(page.locator('#status-label')).toHaveText('Connected (14 mins ago)');
+    await expect(page.locator('#server-state')).toHaveText('Connected (14 mins ago)');
     await page.clock.fastForward(15000);
     await expect(page.locator('#status-label')).toHaveText('Connection lost');
+    await expectHeaderRow(page);
     await expect(trigger.locator('.status-icon')).toHaveCSS('background-color','rgb(150, 77, 9)');
     await expect(page.locator('#server-state')).toHaveText('Unreachable');
     await page.locator('#retry').focus();
     await expect(page.locator('#retry')).toBeInViewport({ratio:1});
     await page.screenshot({path:testInfo.outputPath('connection-grace-expired.png')});
     await page.evaluate(() => {
-      const status = (window as unknown as {mock:Mock}).mock.status;
+      const mock = (window as unknown as {mock:Mock}).mock;
+      mock.alertsError = '';
+      const status = mock.status;
       status.heartbeat = {last_success_at:new Date().toISOString(),error:''};
       status.activity = {queue_depth:0,last_error:''};
       status.telemetry = {...status.telemetry as object,forwarded:309123,queue_depth:0,last_error:''};
     });
-    await page.clock.fastForward(15000);
+    await page.clock.fastForward(60000);
     await expect(page.locator('#status-label')).toHaveText('Connected');
+    await expect(page.locator('#open-alerts')).toBeHidden();
+    await expect.poll(() => panel.evaluate(node => {
+      const card = node.getBoundingClientRect();
+      const button = document.getElementById('sensor-status')!.getBoundingClientRect();
+      return [Math.round(card.right - button.right), Math.round(card.top - button.bottom)];
+    })).toEqual([0, 8]);
     await expect(page.locator('#server-state')).toHaveText('Connected');
     await expect(page.locator('#health-error')).toBeHidden();
     await expect(page.locator('#activity-queued')).toHaveText('0');
@@ -2929,13 +2982,14 @@ for (const channel of ['activity','telemetry']) {
     const error = '[Errno 61] Connection refused';
     const status = {...converged,heartbeat:{last_success_at:'2026-10-08T12:00:00Z',error:''},[channel]:{...(channel === 'telemetry' ? converged.telemetry : {}),queue_depth:1,last_error:error}};
     await boot(page,{status});
-    await expect(page.locator('#status-label')).toHaveText('Connected (just now)');
+    const trigger = page.locator('#sensor-status');
+    await expect(trigger).toHaveAccessibleName('Sensor status: Connected (just now)');
     for (let minute = 1; minute <= 15; minute++) {
       await page.evaluate(() => {
         (window as unknown as {mock:Mock}).mock.status.heartbeat = {last_success_at:new Date(Date.now() + 60000).toISOString(),error:''};
       });
       await page.clock.fastForward(60000);
-      await expect(page.locator('#status-label')).toHaveText(minute < 15 ? 'Connected (just now)' : 'Connection lost');
+      await expect(trigger).toHaveAccessibleName(`Sensor status: ${minute < 15 ? 'Connected (just now)' : 'Connection lost'}`);
     }
     await expect(page.locator('#sensor-status')).toHaveClass(/warning/);
     await openSensorStatus(page);
@@ -2953,7 +3007,7 @@ for (const channel of ['activity','telemetry']) {
       mock.status = {...mock.status,sensor_id:'sensor-2'};
     });
     await returnToWindow(page);
-    await expect(page.locator('#status-label')).toHaveText('Connected (just now)');
+    await expect(trigger).toHaveAccessibleName('Sensor status: Connected (just now)');
     await page.evaluate(channel => {
       const status = (window as unknown as {mock:Mock}).mock.status;
       status[channel] = {...status[channel] as object,last_error:'',queue_depth:0};
@@ -2967,7 +3021,7 @@ for (const channel of ['activity','telemetry']) {
       status[channel] = {...status[channel] as object,last_error:error,queue_depth:1};
     },{channel,error});
     await returnToWindow(page);
-    await expect(page.locator('#status-label')).toHaveText('Connected (just now)');
+    await expect(trigger).toHaveAccessibleName('Sensor status: Connected (just now)');
   });
 }
 
@@ -2996,7 +3050,7 @@ test('connection grace requires recent contact and preserves other failures', as
     await test.step(example.name,async () => {
       await page.evaluate(status => { (window as unknown as {mock:Mock}).mock.status = status; },{...status,...example.fields});
       await returnToWindow(page);
-      await expect(page.locator('#status-label')).toHaveText(example.label);
+      await expect(page.locator('#sensor-status')).toHaveAccessibleName(`Sensor status: ${example.label}`);
       if (!example.label.startsWith('Connected')) await expect(page.locator('#sensor-status')).not.toHaveClass(/online/);
     });
   }
@@ -3018,9 +3072,9 @@ for (const maxWindowHeight of [720,320]) {
     await boot(page, {status:converged,maxWindowHeight,usage});
     for (const days of [30,1,30]) {
       await page.getByRole('button', {name:days === 1 ? '24 hours' : '30 days',exact:true}).click();
-      await expect(page.locator('#usage-range')).toHaveText(days === 1 ? 'Last 24 hours' : 'Last 30 days');
+      await expect(page.locator('#usage-chart-title')).toHaveText(days === 1 ? 'Hourly estimated cost' : 'Daily estimated cost');
       await expect(page.locator('#usage-models .usage-row > div:first-child')).toHaveText([
-        'gpt-6-astra$40.00','claude-opus-5-5$10.00','gpt-6.1-sol$10.00','free-model$0.00','unpriced-modelN/A',
+        'gpt-6-astra$40.00','claude-opus-5-5$10.00','gpt-6.1-sol$10.00','free-model$0.00','unpriced-model1M tokens · Cost unavailable',
       ]);
       await expect(page.locator('#usage-efforts .usage-row > div:first-child')).toHaveText([
         'Extra high$40.00','Low$10.00','Medium$10.00','None$0.00','UnknownN/A',
@@ -3239,7 +3293,7 @@ test('populated usage fits the window after setup and when changing periods', as
   await page.keyboard.press('Escape');
   await page.getByRole('button', {name:'24 hours',exact:true}).click();
   await expect(page.locator('#usage-chart').getByRole('img')).toHaveCount(25);
-  await expect(page.locator('#usage-range')).toHaveText('Last 24 hours');
+  await expect(page.locator('#usage-chart-title')).toHaveText('Hourly estimated cost');
   await expect(page.locator('#usage-axis span')).toHaveCount(5);
   await expect(page.locator('#usage-average')).toHaveText('$79.84');
   await expect(page.getByRole('button', {name:'24 hours',exact:true})).toHaveAttribute('aria-pressed','true');
@@ -3283,7 +3337,7 @@ for (const maxWindowHeight of [720,320]) {
       await expect(page.locator('#usage-content')).toBeVisible();
       await expect(page.locator('#usage-chart')).toBeVisible();
       await expect(page.locator('#usage-chart-title')).toHaveText(days === 1 ? 'Hourly estimated cost' : 'Daily estimated cost');
-      await expect(page.locator('#usage-range')).toHaveText(days === 1 ? 'Last 24 hours' : 'Last 30 days');
+      await expect(page.locator('#usage-chart-title')).toHaveText(days === 1 ? 'Hourly estimated cost' : 'Daily estimated cost');
       await expect(page.locator('#usage-axis span')).toHaveCount(days === 1 ? 5 : 2);
       await expect(page.locator('#usage-tokens')).toHaveText('0 in (N/A cached) / 0 out');
       for (const metric of ['cost','average','peak','current']) await expect(page.locator(`#usage-${metric}`)).toHaveText('$0.00');
@@ -3401,9 +3455,10 @@ for (const maxWindowHeight of [720,320]) {
       await expect(page.getByRole('heading',{name:'Models',exact:true})).toBeVisible();
       await expect(page.locator('#usage-legend')).toHaveText('CodexUnattributedClaude CodeClaude Cowork');
       await expect(page.locator('#usage-coverage')).toHaveText('Cost covers 20 of 22 calls.');
-      await expect(page.locator('#usage-detail-text')).toContainText('Unattributed usage has no recorded app identity.');
+      await expect(page.getByRole('button',{name:'Cost estimate information',exact:true}))
+        .toHaveAccessibleDescription(/2 unpriced calls excluded\. Unattributed usage has no recorded app identity\./);
       await expect(page.locator('#usage-models .usage-row>div:first-child')).toHaveText([
-        'gpt-6-luna$100.00','gpt-6-astra$60.00','legacy-model$30.00','gpt-6.1-sol$25.00','claude-opus-5-5$5.00','legacy-model-with-a-long-name-that-must-stay-readableN/A',
+        'gpt-6-luna$100.00','gpt-6-astra$60.00','legacy-model$30.00','gpt-6.1-sol$25.00','claude-opus-5-5$5.00','legacy-model-with-a-long-name-that-must-stay-readable1K tokens · Cost unavailable',
       ]);
       await expect(page.locator('#usage-efforts .usage-row>div:first-child')).toHaveText(['Low$135.00','High$40.00','Extra high$40.00','Medium$5.00','UnknownN/A']);
       const app = page.locator('#app');
@@ -3415,6 +3470,43 @@ for (const maxWindowHeight of [720,320]) {
         await page.screenshot({path:testInfo.outputPath('app-model-usage.png')});
       }
       const day = page.locator('.usage-day').last();
+      // Tokens exclude cached input: each fixture call has 100 uncached input and 100 output tokens.
+      const metric = page.getByRole('group',{name:'Chart metric',exact:true});
+      await expect(metric.getByRole('button',{name:'Cost',exact:true})).toHaveAttribute('aria-pressed','true');
+      await metric.getByRole('button',{name:'Tokens',exact:true}).click();
+      await expect(page.locator('#usage-chart-title')).toHaveText('Daily uncached tokens');
+      await expect(page.locator('#usage-cost')).toHaveText('$220.00');
+      await expect(page.locator('#usage-panel .usage-metrics')).toHaveText('Daily average157Peak · Oct 73.8 kToday3.8 k');
+      await expect(page.locator('#usage-legend')).toHaveText('CodexClaude CodeUnattributedClaude Cowork');
+      await expect(page.locator('.usage-metric-label')).toHaveText(['Uncached tokens','Uncached tokens']);
+      await expect(page.locator('#usage-models .usage-row>div:first-child')).toHaveText([
+        'gpt-6-astra2.4 k','gpt-6.1-sol1 k','gpt-6-luna400','claude-opus-5-5200','legacy-model200','legacy-model-with-a-long-name-that-must-stay-readable200',
+      ]);
+      await expect(page.locator('#usage-efforts .usage-row>div:first-child')).toHaveText(['Low1.6 k','Extra high1.4 k','High800','Unknown400','Medium200']);
+      expect(await page.locator('#usage-models .usage-track>div').evaluateAll(nodes => nodes.map(node => Math.round(parseFloat((node as HTMLElement).style.width) * 24)))).toEqual(
+        [2400,1000,400,200,200,200]);
+      const tokenHeights = await day.locator('.usage-stack>span').evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().height));
+      expect(tokenHeights[0]/tokenHeights.reduce((a,b) => a+b,0)).toBeCloseTo(2800/3800,2);
+      await day.focus();
+      await expect(page.getByRole('tooltip')).toContainText('Uncached tokens3.8 k');
+      await expect(page.getByRole('tooltip').locator('.usage-app-heading')).toHaveText(['Codex2.8 k','Claude Code600','Claude Cowork200','Unattributed200']);
+      await expect(page.getByRole('tooltip')).not.toContainText('unpriced');
+      await page.keyboard.press('Escape');
+      expect(await app.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+      const titleBox = (await page.locator('#usage-chart-title').boundingBox())!, metricBox = (await metric.boundingBox())!;
+      expect(metricBox.x).toBeGreaterThan(titleBox.x + titleBox.width);
+      expect(metricBox.x + metricBox.width).toBeLessThanOrEqual((await page.locator('#usage-chart').boundingBox())!.x + (await page.locator('#usage-chart').boundingBox())!.width);
+      if (maxWindowHeight === 720) {
+        await expect.poll(() => app.evaluate(node => node.scrollHeight <= node.clientHeight)).toBe(true);
+        await page.screenshot({path:testInfo.outputPath('app-model-usage-tokens.png')});
+      }
+      // The choice persists across launches; cost remains the default.
+      expect(await page.evaluate(() => localStorage.getItem('openaidr.usage.metric'))).toBe('tokens');
+      await metric.getByRole('button',{name:'Cost',exact:true}).click();
+      await expect(page.locator('#usage-chart-title')).toHaveText('Daily estimated cost');
+      await expect(page.locator('#usage-current')).toHaveText('$90.00');
+      await expect(page.locator('.usage-metric-label')).toHaveText(['Est. cost','Est. cost']);
+      await expect(page.locator('#usage-legend')).toHaveText('CodexUnattributedClaude CodeClaude Cowork');
       await day.focus();
       const tooltip = page.getByRole('tooltip');
       await expect(day).toHaveAttribute('aria-describedby','usage-tooltip');
@@ -3422,7 +3514,7 @@ for (const maxWindowHeight of [720,320]) {
       await expect(tooltip.locator('.usage-app-heading')).toHaveText(['Codex$75.00','Claude Code$10.00','Claude Cowork$5.00','UnattributedN/A']);
       await expect(tooltip.locator('.usage-app-detail')).toHaveText([
         'gpt-6-astra$50.00','gpt-6.1-sol$25.00',
-        'gpt-6-astra$10.00','claude-opus-5-5$5.00','legacy-model-with-a-long-name-that-must-stay-readableN/A',
+        'gpt-6-astra$10.00','claude-opus-5-5$5.00','legacy-model-with-a-long-name-that-must-stay-readable1K tokens · Cost unavailable',
       ]);
       await expect(tooltip).not.toContainText('Extra high');
       await expect(tooltip.getByText('2 unpriced calls excluded.',{exact:true})).toHaveCount(1);
@@ -3445,10 +3537,14 @@ for (const maxWindowHeight of [720,320]) {
       await tooltip.evaluate(node => { node.scrollTop = node.scrollHeight; });
       await expect(tooltip.locator('p').last()).toBeInViewport({ratio:1});
       const tooltipScroll = await tooltip.evaluate(node => node.scrollTop);
+      today[0].cost_usd = 41;
+      Object.assign(series.at(-1)!, sum(today));
+      await page.evaluate(data => { (window as unknown as {mock:Mock}).mock.usageByDays![30] = data; }, usage(30));
       await page.clock.fastForward(61000);
+      await expect(tooltip).toContainText('Estimated cost$91.00');
       await expect(tooltip).toBeFocused();
       expect(await tooltip.evaluate(node => node.scrollTop)).toBe(tooltipScroll);
-      await expect(tooltip.locator('.usage-app-heading')).toHaveText(['Codex$75.00','Claude Code$10.00','Claude Cowork$5.00','UnattributedN/A']);
+      await expect(tooltip.locator('.usage-app-heading')).toHaveText(['Codex$76.00','Claude Code$10.00','Claude Cowork$5.00','UnattributedN/A']);
       await page.screenshot({path:testInfo.outputPath('app-model-tooltip.png')});
       await page.keyboard.press('Escape');
       await expect(tooltip).toBeHidden();
@@ -3456,7 +3552,7 @@ for (const maxWindowHeight of [720,320]) {
       await expect(page.locator('#usage-cost')).toHaveText('$120.00');
       await expect(page.locator('.usage-day')).toHaveCount(25);
       await expect(page.locator('#usage-models .usage-row>div:first-child')).toHaveText([
-        'gpt-6-astra$60.00','legacy-model$30.00','gpt-6.1-sol$25.00','claude-opus-5-5$5.00','legacy-model-with-a-long-name-that-must-stay-readableN/A',
+        'gpt-6-astra$60.00','legacy-model$30.00','gpt-6.1-sol$25.00','claude-opus-5-5$5.00','legacy-model-with-a-long-name-that-must-stay-readable1K tokens · Cost unavailable',
       ]);
       await day.hover();
       const dayBox = (await day.boundingBox())!;
@@ -3594,8 +3690,8 @@ test.describe('usage history', () => {
   }
 });
 
-for (const maxWindowHeight of [720,320]) {
-  test(`shows history recovery results and incomplete sources in a ${maxWindowHeight}px work area`, async ({page}, testInfo) => {
+for (const maxWindowHeight of [720,320,160]) {
+  test(`shows pricing and history recovery in the cost tooltip at ${maxWindowHeight}px`, async ({page}, testInfo) => {
     await page.clock.install({time:new Date('2026-10-07T12:30:00Z')});
     const counts = {tokens:9000000,cached_input_tokens:8000000,uncached_input_tokens:800000,output_tokens:200000,
       calls:1240,priced_calls:1240,estimated_calls:250,cost_usd:48.62};
@@ -3609,42 +3705,63 @@ for (const maxWindowHeight of [720,320]) {
       by_model:['gpt-6-astra','gpt-6.1-sol','claude-fable-5-1','claude-opus-5-5'].map((name,index) => ({name,...share(4,costs[index]!)})),
       by_reasoning_effort:['high','low','medium','xhigh'].map((name,index) => ({name,...share(4,costs[index]!)}))}});
     const app = page.locator('#app');
-    const coverage = page.locator('#usage-detail-text');
-    const toggle = page.locator('#usage-details summary');
-    await expect(page.locator('#usage-coverage')).toHaveText('250 calls estimated at current rates.');
-    await expect(coverage).toBeHidden();
+    const info = page.getByRole('button',{name:'Cost estimate information',exact:true});
+    const note = page.locator('#usage-history-note');
+    const coverage = page.locator('#usage-coverage');
+    await expect(coverage).toHaveText('250 calls estimated from cached rates.');
+    await expect(page.getByText('Usage details',{exact:true})).toHaveCount(0);
+    await expect(note).toBeHidden();
+    const card = page.getByRole('region',{name:'Usage trend',exact:true});
+    expect(await card.evaluate(node => node.getBoundingClientRect().bottom
+      - node.querySelector('#usage-coverage')!.getBoundingClientRect().bottom)).toBeLessThanOrEqual(11);
     expect(await app.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
     if (maxWindowHeight === 720) await expectFitsWindow(page);
-    await page.screenshot({path:testInfo.outputPath(`usage-estimates-${maxWindowHeight}.png`),animations:'disabled'});
-    await toggle.focus();
+    await info.focus();
+    await expect(note).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(note).toBeHidden();
+    await expect(info).toBeFocused();
     await page.keyboard.press('Enter');
-    await expect(coverage).toBeVisible();
-    await expect(coverage).toContainText('Missing service tiers use standard pricing.');
-    await expect(coverage).toContainText('History recovery: 124 additional calls in the last 30 days.');
-    await expect(coverage).toContainText('Last checked');
-    await expect(coverage).toContainText('Some history sources could not be read.');
-    await expect(coverage).toContainText('Some history could not be matched safely to existing usage.');
-    await expect(coverage).toContainText('Some history records could not be recovered.');
-    await expect(coverage).toContainText('Some older history could not be updated.');
-    await expect(coverage).toContainText('Waiting for history files to finish writing.');
-    expect(await app.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
-    if (maxWindowHeight === 320) {
-      await coverage.scrollIntoViewIfNeeded();
-      await expect(coverage).toBeInViewport({ratio:1});
-      await app.evaluate(node => { node.scrollTop = node.scrollHeight; });
-      for (const name of ['Settings','Uninstall','Check updates','About'])
-        await expect(page.getByRole('button',{name,exact:true})).toBeInViewport({ratio:1});
+    await expect(note).toBeVisible();
+    await expect(info).toHaveAccessibleDescription(/Historical cost may be incomplete\. Cached model rates/);
+    await expect(note).toContainText('Older pricing caches may assume standard service.');
+    await expect(note).toContainText('History recovery: 124 additional calls in the last 30 days.');
+    await expect(note).toContainText('Last checked');
+    await expect(note).toContainText('Some history sources could not be read.');
+    await expect(note).toContainText('Some history could not be matched safely to existing usage.');
+    await expect(note).toContainText('Some history records could not be recovered.');
+    await expect(note).toContainText('Some older history could not be updated.');
+    await expect(note).toContainText('Waiting for history files to finish writing.');
+    if (maxWindowHeight === 160) {
+      await note.scrollIntoViewIfNeeded();
+      expect(await app.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
     }
-    await page.screenshot({path:testInfo.outputPath(`history-recovery-${maxWindowHeight}.png`),animations:'disabled'});
+    await expect(note).toBeInViewport({ratio:1});
+    const costBox = (await page.locator('#usage-cost').boundingBox())!;
+    expect((await note.boundingBox())!.y).toBeGreaterThanOrEqual(costBox.y + costBox.height);
+    await page.screenshot({path:testInfo.outputPath(`usage-estimates-${maxWindowHeight}.png`),animations:'disabled'});
+    await page.keyboard.press('Escape');
+    await expect(note).toBeHidden();
+    await info.click();
+    await expect(note).toBeVisible();
+    expect(await app.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
     await page.evaluate(() => {
       const data = (window as unknown as {mock:Mock}).mock.usage!;
       data.history_recovery = {...data.history_recovery as Record<string,unknown>,recovered_calls:125,
         blocked_files:0,inaccessible_sources:0,inaccessible_files:0,invalid_records:0,unsupported_records:0,pending_files:0,unreconciled_records:0};
     });
     await page.clock.fastForward(1000);
-    await expect(coverage).toContainText('History recovery: 125 additional calls');
-    await expect(coverage).not.toContainText('could not');
-    await expect(coverage).not.toContainText('Waiting');
+    await expect(note).toBeVisible();
+    await expect(note).toContainText('History recovery: 125 additional calls');
+    await expect(note).not.toContainText('could not');
+    await expect(note).not.toContainText('Waiting');
+    if (maxWindowHeight < 720) {
+      await page.keyboard.press('Escape');
+      expect(await app.evaluate(node => node.scrollHeight > node.clientHeight)).toBe(true);
+      await app.evaluate(node => { node.scrollTop = node.scrollHeight; });
+      for (const name of ['Settings','Uninstall','Check updates','About'])
+        await expect(page.getByRole('button',{name,exact:true})).toBeInViewport({ratio:1});
+    }
   });
 }
 
@@ -3679,7 +3796,7 @@ for (const timezoneId of ['America/Los_Angeles', 'Asia/Kathmandu']) {
         await expect(page.getByRole('button',{name:'14 days',exact:true})).toHaveCount(0);
         await expect(page.getByRole('heading',{name:'Hourly estimated cost',exact:true})).toBeVisible();
         await expect(page.getByRole('group',{name:'Hourly estimated cost in USD',exact:true})).toBeVisible();
-        await expect(page.locator('#usage-range')).toHaveText('Last 24 hours');
+        await expect(page.locator('#usage-chart-title')).toHaveText('Hourly estimated cost');
         await expect(page.locator('#usage-tokens')).toHaveText('288 k in (75% cached) / 72 k out');
         await expect(page.locator('#usage-cost')).toHaveText('$72.00');
         await expect(page.locator('#usage-average-label')).toHaveText('Hourly average');
@@ -3698,12 +3815,19 @@ for (const timezoneId of ['America/Los_Angeles', 'Asia/Kathmandu']) {
         const peakBox = (await peak.boundingBox())!;
         const lineBox = (await page.locator('#usage-average-line').boundingBox())!;
         await peak.hover({position:{x:peakBox.width / 2,y:lineBox.y - peakBox.y}});
-        await expect(page.getByRole('tooltip')).toContainText('Estimated cost$60.00');
-        await peak.focus();
         const tooltip = page.getByRole('tooltip');
         await expect(tooltip).toContainText('Estimated cost$60.00');
+        await tooltip.hover();
+        const updatedSeries = series.map((day,i) => i === 10 ? {...day,...counts(64),breakdown:breakdown(64)} : day);
+        await page.evaluate(usage => { (window as unknown as {mock:Mock}).mock.usageByDays![1] = usage; }, {...data(76),series:updatedSeries});
+        await page.clock.fastForward(1000);
+        await expect(page.locator('#usage-cost')).toHaveText('$76.00');
+        await expect(tooltip).toContainText('Estimated cost$64.00');
+        await expect(tooltip.locator('.usage-app-detail')).toHaveText(['gpt-6-astra$48.00','claude-opus-5-5$16.00']);
+        await expect(peak).not.toBeFocused();
+        await peak.focus();
         await expect(tooltip.locator('strong')).toContainText(timezoneId === 'Asia/Kathmandu' ? /Oct 7.*4:00 AM/ : /Oct 6.*3:00 PM/);
-        await expect(tooltip.locator('.usage-app-heading')).toHaveText(['Codex$45.00','Claude Code$15.00']);
+        await expect(tooltip.locator('.usage-app-heading')).toHaveText(['Codex$48.00','Claude Code$16.00']);
         await expect(tooltip).toBeInViewport({ratio:1});
         await page.clock.fastForward(61000);
         await expect(peak).toBeFocused();
@@ -4040,20 +4164,27 @@ for (const cost of [null, 0, 12]) {
   });
 }
 
-for (const [application, label] of [['copilot', 'GitHub Copilot'], ['cursor', 'Cursor'], ['hermes', 'Hermes Agent'], ['opencode', 'OpenCode']]) {
+for (const [application, label] of [['copilot', 'GitHub Copilot'], ['cursor', 'Cursor'], ['hermes', 'Hermes Agent'], ['opencode', 'OpenCode'], ['antigravity', 'Antigravity CLI']]) {
   for (const maxWindowHeight of [720, 320]) {
     test(`native ${application} usage keeps unknown costs at ${maxWindowHeight}px`, async ({page}) => {
       await page.clock.install({time:new Date('2026-10-07T12:00:00Z')});
-      const counts = {tokens:120,calls:1,priced_calls:0,cost_usd:null,
+      const summary = {tokens:120,calls:2,priced_calls:0,cost_usd:null,
         cached_input_tokens:60,uncached_input_tokens:40,output_tokens:20};
-      const breakdown = [{application,model:'reported-model',reasoning_effort:'unknown',...counts}];
+      const models = application === 'antigravity' ? ['gemini-4-carbon-medium','gemini-4-neon-high'] : ['first-model','second-model'];
+      const request = {application,reasoning_effort:'unknown',calls:1,priced_calls:0,cost_usd:null};
+      const breakdown = [
+        {...request,model:models[0],tokens:80,cached_input_tokens:40,uncached_input_tokens:30,output_tokens:10},
+        {...request,model:models[1],tokens:40,cached_input_tokens:20,uncached_input_tokens:10,output_tokens:10},
+      ];
       const empty = {tokens:0,calls:0,priced_calls:0,cost_usd:null};
-      const series = Array.from({length:30},(_,i) => ({date:new Date(Date.UTC(2026,8,8+i)).toISOString().slice(0,10),
-        ...(i === 29 ? counts : empty),breakdown:i === 29 ? breakdown : []}));
+      const series = Array.from({length:30},(_,i) => {
+        const row = breakdown[i-28];
+        return {date:new Date(Date.UTC(2026,8,8+i)).toISOString().slice(0,10),...(row ?? empty),breakdown:row ? [row] : []};
+      });
       const status = {...converged,telemetry:{...converged.telemetry,claude_available:false},
         hooks:{[application]:{available:true,installed:true,current:true}}};
-      await boot(page,{status,maxWindowHeight,usage:{summary:counts,series,breakdown,pending_exports:0,
-        by_model:[{name:'reported-model',...counts}],by_reasoning_effort:[{name:'unknown',...counts}]}});
+      await boot(page,{status,maxWindowHeight,usage:{summary,series,breakdown,pending_exports:0,
+        by_model:breakdown.map(row => ({name:row.model,...row})),by_reasoning_effort:[{name:'unknown',...summary}]}});
       if (application === 'hermes') {
         const tools = page.getByRole('group',{name:'Coding tools detected on this device'});
         await expect(tools.getByRole('img')).toHaveCount(1);
@@ -4063,10 +4194,16 @@ for (const [application, label] of [['copilot', 'GitHub Copilot'], ['cursor', 'C
       }
       await expect(page.locator('#usage-cost')).toHaveText('N/A');
       await expect(page.locator('#usage-legend')).toHaveText(label);
+      await page.getByRole('button',{name:'24 hours',exact:true}).click();
+      const labels = breakdown.map(row => `${row.model}${row.tokens} tokens · Cost unavailable`);
+      await expect(page.locator('#usage-models .usage-row')).toHaveText(labels);
       await expect(page.locator('#usage-tokens')).toHaveAttribute('title',
         '100 input tokens (60 cached), 20 output tokens. Cache rate is cached input divided by total input.');
-      await page.locator('.usage-day').last().focus();
-      await expect(page.getByRole('tooltip').locator('.usage-app-heading')).toHaveText(`${label}N/A`);
+      for (const [i,modelLabel] of labels.entries()) {
+        await page.locator('.usage-day').nth(23+i).focus();
+        await expect(page.getByRole('tooltip').locator('.usage-app-heading')).toHaveText(`${label}N/A`);
+        await expect(page.getByRole('tooltip').locator('.usage-app-detail')).toHaveText(modelLabel);
+      }
       await expect(page.getByRole('tooltip')).toContainText('1 unpriced call excluded.');
       await expect(page.getByRole('tooltip')).toBeInViewport({ratio:1});
       await page.keyboard.press('Escape');
@@ -4766,6 +4903,19 @@ test('dashboard links follow the connected server and handle missing addresses a
   expect((await requests(page)).filter(request => request.action === 'desktop.dashboard')).toHaveLength(opened);
 });
 
+async function expectHeaderRow(page: Page) {
+  const controls = page.locator('header :is(.brand, #page-navigation, #open-alerts, #sensor-status)');
+  await expect.poll(() => controls.evaluateAll(nodes => {
+    const label = document.getElementById('status-label')!;
+    const bounds = nodes.map(node => node.getBoundingClientRect());
+    return label.scrollWidth <= label.clientWidth && bounds.length === 4
+      && bounds.every(({left, right, top, bottom, height}, index) =>
+      height > 0 && top >= 0 && bottom <= innerHeight && right <= innerWidth
+      && left >= (bounds[index - 1]?.right ?? 0)
+      && Math.abs((top + bottom) - (bounds[0].top + bounds[0].bottom)) <= 2);
+  })).toBe(true);
+}
+
 async function expectFitsWindow(page: Page) {
   // #app scrolls independently of the document, so document bounds alone miss overflow.
   await expect.poll(() => page.locator('#app').evaluate(node => ({
@@ -5360,6 +5510,10 @@ test('pending requests show progress and the compact controls work with the keyb
   await page.keyboard.press('Tab');
   await expect(page.getByRole('button', {name:'Cost estimate information',exact:true})).toBeFocused();
   await expect(page.locator('#usage-history-note')).toBeVisible();
+  for (const name of ['Cost','Tokens']) {
+    await page.keyboard.press('Tab');
+    await expect(page.getByRole('group',{name:'Chart metric',exact:true}).getByRole('button',{name,exact:true})).toBeFocused();
+  }
   const days = page.locator('#usage-chart').getByRole('img');
   await expect(days).toHaveCount(30);
   for (const day of await days.all()) {
@@ -6726,6 +6880,7 @@ for (const maxWindowHeight of [720,320]) for (const colorScheme of ['light','dar
     const app = page.locator('#app');
     await expect(trigger).toBeFocused();
     await expect(trigger).toHaveText('Alerts (3)');
+    await expectHeaderRow(page);
     await expect(trigger).toHaveCSS('background-color', 'rgb(135, 36, 32)');
     await expect(trigger).toHaveCSS('color', 'rgb(255, 255, 255)');
     await trigger.hover();

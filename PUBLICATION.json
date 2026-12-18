@@ -463,6 +463,26 @@
         "tests/test_desktop_usage.py",
         "tests/test_usage_recovery_import.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "9f7c124de42d02463d68295b235318844e03ada0",
+      "source_base_commit": "2825943b22a8fabd03acbb6f78cd3be44a285314",
+      "target_base_commit": "ba6bd1595cc43ecb4d0c171fb9ba637b5473d544",
+      "paths": [
+        "apps/desktop/CHANGELOG.md",
+        "apps/desktop/README.md",
+        "apps/desktop/docs/usage-chart-metric/cost-light.png",
+        "apps/desktop/docs/usage-chart-metric/tokens-dark.png",
+        "apps/desktop/docs/usage-chart-metric/tokens-light.png",
+        "apps/desktop/docs/usage-estimates.png",
+        "apps/desktop/e2e/native-flows.ts",
+        "apps/desktop/src-tauri/src/usage.rs",
+        "apps/desktop/src/main.ts",
+        "apps/desktop/src/style.css",
+        "apps/desktop/src/usage.ts",
+        "apps/desktop/tests/enrollment.spec.ts"
+      ]
     }
   ]
 }

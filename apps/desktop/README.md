@@ -184,8 +184,8 @@ menu also has **About OpenAIDR**. The dialog works without enrollment or a
 running sensor. It opens the configured email app without attaching device data.
 See the [light](docs/about-light.png) and [dark](docs/about-dark.png) browser
 renders. Native Windows and Linux window rendering is not shown in these images.
-The main view shows daily estimated API-equivalent cost, token totals, and app,
-model, and reasoning-effort breakdowns for 14 or 30 local calendar days, including today.
+The main view shows estimated API-equivalent cost, token totals, and app,
+model, and reasoning-effort breakdowns for the last 24 hours or 30 local calendar days.
 Daily totals and Today follow the device's timezone, including daylight-saving
 changes. Timestamps remain stored as absolute instants.
 The top-right status button opens sensor details, including last server contact,
@@ -198,7 +198,8 @@ is unavailable; server connection failures use **Connection lost** while the
 sensor is running.
 Temporary connection failures have a 15-minute grace period after the last
 successful server heartbeat. During that period, the running sensor stays green
-with **Connected (x mins ago)** and a retry message. At 15 minutes it shows
+with **Connected** on the button. Hover or open it to check the time since
+the last contact. The status panel explains the retry. At 15 minutes it shows
 **Connection lost**. During the desktop session, the grace period is also bounded
 by the last contact recorded when the connection failure was first observed;
 later successful heartbeats cannot extend it while upload errors persist. It
@@ -221,9 +222,11 @@ When an update or sensor operation holds the local operation lock, the app shows
 a compact yellow **OpenAIDR is updating.** notice with **Check again** below it.
 Status checks run every three seconds while visible. Genuine status failures keep
 their error state.
-Usage comes from the device's local ledger, refreshes every 10 seconds while the
-window is visible, and remains available offline. Totals include only retained usage and do not
-represent a subscription invoice. Both periods are cached in memory and refreshed
+Usage shows retained history on this device, including when connected to an
+organization. It stays available offline. The app checks for changes every
+second while focused and every 10 seconds while visible in the background.
+Checks pause when the window is hidden. The totals can differ from a
+subscription invoice. Both periods are cached in memory and refreshed
 in the background. Switching periods keeps cached charts visible, including
 during sensor setup. While setup runs, only loaded periods can be selected and
 new usage reads wait until setup finishes. Changing the device connection clears
@@ -269,8 +272,9 @@ These estimates cover token pricing and can differ
 from charges for regional processing or other service options. Estimates can change when rates change and are labeled
 in the selected period. A missing model, applicable rate, or token breakdown
 leaves the cost unknown. Aggregates that no longer have individual inputs
-can also retain unknown costs. Expand [Usage details](docs/usage-estimates.png)
-for pricing coverage and history recovery diagnostics. The local calculation leaves server reports
+can also retain unknown costs. Hover or focus the
+[information button beside Estimated cost](docs/usage-estimates.png) for price
+coverage and history recovery details. The local calculation leaves server reports
 and stored costs intact. Rolling back removes the display estimates.
 The Codex history importer reads recorded thread speed changes and uses the
 tier active when usage was recorded. On upgrade, it replays retained Codex
@@ -350,23 +354,29 @@ Token totals use up to three significant digits, for example **999 M**,
 Cache rate is cached input divided by cached plus uncached input; it shows N/A
 when there are no input tokens. Older or incomplete token breakdowns keep the
 aggregate total and explain the missing detail on hover.
-Estimated Cost (API Equivalent) appears beside the token summary. **24 hours**
-shows a rolling window with hourly bars, the hourly average, peak hour, and cost
-this hour. The cutoff is exactly 24 hours before the snapshot, including across
+Choose [**Cost**](docs/usage-chart-metric/cost-light.png) for the estimated
+API cost in USD or [**Tokens**](docs/usage-chart-metric/tokens-light.png) for
+uncached input plus output. The app remembers your choice. The chart, averages,
+peak, current period, Models and Reasoning effort all use that measure.
+Tokens can show activity even when prices are missing. Tokens without a known
+split stay in the summary and are excluded from the chart. See the
+[Tokens view in dark mode](docs/usage-chart-metric/tokens-dark.png).
+
+**24 hours** shows a rolling window with hourly bars, the hourly average,
+peak hour, and usage this hour. The cutoff is exactly 24 hours before the snapshot, including across
 daylight-saving changes. The first and current clock hours can be partial, so
 the chart has 25 hourly positions. The average divides the total by 24.
 **30 days** remains the default and shows daily bars, the daily average, peak
-day, and today's cost so far under **Today**. Its average divides the total by
-30 local calendar days, including today. Both views use estimated cost in USD and
-consistent app colors.
-Hover or focus a bar for app totals and each model's estimated cost, combined
-across reasoning levels.
+day, and usage so far under **Today**. Its average divides the total by
+30 local calendar days, including today. Both views use consistent app colors.
+Hover or focus a bar for app and model totals across reasoning levels.
+The chart keeps the focused date and updates its tooltip when usage changes.
 Long tooltips scroll within the available window; Escape dismisses them.
 The Models and Reasoning effort cards show period totals across apps.
 See the [30-day view with today's cost](docs/usage-today.png) and the
 [24-hour view](docs/usage-24-hours.png), both with sample data.
 Older sensors without grouped data retain total-only daily bars.
-Days without calls show $0.00; calls without a known cost
+In the Cost view, days without calls show $0.00. Calls without a known cost
 show N/A. Partially priced periods and days show the known cost and identify
 excluded unpriced calls. Daily bars include available per-request estimates. **Connection** expands the
 enrollment-link form below usage and keeps the status button visible.

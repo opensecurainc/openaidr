@@ -12,7 +12,7 @@ export async function exerciseAppControls({native, screenshot, sensorId, sensorS
   sensorStatus: () => any;
   publicCertificate: string;
 }) {
-  await test.step('Status and both usage periods', async () => {
+  await test.step('Status, usage periods, and chart metrics', async () => {
     await native.click('#usage-tab');
     await native.click('#sensor-status');
     await native.text('#health-title', 'Sensor connected');
@@ -25,6 +25,10 @@ export async function exerciseAppControls({native, screenshot, sensorId, sensorS
         && !document.querySelector('#usage-message').textContent.includes('Loading');`, [days]);
       await screenshot(`app-usage-${days}-days`);
     }
+    await native.click('#usage-panel [data-metric="tokens"]');
+    await native.text('#usage-chart-title', 'Daily uncached tokens');
+    await native.click('#usage-panel [data-metric="cost"]');
+    await native.text('#usage-chart-title', 'Daily estimated cost');
     await native.click('button[aria-label="Cost estimate information"]');
   });
   await test.step('Guardrail activity and agent configuration use real sensor state', async () => {

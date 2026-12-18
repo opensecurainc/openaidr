@@ -116,12 +116,16 @@ pub fn shutdown(app: &tauri::AppHandle) {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::os::unix::fs::PermissionsExt;
 
     fn script(directory: &Path, content: &str) -> PathBuf {
+        // A process that another test starts can briefly inherit a file this
+        // process is writing, and Linux refuses to run a file open for writing.
+        // Writing it from a shell that has exited leaves no such descriptor.
         let path = directory.join("usage-helper");
-        std::fs::write(&path, format!("#!/bin/sh\n{content}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let written = Command::new("/bin/sh")
+            .args(["-c", "printf '#!/bin/sh\\n%s\\n' \"$2\" > \"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(&path).arg(content).status().unwrap();
+        assert!(written.success());
         path
     }
 

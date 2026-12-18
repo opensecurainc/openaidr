@@ -109,10 +109,10 @@ app.innerHTML = `
       <button type="button" role="tab" id="posture-tab" aria-controls="posture-page" aria-selected="false" tabindex="-1">Posture</button>
     </nav>
     <div id="header-actions" class="buttons">
-      <span id="update-notice" class="update-notice" role="status" hidden></span>
       <button id="sensor-status" tabindex="0" class="status-button loading" type="button" aria-haspopup="dialog" aria-controls="health-card" aria-expanded="false" hidden><span class="status-icon" aria-hidden="true">${healthIcon}</span><span id="status-label" role="status" aria-live="polite">Checking</span><svg class="status-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></button>
     </div>
   </header>
+  <span id="update-notice" class="update-notice" role="status" hidden></span>
   <p id="update-guidance" role="region" aria-label="Update details" aria-live="polite" tabindex="0" hidden></p>
   <div id="notice" role="status" aria-live="polite" hidden><span id="notice-message"></span></div>
   <section id="health-card" class="health-card" aria-labelledby="health-title">
@@ -277,11 +277,13 @@ const statusButton = el('sensor-status');
 const connectionDialog = el('connection-dialog') as HTMLDialogElement;
 let statusOpen = false;
 function positionStatus() {
+  if (!statusOpen) return;
   const bounds = statusButton.getBoundingClientRect();
+  const maxRightInset = innerWidth - healthCard.offsetWidth - 12;
   healthCard.style.setProperty('--health-top', `${bounds.bottom + 8}px`);
-  healthCard.style.right = `${Math.max(12, innerWidth - bounds.right)}px`;
+  healthCard.style.right = `${Math.max(12, Math.min(innerWidth - bounds.right, maxRightInset))}px`;
 }
-function presentHealth(tone: HealthTone, label: string, popover: boolean) {
+function presentHealth(tone: HealthTone, label: string, popover: boolean, buttonLabel = label) {
   const menuLabel = statusFailed && !statusBusy ? 'Status unavailable' : popover ? label === 'Running' ? 'Sensor running' : label
     : el('health-title').textContent || label;
   menuBar.update(menuLabel, tone === 'warning' || tone === 'error');
@@ -289,7 +291,8 @@ function presentHealth(tone: HealthTone, label: string, popover: boolean) {
   el('close-status').hidden = !popover;
   statusButton.className = `status-button ${tone}`;
   statusButton.setAttribute('aria-label', `Sensor status: ${label}`);
-  text('status-label', label);
+  statusButton.title = label;
+  text('status-label', buttonLabel);
   el('health-dot').className = `health-dot ${tone}`;
   el('health-description').hidden = tone === 'busy';
   healthCard.dataset.tone = tone;
@@ -313,7 +316,6 @@ function setStatusOpen(open: boolean, focus = true) {
   credits.setVisible(open);
   healthCard.hidden = !open;
   statusButton.setAttribute('aria-expanded', String(open));
-  if (open) positionStatus();
   if (focus) el(open ? 'close-status' : 'sensor-status').focus({preventScroll:true});
   fitWindow();
 }
@@ -350,6 +352,7 @@ el('build-info').title = [buildDate && `Built ${buildDate}`, BUILD_COMMIT && `co
 let fittedHeight = 0;
 function fitWindow() {
   if (menuBar.hidden()) return;
+  positionStatus();
   const dialogs = Array.from(document.querySelectorAll('dialog[open]'), dialog => {
     const style = getComputedStyle(dialog);
     const maxHeight = parseFloat(style.maxHeight);
@@ -368,6 +371,7 @@ function startFitting() {
   if (fitObserver) return;
   const observer = fitObserver = new ResizeObserver(fitWindow);
   observer.observe(document.querySelector('main')!);
+  observer.observe(el('header-actions'));
   observer.observe(healthCard);
   observer.observe(el('connect-card'));
   healthCard.querySelectorAll(':scope > *').forEach(element => observer.observe(element));
@@ -770,7 +774,7 @@ function render(status: SensorStatus) {
   text('counter-note', cached ? 'Last known counters before the update.' : status.running ? 'Record counters are from the current sensor session.' : 'Last known counters before the sensor stopped.');
   let label = tone === 'online' ? hasContact ? connectedLabel : 'Running' : tone === 'error' ? status.running ? 'Setup failed' : 'Offline' : tone === 'loading' ? cached ? 'Updating' : 'Connecting' : status.disabled ? 'Disabled' : 'Attention';
   if (tone === 'warning' && connectionLost && !status.disabled) label = 'Connection lost';
-  presentHealth(tone, label, showFacts);
+  presentHealth(tone, label, showFacts, label === connectedLabel ? 'Connected' : label);
   el('sensor-details').hidden = !showFacts;
   if (healthCard.classList.contains('compact-status')) el('collection-guidance').hidden = true;
   const removalErrors = status.desktop_removal?.errors || [];
