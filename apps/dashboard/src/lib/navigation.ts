@@ -78,7 +78,7 @@ export const navigation = [
         path: "/ai-skills",
         title: "AI Skills",
         description:
-          "Review installed skills, scanner findings, and assessment coverage.",
+          "Review the instructions and scripts installed for your AI agents.",
         icon: BookOpen,
       },
     ],

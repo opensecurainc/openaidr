@@ -43,16 +43,17 @@ function Badge({
   className,
   variant = "default",
   asChild = false,
+  wrap = false,
   ...props
 }: React.ComponentProps<"span"> &
-  VariantProps<typeof badgeVariants> & { asChild?: boolean }) {
+  VariantProps<typeof badgeVariants> & { asChild?: boolean; wrap?: boolean }) {
   const Comp = asChild ? Slot.Root : "span";
 
   return (
     <Comp
       data-slot="badge"
       data-variant={variant}
-      className={cn(badgeVariants({ variant }), className)}
+      className={cn(badgeVariants({ variant }), wrap && "h-auto min-h-5 max-w-full shrink whitespace-normal before:shrink-0", className)}
       {...props}
     />
   );

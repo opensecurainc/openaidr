@@ -2,7 +2,7 @@
 
 import { useCallback, useContext, useEffect, useRef, useState, type SetStateAction } from "react";
 import { useRouter } from "next/navigation";
-import { api, APIError } from "@/lib/api";
+import { api, APIError, type APIOptions } from "@/lib/api";
 import { ResourceCacheContext, type ResourceCache } from "@/lib/resource-cache";
 
 type Snapshot<T> = {
@@ -17,12 +17,13 @@ export function useResource<T>(
   path: string | null,
   refreshInterval = 0,
   keepPrevious = false,
-  cachePolicy?: { validate?: (data: T) => boolean; sourceCard?: string },
+  cachePolicy?: { validate?: (data: T) => boolean; sourceCard?: string; load?: (path: string, options: APIOptions) => Promise<T> },
 ) {
   const router = useRouter();
   const sessionCache = useContext(ResourceCacheContext);
   const validate = cachePolicy?.validate;
   const sourceCard = cachePolicy?.sourceCard;
+  const load = cachePolicy?.load ?? api<T>;
   const cache = validate ? sessionCache : null;
   const snapshot = useCallback((data: T | null, updated: Date | null): Snapshot<T> => ({
     path, cache, generation: cache?.generation ?? 0, data, updated,
@@ -74,7 +75,10 @@ export function useResource<T>(
     setLoading(true);
     setError("");
     try {
-      const result = await api<T>(path, { signal: controller.signal, sourceCard });
+      // An effect replaced during mount can cancel before the request leaves the browser.
+      await Promise.resolve();
+      if (obsolete()) return;
+      const result = await load(path, { signal: controller.signal, sourceCard });
       if (obsolete() || (cache && cache.peek(path)?.revision !== revision)) return;
       const updated = new Date();
       // Invalid responses still reach each component's existing error UI.
@@ -93,9 +97,10 @@ export function useResource<T>(
       }
       setError(cause instanceof Error ? cause.message : "Unable to load data.");
     } finally {
+      if (active.current === controller) active.current = null;
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [path, router, cache, sessionCache, validate, snapshot, sourceCard]);
+  }, [path, router, cache, sessionCache, validate, snapshot, sourceCard, load]);
 
   useEffect(() => {
     const unsubscribe = cache && path ? cache.subscribe(path, (entry) => {
@@ -109,7 +114,8 @@ export function useResource<T>(
     const timer =
       refreshInterval > 0
         ? setInterval(() => {
-            if (!document.hidden) void reload();
+            // Let a multi-page load finish before polling it again.
+            if (!document.hidden && (load === api || !active.current)) void reload();
           }, refreshInterval)
         : null;
     return () => {
@@ -117,7 +123,7 @@ export function useResource<T>(
       active.current?.abort();
       if (timer) clearInterval(timer);
     };
-  }, [reload, refreshInterval, path, keepPrevious, cache, restore, snapshot]);
+  }, [reload, refreshInterval, path, keepPrevious, cache, restore, snapshot, load]);
 
   // Never render another query or identity while its effect is still pending.
   const visible = cache && (state.path !== path || state.cache !== cache || state.generation !== generation)
