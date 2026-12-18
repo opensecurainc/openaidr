@@ -502,11 +502,11 @@ pnpm --filter openaidr-desktop test:web
 ```
 
 `packages/common` is the Apache 2.0 source of the shared `openaidr-common`
-helpers. The vendored Intelligence SDK wheel pins the reviewed
-`openaidr-common` wheel, so install the wheels and the application first, then
-replace the helpers with the editable source install; edits under
-`packages/common` are live from then on. Desktop and local-runtime builds keep
-the reviewed wheels from `dependencies/api-runtime/`.
+helpers. Install the two verified wheels and the application first. Then
+replace the shared helpers with the editable install to test changes in
+`packages/common`. Desktop and local runtime builds use the reviewed wheels
+from `dependencies/api-runtime/`. The manifest records the source commit and
+checksum of each wheel.
 Editable installs accept uncommitted changes; wheels, source archives, and
 desktop builds require a clean checkout.
 Set `OPENAIDR_TEST_DATABASE_URL` to a disposable PostgreSQL database to run the

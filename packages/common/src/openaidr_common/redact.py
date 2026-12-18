@@ -142,42 +142,152 @@ def contains_secret(value, _depth=0):
     return secret_key or contains_secret(decoded, _depth + 1)
 
 
-def redact_value(value, _depth=0):
-    """Apply the shared sensor credential rules to nested backend evidence."""
-    if _depth > MAX_DEPTH:
-        return "[REDACTED:depth-limit]"
-    if isinstance(value, dict):
-        items = list(value.items())
-        # Keys that stay unchanged keep their names; replacements must not
-        # overwrite them or each other.
-        used = {
-            key
-            for key, _ in items
-            if not isinstance(key, str) or redact_string(key)[0] == key
-        }
-        next_id = [1]
-        out = {}
-        for key, item in items:
-            original = key
-            if isinstance(key, str):
-                redacted = redact_string(key)[0]
-                if redacted != key:
-                    key = _unique_redacted_key(redacted, used, next_id)
-            used.add(key)
-            out[key] = (
-                "[REDACTED]" if is_secret_key(original) else redact_value(item, _depth + 1)
-            )
-        return out
-    if isinstance(value, list):
-        return [redact_value(item, _depth + 1) for item in value]
-    if isinstance(value, str):
-        if value.lstrip().startswith(("{", "[")):
+class _JsonObject:
+    """Keep object members until redaction can give every member a safe key."""
+
+    def __init__(self, pairs):
+        self.pairs = pairs
+
+
+_REDACTION_MARKER = re.compile(
+    r"\[REDACTED:(?:"
+    + "|".join(re.escape(name) for name, *_ in _REDACTOR.patterns)
+    + r")\]"
+)
+
+
+def _secret_field(key):
+    # Generated names can themselves contain words such as "secret-key".
+    # Ignore only recognized marker contents, retaining the surrounding field
+    # name so e.g. password-[REDACTED:github-token] remains a secret field.
+    return is_secret_key(_REDACTION_MARKER.sub("[REDACTED]", key))
+
+
+def _redact_pairs(pairs, keys, items):
+    reserved = {key for (key, _), (_, changed) in zip(pairs, keys) if not changed}
+    result, next_suffix, next_id, changed = {}, {}, [1], False
+    for (original_key, _), (key, key_changed), (item, item_changed) in zip(pairs, keys, items):
+        # Preserve the public ordinal format for credentials and reserve literal keys.
+        key = _unique_redacted_key(key, reserved, next_id) if key_changed else original_key
+        safe_key = key
+        if safe_key in result:
+            suffix = next_suffix.get(key, 2)
+            while True:
+                safe_key = f"{key} [{suffix}]"
+                suffix += 1
+                if safe_key not in result and safe_key not in reserved:
+                    break
+            next_suffix[key] = suffix
+        reserved.add(safe_key)
+        result[safe_key] = item
+        changed |= key_changed or safe_key != key or item_changed
+    return result, changed
+
+
+def _quoted_text(original, text, changed, quoted):
+    if quoted:
+        if not changed:
+            return original, False
+        for _ in range(quoted):
+            text = _json_text(text)
+    return text, changed
+
+
+def _json_text(value):
+    # Decoding escaped text can expose a lone surrogate. Keep those code points
+    # escaped so a previously UTF-8-safe string stays safe to transmit or hash.
+    return re.sub(
+        "[\ud800-\udfff]", lambda match: f"\\u{ord(match[0]):04x}",
+        json.dumps(value, ensure_ascii=False),
+    )
+
+
+def _redact_value(value):
+    # Keep traversal iterative and bound the result for downstream JSON encoders.
+    result, active = [None], {}
+    stack = [("visit", value, result, 0, 0)]
+    while stack:
+        operation, *args = stack.pop()
+        if operation == "object":
+            identity, pairs, keys, items, target, index = args
+            target[index] = _redact_pairs(pairs, keys, items)
+            del active[identity]
+            continue
+        if operation == "array":
+            identity, items, target, index = args
+            target[index] = ([item for item, _ in items], any(changed for _, changed in items))
+            del active[identity]
+            continue
+        if operation == "text":
+            original, text, quoted, child, target, index = args
             try:
-                decoded = json.loads(value)
-                return json.dumps(redact_value(decoded, _depth + 1), ensure_ascii=False)
+                safe, changed = child[0]
+                rendered = _json_text(safe)
+            except ValueError:
+                rendered, names = redact_string(text)
+                changed = bool(names)
+            target[index] = _quoted_text(original, rendered, changed, quoted)
+            continue
+
+        item, target, index, depth = args
+        if depth > MAX_DEPTH:
+            target[index] = ("[REDACTED:depth-limit]", True)
+            continue
+        if isinstance(item, (dict, list, _JsonObject)):
+            identity = id(item)
+            if identity in active:
+                target[index] = ("[REDACTED:depth-limit]", True)
+                continue
+            active[identity] = item
+            if isinstance(item, (dict, _JsonObject)):
+                pairs = list(item.items()) if isinstance(item, dict) else item.pairs
+                keys, items = [None] * len(pairs), [None] * len(pairs)
+                stack.append(("object", identity, pairs, keys, items, target, index))
+                for position in reversed(range(len(pairs))):
+                    key, child = pairs[position]
+                    if _secret_field(key):
+                        items[position] = ("[REDACTED]", child != "[REDACTED]")
+                    else:
+                        stack.append(("visit", child, items, position, depth + 1))
+                    stack.append(("visit", key, keys, position, depth))
+            else:
+                items = [None] * len(item)
+                stack.append(("array", identity, items, target, index))
+                for position in reversed(range(len(item))):
+                    stack.append(("visit", item[position], items, position, depth + 1))
+            continue
+        if not isinstance(item, str):
+            target[index] = (item, False)
+            continue
+
+        original, quoted = item, 0
+        # Peel quoted JSON iteratively rather than consuming a frame per layer.
+        while item.lstrip().startswith('"'):
+            try:
+                decoded = json.loads(item)
+            except ValueError:
+                break
+            if not isinstance(decoded, str):
+                break
+            item, quoted = decoded, quoted + 1
+        if item.lstrip().startswith(("{", "[")):
+            try:
+                decoded = json.loads(item, object_pairs_hook=_JsonObject)
+            except RecursionError:
+                target[index] = ("[REDACTED:depth-limit]", True)
+                continue
             except ValueError:
                 pass
-            except RecursionError:
-                return "[REDACTED:depth-limit]"
-        return redact_string(value)[0]
-    return value
+            else:
+                child = [None]
+                stack.append(("text", original, item, quoted, child, target, index))
+                stack.append(("visit", decoded, child, 0, depth + 1))
+                continue
+        text, names = redact_string(item)
+        target[index] = _quoted_text(original, text, bool(names), quoted)
+    return result[0]
+
+
+def redact_value(value):
+    """Redact nested evidence without dropping duplicate or colliding members."""
+    return _redact_value(value)[0]

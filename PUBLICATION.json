@@ -288,6 +288,30 @@
         "src/openaidr/sensor/usage_recovery_aliases.py",
         "tests/test_local_usage.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "0c21c4351713114de263da69003f2e4d6e9604ec",
+      "source_base_commit": "cbaf965d8662ab88b129cc427a5dd0ca0e75e150",
+      "target_base_commit": "6b8aaa6009d15d94a4c86e7238bd21b6fe7fab80",
+      "paths": [
+        "apps/desktop/CHANGELOG.md",
+        "dependencies/api-runtime/manifest.json",
+        "dependencies/api-runtime/openaidr_api_client-2026.11.14+ab13874-py3-none-any.whl",
+        "dependencies/api-runtime/openaidr_api_client-2026.11.4+376d40c-py3-none-any.whl",
+        "dependencies/api-runtime/openaidr_common-2026.10.28+70dc30c-py3-none-any.whl",
+        "dependencies/api-runtime/openaidr_common-2026.12.18+6a4215e-py3-none-any.whl",
+        "docs/guide.md",
+        "packages/common/src/openaidr_common/redact.py",
+        "packages/common/src/openaidr_common/secret-redaction.yaml",
+        "packages/common/tests/test_packaging.py",
+        "packages/common/tests/test_redact_value.py",
+        "pyproject.toml",
+        "src/openaidr/core/redact.py",
+        "tests/fixtures/secret-redaction-fields.json",
+        "tests/test_credential_field_rules.py",
+        "tests/test_redaction.py"
+      ]
     }
   ]
 }
