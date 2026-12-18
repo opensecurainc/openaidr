@@ -5,7 +5,7 @@ import json
 PRODUCTS = {
     "claude": "claude-code", "codex": "codex-cli", "copilot": "github-copilot",
     "cursor": "cursor", "antigravity": "antigravity", "opencode": "opencode", "hermes": "hermes-agent",
-    "workbuddy": "workbuddy",
+    "workbuddy": "workbuddy", "kiro": "kiro", "grok": "grok-build",
 }
 ROUTES = {product: "/v1/hooks/" + ("codex" if agent == "codex" else product)
           for agent, product in PRODUCTS.items()}
@@ -27,6 +27,12 @@ APP_EVENTS = {
         "SessionStart": "sessionStart", "SessionEnd": "sessionEnd", "Stop": "afterAgentResponse",
     },
     "antigravity": {event: event for event in ("PreToolUse", "PostToolUse", "SessionStart", "Stop")},
+    # Grok Build reads Claude-style event names from ~/.grok/hooks/*.json.
+    "grok": {event: event for event in (
+        "PreToolUse", "PostToolUse", "PostToolUseFailure", "UserPromptSubmit", "SessionStart", "SessionEnd", "Stop",
+    )},
+    # Kiro IDE 1.x and CLI V3 share these v1 triggers. SessionEnd is CLI-only.
+    "kiro": {event: event for event in ("PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart", "Stop")},
     "opencode": {
         "PreToolUse": "tool.execute.before", "PostToolUse": "tool.execute.after",
         "UserPromptSubmit": "chat.message", "SessionStart": "session.created",
@@ -38,10 +44,22 @@ APP_EVENTS = {
     },
 }
 APP_PRODUCTS = frozenset(PRODUCTS[agent] for agent in APP_EVENTS)
+# Kiro restricts only through hook exit codes, which the launchers do not
+# return yet. Its decisions are evaluated and recorded, never returned.
+OBSERVED_PRODUCTS = frozenset({"kiro"})
+
+
+def grok_compat(payload):
+    """A Claude Code or Cursor hook file that Grok Build loaded runs with Grok's
+    payload: camelCase ``hookEventName`` and ``workspaceRoot``, which neither of
+    those agents sends."""
+    return isinstance(payload, dict) and "hookEventName" in payload and "workspaceRoot" in payload
 
 
 def controls(product, event):
     """Result replacement for existing agents also needs executable evidence."""
+    if product in OBSERVED_PRODUCTS:
+        return False
     if product not in APP_PRODUCTS:
         return True
     return event == "PreToolUse" or (product == "cursor" and event == "UserPromptSubmit")
@@ -94,6 +112,17 @@ def normalize(product, payload):
             p["tool_use_id"] = str(p["stepIdx"])
         if p["hook_event_name"] == "PostToolUse" and p.get("error"):
             p["hook_event_name"] = "PostToolUseFailure"
+    elif product == "grok-build":
+        # Grok sends camelCase fields and snake_case copies of only some.
+        for native, canonical in (
+            ("sessionId", "session_id"), ("toolName", "tool_name"), ("toolInput", "tool_input"),
+            ("toolUseId", "tool_use_id"), ("toolResult", "tool_response"), ("transcriptPath", "transcript_path"),
+            ("modelId", "model"), ("lastAssistantMessage", "last_assistant_message"),
+        ):
+            if native in p and canonical not in p:
+                p[canonical] = p[native]
+        if not p.get("cwd") and isinstance(p.get("workspaceRoot"), str):
+            p["cwd"] = p["workspaceRoot"]
     elif product == "hermes-agent":
         extra = p.get("extra")
         if isinstance(extra, dict):

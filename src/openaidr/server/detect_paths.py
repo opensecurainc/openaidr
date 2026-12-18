@@ -145,6 +145,7 @@ def is_agent_dir(p):
             "/.codex/",
             "/.gemini/",
             "/.cursor/",
+            "/.kiro/",
             "/.copilot/",
             "/.aider",
             "/.config/claude/",

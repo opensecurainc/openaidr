@@ -601,7 +601,7 @@ def delivery_receipt_match(*, projected=False):
         f"AND ({action}=c.returned_decision "
         "OR ((c.product IN ('codex-cli','cursor','opencode') OR c.hook_event<>'PreToolUse') AND c.returned_decision='ask' "
         f"AND {action}='deny') "
-        "OR (c.product IN ('github-copilot','cursor','antigravity','opencode','hermes-agent','workbuddy') AND c.returned_decision='warn' "
+        "OR (c.product IN ('github-copilot','cursor','antigravity','opencode','hermes-agent','workbuddy','grok-build') AND c.returned_decision='warn' "
         f"AND {action}='allow')))) "
     )
 

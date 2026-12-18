@@ -492,7 +492,8 @@ def main(argv=None):
             print(json.dumps(result, indent=None if args.json else 2))
             return 0
         if args.command == "hook":
-            agents = list(hooks.AGENTS) if args.agent == "all" else [args.agent]
+            agents = (list(hooks.INSTALLABLE if args.event == "install" else hooks.AGENTS)
+                      if args.agent == "all" else [args.agent])
             if args.event in ("install", "uninstall"):
                 if args.settings and len(agents) != 1:
                     raise ValueError("--settings applies to a single --agent")

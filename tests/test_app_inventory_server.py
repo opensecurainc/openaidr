@@ -358,6 +358,49 @@ def test_workbuddy_installations_share_identity_without_claiming_activity(invent
     assert product["usage_status"] == "unavailable"
 
 
+@pytest.mark.parametrize("source,platform", [("macos-spotlight", "darwin"), ("windows-registry", "windows")])
+def test_kiro_ide_and_cli_are_separate_ai_products(inventory, source, platform):
+    _, _, client, identities = inventory
+    _, token, _ = identities[0]
+    records = [
+        app("dev.kiro.desktop", source) | {"name": "Renamed installation"},
+        app("kiro-install", source) | {"name": "Kiro"},
+        app("dev.kiro.cli", source) | {"name": "Retired CLI app"},
+        app("kiro-cli-install", source) | {"name": "Kiro CLI"},
+        app("similar-name", source) | {"name": "Kiro Notes"},
+    ]
+    response = post(client, token, snapshot(records, source=source) | {"platform": platform})
+    assert response.status_code == 200, response.text
+    apps = {r["name"]: r["category"] for r in client.get(APPS).json()["items"]}
+    assert apps["Kiro"] == apps["Renamed installation"] == apps["Kiro CLI"] == apps["Retired CLI app"] == "ai"
+    assert apps["Kiro Notes"] != "ai"
+    products = {p["id"]: p["name"] for p in client.get(AI_APPS).json()["items"]}
+    assert products == {"kiro": "Kiro", "kiro-cli": "Kiro CLI"}
+
+
+@pytest.mark.parametrize("source,platform,identifiers", [
+    ("macos-spotlight", "darwin", ["com.anysphere.sand", "com.anysphere.sand.lab", "com.anysphere.sand.dev"]),
+    # Uninstall keys derived from those app IDs; the name carries the version.
+    ("windows-registry", "windows", ["8db316bb-b3e2-5dd2-9554-ecccb62be362", "063d8338-c651-527d-9bef-2a21e6662420",
+                                     "a04c7a5c-fb20-5dd9-9c9a-201aa36aa292"]),
+    ("linux-dpkg", "linux", ["grok-bot"]),
+])
+def test_grok_bot_installations_are_one_ai_product(inventory, source, platform, identifiers):
+    _, _, client, identities = inventory
+    _, token, _ = identities[0]
+    records = [app(identifier, source) | {"name": f"Grok Bot 1.0.{i}" if platform == "windows" else
+                                          identifier if platform == "linux" else "Grok Bot"}
+               for i, identifier in enumerate(identifiers)]
+    records += [app("grok-notes", source) | {"name": "Grok Notes"}, app("anysphere-other", source) | {"name": "Sand"}]
+    response = post(client, token, snapshot(records, source=source) | {"platform": platform})
+    assert response.status_code == 200, response.text
+    apps = {r["identifier"]: r["category"] for r in client.get(APPS).json()["items"]}
+    assert all(apps[identifier] == "ai" for identifier in identifiers)
+    assert apps["grok-notes"] != "ai" and apps["anysphere-other"] != "ai"
+    products = {p["id"]: p["name"] for p in client.get(AI_APPS).json()["items"]}
+    assert products == {"grok-bot": "Grok Bot"}
+
+
 def test_categories_mark_ai_and_system_software(inventory):
     st, cfg, client, identities = inventory
     _, token, _ = identities[0]

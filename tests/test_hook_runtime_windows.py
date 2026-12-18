@@ -158,7 +158,7 @@ def test_windows_packaged_hooks_reach_sensor_within_native_deadline(
     assert all(r["hook"]["outcome"] == expected for r in records)
 
 
-@pytest.mark.parametrize("agent", ["copilot", "cursor", "antigravity", "opencode"])
+@pytest.mark.parametrize("agent", ["copilot", "cursor", "antigravity", "opencode", "grok"])
 @pytest.mark.parametrize("action", ["allow", "deny", "unavailable"])
 def test_windows_new_app_hooks_use_packaged_client(
     tmp_path, packaged_windows_sensor, local_hook_sensor, backend_hook, agent, action,

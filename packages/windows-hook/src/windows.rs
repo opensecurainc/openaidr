@@ -252,6 +252,8 @@ fn decide(config: &Value, start: u128, deadline: u128, execution: &str) -> Resul
         "antigravity" => "antigravity",
         "opencode" => "opencode",
         "workbuddy" => "workbuddy",
+        "kiro" => "kiro",
+        "grok" => "grok-build",
         _ => return Err("invalid hook identity".into()),
     };
     let mut path = format!("/v1/hooks/{route}?event={event}&started={start}&deadline={deadline}&execution={execution}&timeout_owner=agent&client_pid={}", std::process::id());
@@ -300,7 +302,7 @@ pub fn main(args: &[String]) -> Result<()> {
     let deadline = start + u128::from(seconds) * 1_000_000_000;
     let agent = field(&config, "agent")?;
     let event = field(&config, "event")?;
-    if !["claude", "codex", "copilot", "cursor", "antigravity", "opencode", "workbuddy"].contains(&agent)
+    if !["claude", "codex", "copilot", "cursor", "antigravity", "opencode", "workbuddy", "kiro", "grok"].contains(&agent)
         || event.is_empty()
         || !event.bytes().all(|b| b.is_ascii_alphabetic())
     {

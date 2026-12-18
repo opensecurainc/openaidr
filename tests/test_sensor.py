@@ -13,7 +13,7 @@ import pytest
 
 from openaidr.core.protocol import default_sensor_config
 from openaidr.sensor.config import Config, capture_overrides
-from openaidr.sensor.collectors import Collector, Offsets, Parser
+from openaidr.sensor.collectors import Collector, Offsets, Parser, kiro_patterns
 from openaidr.core.policy import Policy, compile_glob
 from openaidr.core.redact import SecretRedactor, redact_event, redact_string
 from openaidr.sensor.spool import Spool
@@ -68,6 +68,230 @@ def test_cowork_audit_discovery_checkpoints_and_capture_gates(tmp_path, monkeypa
     capture = default_sensor_config()["capture"]
     capture["prompt_text"] = False
     assert "new private prompt" not in json.dumps(redact_event(prompt, capture))
+
+
+def kiro_record(record_id, payload, at="2026-11-09T21:00:00.000Z"):
+    return json.dumps({"id": record_id, "timestamp": at, "payload": payload}) + "\n"
+
+
+def test_kiro_sessions_are_recorded_without_hooks(tmp_path):
+    session = tmp_path / ".kiro/sessions/9690759285c356ac/sess_abc"
+    (session / "sub-executions").mkdir(parents=True)
+    (session / "session.json").write_text(json.dumps({
+        "id": "sess_abc", "workspacePaths": ["/work/repo"], "modelId": "auto"}))
+    chat, subagent = session / "messages.jsonl", session / "sub-executions" / "exec-1.jsonl"
+    chat.write_text(kiro_record("old", {"type": "user", "content": "old private prompt"}))
+    events, checkpoints = [], Offsets(tmp_path / "offsets")
+    collector = Collector("kiro", [tmp_path], [], checkpoints, False, events.append)
+    collector.poll(True)
+    assert not any(event["kind"] == "prompt" for event in events)
+
+    with chat.open("a") as stream:
+        stream.write(kiro_record("u1", {"type": "user", "content": "list the files"}))
+        stream.write(kiro_record("r1", {"type": "assistant", "operationType": "Reasoning", "content": "..."}))
+        stream.write(kiro_record("c1", {"type": "tool_call", "toolCallId": "call-1", "toolName": "execute_pwsh",
+                                        "args": {"command": "Get-ChildItem"}, "status": "approved"}))
+        stream.write(kiro_record("t1", {"type": "tool_result", "toolCallId": "call-1", "content": "denied",
+                                        "success": False}))
+        stream.write(kiro_record("s1", {"type": "assistant", "operationType": "Say", "content": "Done."}))
+        stream.write(kiro_record("h1", {"type": "ContextualHookInvoked", "name": "lint"}))
+    subagent.write_text(kiro_record("c2", {"type": "tool_call", "toolCallId": "call-2", "toolName": "read_files",
+                                           "args": {"paths": ["/work/repo/a.py"]}}))
+    collector.poll()
+    by_kind = {}
+    for event in events:
+        by_kind.setdefault(event["kind"], []).append(event)
+    assert [event["text"] for event in by_kind["prompt"]] == ["list the files"]
+    assert [event["text"] for event in by_kind["response"]] == ["Done."]
+    command = by_kind["command"][0]
+    assert command["agent"] == {"product": "kiro", "version": "", "model": "auto"}
+    assert command["session"] == {"id": "sess_abc", "cwd": "/work/repo"}
+    assert command["command"] == {"text": "Get-ChildItem", "cwd": "/work/repo"}
+    assert command["tool"]["name"] == "execute_pwsh" and command["tool"]["caller"] == ""
+    result = by_kind["tool.result"][0]
+    assert result["tool"]["is_error"] and result["command"]["text"] == "Get-ChildItem"
+    assert result["tool"]["output"] == "denied"
+    read = by_kind["file.read"][0]
+    assert read["file"]["path"] == "/work/repo/a.py"
+    assert read["session"]["id"] == "sess_abc" and read["tool"]["caller"] == "subagent"
+    # The chat existed at startup, and a sub-agent file never starts a session.
+    assert len(by_kind.get("session.start", [])) == 0
+    assert all(event["source"]["collector"] == "kiro" for event in events)
+
+    other = tmp_path / "work-kiro/sessions/b/sess_new/messages.jsonl"
+    other.parent.mkdir(parents=True)
+    other.write_text(kiro_record("u2", {"type": "user", "content": "from KIRO_HOME"}))
+    events.clear()
+    collector = Collector("kiro", [tmp_path], kiro_patterns(tmp_path / "work-kiro"), checkpoints, False, events.append)
+    collector.poll()
+    assert [event["kind"] for event in events if event["session"]["id"] == "sess_new"] == ["session.start", "prompt"]
+    assert not any(event["kind"] == "prompt" and event["session"]["id"] == "sess_abc" for event in events)
+
+
+def test_kiro_cli_sessions_from_both_engines(tmp_path):
+    """Records copied from Kiro CLI 3.1.0 headless chats (reasoning data removed)."""
+    sessions = tmp_path / ".kiro/sessions"
+    events = []
+    collector = Collector("kiro", [tmp_path], [], Offsets(tmp_path / "offsets"), False, events.append)
+    collector.poll(True)
+
+    # Default V2 engine: sessions/cli/<id>.jsonl with <id>.json beside it.
+    classic = sessions / "cli/5a6d95a0-3968-4fbc-871c-96dca412b6fa.jsonl"
+    classic.parent.mkdir(parents=True)
+    classic.with_suffix(".json").write_text(json.dumps({
+        "session_id": classic.stem, "cwd": "/home/lamps/kiro-cli-probe", "title": "Read the file notes.txt"}))
+    classic.write_text("".join(json.dumps(record) + "\n" for record in [
+        {"version": "v1", "kind": "Prompt", "data": {"message_id": "187d1909", "content": [
+            {"kind": "text", "data": "Read the file notes.txt, then run the shell command 'ls -la'"}],
+            "meta": {"timestamp": 1794271758}}},
+        {"version": "v1", "kind": "AssistantMessage", "data": {"message_id": "41c0d1c1", "content": [
+            {"kind": "thinking", "data": {"text": "", "signature": None, "redactedContent": [46, 75]}},
+            {"kind": "text", "data": ""},
+            {"kind": "toolUse", "data": {"toolUseId": "tooluse_ftgk", "name": "read", "input": {
+                "__tool_use_purpose": "Reading notes.txt", "operations": [{"mode": "Line", "path": "notes.txt"}]}}},
+            {"kind": "toolUse", "data": {"toolUseId": "tooluse_Ms6R", "name": "shell", "input": {
+                "__tool_use_purpose": "Running ls -la in current directory", "command": "ls -la"}}}]}},
+        {"version": "v1", "kind": "ToolResults", "data": {"message_id": "beaae5cd", "results": {}, "content": [
+            {"kind": "toolResult", "data": {"toolUseId": "tooluse_ftgk", "status": "success",
+                                            "content": [{"kind": "text", "data": "probe note"}]}},
+            {"kind": "toolResult", "data": {"toolUseId": "tooluse_Ms6R", "status": "error", "content": [
+                {"kind": "json", "data": {"exit_status": "exit status: 2", "stdout": "", "stderr": "denied"}}]}}]}},
+        {"version": "v1", "kind": "AssistantMessage", "data": {"message_id": "888f0ce5", "content": [
+            {"kind": "text", "data": "The directory contains only notes.txt."}]}},
+    ]))
+    # V3 engine (--v3): the Kiro IDE layout under a workspace hash.
+    chat = sessions / "f6d27d2461272455/sess_0e9d45f1/messages.jsonl"
+    chat.parent.mkdir(parents=True)
+    (chat.parent / "session.json").write_text(json.dumps({
+        "id": "sess_0e9d45f1", "agentMode": "vibe", "workspacePaths": ["/home/lamps/kiro-cli-probe-v3"], "modelId": "auto"}))
+    chat.write_text(
+        kiro_record("u", {"type": "user", "content": "Read the file notes.txt"})
+        + kiro_record("c", {"type": "tool_call", "toolCallId": "run_command_tooluse_k7vh", "toolName": "execute_bash",
+                            "args": {"command": "ls -la /home/lamps/kiro-cli-probe-v3", "run_in_background": False},
+                            "status": "denied", "kind": "execute"})
+        + kiro_record("t", {"type": "tool_result", "toolCallId": "run_command_tooluse_k7vh", "success": False,
+                            "content": "Output:\nThe permission request failed before it was answered"}))
+    collector.poll()
+
+    v2 = [event for event in events if event["session"]["id"] == classic.stem]
+    assert [event["kind"] for event in v2] == [
+        "session.start", "prompt", "file.read", "command", "tool.result", "tool.result", "response"]
+    assert v2[1]["time"] == "2026-11-10T00:49:18Z" and all(event["time"] == v2[1]["time"] for event in v2[1:])
+    assert v2[2]["file"] == {"path": "notes.txt", "op": "read"} and v2[2]["tool"]["name"] == "read"
+    assert v2[3]["command"] == {"text": "ls -la", "cwd": "/home/lamps/kiro-cli-probe"}
+    assert v2[4]["tool"] == {"name": "read", "call_id": "tooluse_ftgk", "output": "probe note", "is_error": False}
+    assert v2[5]["tool"]["is_error"] and json.loads(v2[5]["tool"]["output"])["stderr"] == "denied"
+    assert v2[5]["command"]["text"] == "ls -la"
+    v3 = [event for event in events if event["session"]["id"] == "sess_0e9d45f1"]
+    assert [event["kind"] for event in v3] == ["session.start", "prompt", "command", "tool.result"]
+    assert v3[2]["command"]["text"] == "ls -la /home/lamps/kiro-cli-probe-v3" and v3[3]["tool"]["is_error"]
+    assert not any(event["evidence"]["gaps"] for event in events)
+
+
+def test_kiro_multi_file_calls_record_every_file(tmp_path):
+    session = tmp_path / ".kiro/sessions/b/sess_multi"
+    session.mkdir(parents=True)
+    events = []
+    collector = Collector("kiro", [tmp_path], [], Offsets(tmp_path / "offsets"), False, events.append)
+    collector.poll(True)
+    (session / "messages.jsonl").write_text(
+        kiro_record("c1", {"type": "tool_call", "toolCallId": "call-1", "toolName": "read_files",
+                           "args": {"paths": ["/a", "/b", "/c"]}})
+        + kiro_record("c2", {"type": "tool_call", "toolCallId": "call-2", "toolName": "str_replace",
+                             "args": {"operations": [{"path": "/d"}, {"path": "/e"}]}})
+        + kiro_record("t1", {"type": "tool_result", "toolCallId": "call-1", "content": "ok", "success": True}))
+    collector.poll()
+    reads = [event for event in events if event["kind"] == "file.read"]
+    writes = [event for event in events if event["kind"] == "file.write"]
+    assert [event["file"]["path"] for event in reads] == ["/a", "/b", "/c"]
+    assert [event["file"] for event in writes] == [{"path": "/d", "op": "edit"}, {"path": "/e", "op": "edit"}]
+    assert {event["tool"]["call_id"] for event in reads} == {"call-1"}
+    # Each file keeps its own evidence identity; the first file's matches a single-file call.
+    calls = reads + writes
+    assert len({event["evidence"]["logical_id"] for event in calls}) == len(calls)
+    result = next(event for event in events if event["kind"] == "tool.result")
+    assert result["tool"]["name"] == "read_files" and not result["evidence"]["gaps"]
+
+
+def test_kiro_session_details_survive_a_sensor_restart(tmp_path):
+    session = tmp_path / ".kiro/sessions/b/sess_restart"
+    (session / "sub-executions").mkdir(parents=True)
+    (session / "session.json").write_text(json.dumps({"workspacePaths": ["/work/repo"], "modelId": "auto"}))
+    classic = tmp_path / ".kiro/sessions/cli/abc.jsonl"
+    classic.parent.mkdir(parents=True)
+    classic.with_suffix(".json").write_text(json.dumps({"cwd": "/work/cli"}))
+    chat, subagent = session / "messages.jsonl", session / "sub-executions/x.jsonl"
+    prompt = {"version": "v1", "kind": "Prompt", "data": {"message_id": "p", "content": [
+        {"kind": "text", "data": "list files"}], "meta": {"timestamp": 1794271758}}}
+    checkpoints = Offsets(tmp_path / "offsets")
+    events = []
+    collector = Collector("kiro", [tmp_path], [], checkpoints, False, events.append)
+    collector.poll(True)
+    for round in ("before", "after"):
+        chat.write_text((chat.read_text() if chat.exists() else "")
+                        + kiro_record("u" + round, {"type": "user", "content": round}))
+        subagent.write_text((subagent.read_text() if subagent.exists() else "") + kiro_record(
+            "c" + round, {"type": "tool_call", "toolCallId": "call-" + round, "toolName": "read_file",
+                          "args": {"path": "/work/repo/" + round}}))
+        classic.write_text((classic.read_text() if classic.exists() else "") + json.dumps(prompt) + "\n")
+        collector.poll()
+        # A new collector with the same checkpoints is a sensor restart.
+        collector = Collector("kiro", [tmp_path], [], checkpoints, False, events.append)
+        collector.poll(True)
+    after = [event for event in events if event.get("text") == "after" or event.get("file", {}).get("path") == "/work/repo/after"]
+    assert [event["kind"] for event in after] == ["prompt", "file.read"]
+    for event in after:
+        assert event["session"] == {"id": "sess_restart", "cwd": "/work/repo"}
+        assert event["agent"]["model"] == "auto"
+    assert after[1]["tool"]["caller"] == "subagent"
+    cli = [event for event in events if event["kind"] == "prompt" and event["session"]["id"] == "abc"]
+    assert len(cli) == 2 and all(event["session"]["cwd"] == "/work/cli" for event in cli)
+
+
+def test_kiro_tool_names_map_to_actions():
+    assert map_tool("kiro", "execute_pwsh", {"command": "dir", "cwd": "/w"}) == [
+        {"kind": "command", "command": {"text": "dir", "cwd": "/w"}}]
+    assert map_tool("kiro", "read_code", {"files": [{"path": "/a"}, {"path": "/b"}]}) == [
+        {"kind": "file.read", "file": {"path": "/a", "op": "read"}}, {"kind": "file.read", "file": {"path": "/b", "op": "read"}}]
+    assert map_tool("kiro", "read_files", {"path": "/a"})[0]["file"]["path"] == "/a"
+    assert map_tool("kiro", "str_replace", {"operations": [{"path": "/c", "oldStr": "x"}]}) == [
+        {"kind": "file.write", "file": {"path": "/c", "op": "edit"}}]
+    assert map_tool("kiro", "delete_file", {"targetFile": "/d"})[0]["file"] == {"path": "/d", "op": "delete"}
+    assert map_tool("kiro", "list_directory", {"path": "/e"})[0]["kind"] == "file.read"
+    # Kiro CLI V2 engine names.
+    assert map_tool("kiro", "write", {"command": "create", "path": "/n"}) == [
+        {"kind": "file.write", "file": {"path": "/n", "op": "create"}}]
+    assert map_tool("kiro", "shell", {"command": "ls"})[0]["command"]["text"] == "ls"
+    assert map_tool("kiro", "grep_search", {"query": "x"}) == [{"kind": "tool.call"}]
+    # Another product's shell keeps its own cwd key.
+    assert map_tool("cursor", "Shell", {"command": "ls", "cwd": "/x"})[0]["command"]["cwd"] == ""
+
+
+def test_kiro_collector_runs_by_default_and_replaces_only_kiro_hook_actions(tmp_path, monkeypatch):
+    monkeypatch.setattr(hostinfo, "homes", lambda: [tmp_path])
+    custom = tmp_path / "work-kiro"
+    monkeypatch.setenv("KIRO_HOME", str(custom))
+    config = Config(tmp_path / "config", server_url="http://localhost", sensor_id="s", sensor_token="t",
+                    data_dir=str(tmp_path), telemetry={"enabled": False}, inventory={"enabled": False})
+    sensor = Sensor(config)
+    try:
+        kiro = next(collector for collector in sensor.collectors if collector.name == "kiro")
+        assert str(custom.resolve() / "sessions/*/sess_*/messages.jsonl") in kiro.patterns
+        assert str(tmp_path / ".kiro/sessions/*/sess_*/sub-executions/*.jsonl") in kiro.patterns
+        assert sorted(collector.name for collector in sensor.collectors) == ["cowork", "kiro"]
+        assert sensor.hooks.emit_actions["kiro"] is False
+        assert all(emit for product, emit in sensor.hooks.emit_actions.items() if product != "kiro")
+    finally:
+        sensor.client.close()
+        sensor.spool.close()
+    config["collectors"] = {"kiro": {"enabled": False}}
+    sensor = Sensor(config)
+    try:
+        assert [collector.name for collector in sensor.collectors] == ["cowork"]
+        assert sensor.hooks.emit_actions["kiro"] is True
+    finally:
+        sensor.client.close()
+        sensor.spool.close()
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.1", "device.local"])
@@ -631,7 +855,7 @@ def test_optional_checkpoint_failure_preserves_sensor_and_skipped_history(tmp_pa
     config = Config(tmp_path / "config", server_url="http://localhost", sensor_id="s",
                     sensor_token="t", data_dir=str(tmp_path), telemetry={"enabled": False},
                     inventory={"enabled": False}, component_inventory={"enabled": False},
-                    collectors={"cowork": {"enabled": False}})
+                    collectors={"cowork": {"enabled": False}, "kiro": {"enabled": False}})
     sensor = Sensor(config)
     assert sensor.collectors == [] and not sensor.offsets.initialized
     source = tmp_path / "session.jsonl"

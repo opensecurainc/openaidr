@@ -95,7 +95,7 @@ def test_missing_hook_executable_fails_open_silently(tmp_path, agent, executable
     result = subprocess.run(["/bin/sh", "-c", command], input="{}", text=True, capture_output=True,
                             timeout=3, env={**os.environ, "PATH": ""})
     assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
-    recorded = hook_receipts(hook_runtime.directory(hooks.settings_path(agent)))
+    recorded = hook_receipts(hook_runtime.directory(hooks.settings_path(agent), agent))
     assert len(recorded) == 1
     assert recorded[0]["hook"] == {"hook_event": "PreToolUse", "exit_code": 127, "outcome": "failed",
                                     "execution_id": recorded[0]["hook"]["execution_id"]}
@@ -117,7 +117,7 @@ def test_hook_launch_failures_discard_output_and_record_outcomes(tmp_path, agent
     result = run_hook(["/bin/sh", "-c", command], input="{}", text=True, timeout=3)
     assert (result.stdout, result.stderr) == ("", "")
     assert result.returncode == 0 and not result.timed_out
-    directory = hook_runtime.directory(hooks.settings_path(agent))
+    directory = hook_runtime.directory(hooks.settings_path(agent), agent)
     recorded = hook_receipts(directory)
     assert all(p.stat().st_size == 0 for p in directory.iterdir() if p.is_file())
     assert len(recorded) == 1 and recorded[0]["hook"]["outcome"] == "failed"
@@ -301,7 +301,7 @@ def test_real_hook_connection_and_configuration_errors_are_silent(tmp_path, agen
             cfg.path.write_text("[invalid: yaml")
         result = subprocess.run(["/bin/sh", "-c", command], input="{}", text=True, capture_output=True, timeout=10)
         assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
-    recorded = hook_receipts(hook_runtime.directory(hooks.settings_path(agent)), count=2)
+    recorded = hook_receipts(hook_runtime.directory(hooks.settings_path(agent), agent), count=2)
     assert len(recorded) == 2 and all(e["hook"]["outcome"] == "failed" for e in recorded)
 
 

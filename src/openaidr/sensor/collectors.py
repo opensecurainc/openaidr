@@ -11,7 +11,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from openaidr.core.event import now
 from openaidr.core.files import durable_directory, sync_directory
@@ -24,7 +24,19 @@ PATTERNS = {
     "codex-cli": ".codex/sessions/*/*/*/rollout-*.jsonl",
     "gemini-cli": ".gemini/tmp/*/chats/session-*.json",
     "cowork": "Library/Application Support/Claude/local-agent-mode-sessions/*/*/local_*/audit.jsonl",
+    "kiro": ".kiro/sessions/*/sess_*/messages.jsonl",
 }
+# Kiro IDE and the Kiro CLI V3 engine keep each chat in
+# <Kiro directory>/sessions/<workspace hash>/sess_<id>/: messages.jsonl for the
+# chat and sub-executions/<id>.jsonl for sub-agents. The Kiro CLI V2 engine, the
+# default in Kiro CLI 3.1, writes sessions/cli/<id>.jsonl with <id>.json beside it.
+KIRO_TAILS = ("sessions/*/sess_*/messages.jsonl", "sessions/*/sess_*/sub-executions/*.jsonl",
+              "sessions/cli/*.jsonl")
+
+
+def kiro_patterns(root):
+    """Session file patterns for one Kiro directory (``~/.kiro`` or ``KIRO_HOME``)."""
+    return [str(Path(root) / tail) for tail in KIRO_TAILS]
 MAX_PARSERS = 64
 MAX_PENDING_BYTES = 256 << 10
 INJECTED = (
@@ -94,6 +106,11 @@ class Parser:
         )
         self.session = {"id": "-".join(Path(path).stem.split("-")[-5:])}
         self.session_known = False
+        self.kiro_subagent = False
+        self.kiro_time = None
+        # A restored checkpoint keeps only the session ID; Kiro's details are
+        # read again once per parser, after every sensor restart.
+        self.kiro_loaded = False
         self.agent = {"product": product}
         self.pending = {}
         self.pending_bytes = 0
@@ -125,12 +142,15 @@ class Parser:
                 part += 1
                 event_part = part
             tool_id = event.get("tool", {}).get("call_id")
+            # Later files of one multi-file Kiro call need their own identity.
+            action = event.pop("_tool_action", 0)
             if isinstance(tool_id, str) and tool_id:
                 logical_id = _identity(
                     self.product,
                     self.session["id"],
                     "result" if event["kind"] == "tool.result" else "call",
                     tool_id,
+                    *((action,) if action else ()),
                 )
             else:
                 logical_id = _identity(
@@ -217,6 +237,8 @@ class Parser:
                 if self.product == "claude-code"
                 else self.cowork(record, line)
                 if self.product == "cowork"
+                else self.kiro(record, line)
+                if self.product == "kiro"
                 else self.codex(record, line)
             )
         except (AttributeError, KeyError, TypeError, ValueError):
@@ -237,6 +259,159 @@ class Parser:
             if record.get("_audit_redactions"):
                 event.setdefault("_evidence_gaps", []).append("content_redacted")
         return events
+
+    def kiro_session(self):
+        """Session identity from the folder name and Kiro's session.json.
+
+        Records carry no session ID. A sub-agent file belongs to its parent
+        chat, and its tool calls are marked as made by a sub-agent.
+        """
+        path = Path(self.path)
+        subagent = path.parent.name == "sub-executions"
+        folder = path.parent.parent if subagent else path.parent
+        try:
+            details = json.loads((folder / "session.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            details = {}
+        details = details if isinstance(details, dict) else {}
+        paths = details.get("workspacePaths")
+        cwd = paths[0] if isinstance(paths, list) and paths and isinstance(paths[0], str) else ""
+        model = details.get("modelId") if isinstance(details.get("modelId"), str) else ""
+        return folder.name, cwd, model, subagent
+
+    def kiro_tool_call(self, base, call_id, name, args):
+        """One event per action: a call that names several files records each file."""
+        events = []
+        for index, action in enumerate(map_tool(self.product, name, args)):
+            event = copy.deepcopy(base)
+            event.update(action)
+            event["tool"] = {
+                "name": name,
+                "call_id": call_id or "",
+                "input": args,
+                "caller": "subagent" if self.kiro_subagent else "",
+            }
+            if "command" in event and not event["command"].get("cwd"):
+                event["command"]["cwd"] = self.session.get("cwd", "")
+            if index:
+                event["_tool_action"] = index
+            events.append(event)
+        self.remember(call_id, events[0] if len(events) == 1 else {"tool": {"name": name}})
+        return events
+
+    def kiro_tool_result(self, base, call_id, output, is_error):
+        call = self.pop_call(call_id)
+        event = copy.deepcopy(base)
+        event.update(
+            kind="tool.result",
+            tool={
+                "name": call.get("tool", {}).get("name", "unknown"),
+                "call_id": call_id or "",
+                "output": output,
+                "is_error": is_error,
+            },
+        )
+        if not call:
+            event["_evidence_gaps"] = ["missing_tool_call"]
+        if call.get("command"):
+            event["command"] = call["command"]
+        return event
+
+    def kiro_classic(self, r, line):
+        """The Kiro CLI V2 engine: Prompt, AssistantMessage and ToolResults records."""
+        data = r.get("data")
+        if not isinstance(data, dict):
+            self.record_gaps.append("malformed_record")
+            return []
+        if not self.kiro_loaded:
+            self.kiro_loaded = True
+            path = Path(self.path)
+            try:
+                details = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                details = {}
+            cwd = details.get("cwd") if isinstance(details, dict) and isinstance(details.get("cwd"), str) else ""
+            self.session = {"id": path.stem, "cwd": cwd}
+            self.session_known = True
+            self.agent = {"product": self.product, "version": ""}
+        # Only prompts carry a time (Unix seconds); later records of the turn reuse it.
+        meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+        stamp = meta.get("timestamp")
+        if isinstance(stamp, (int, float)) and not isinstance(stamp, bool):
+            self.kiro_time = datetime.fromtimestamp(stamp, timezone.utc).isoformat().replace("+00:00", "Z")
+        base = self.base({"id": data.get("message_id") or "", "timestamp": self.kiro_time}, line)
+        out = (
+            [dict(copy.deepcopy(base), kind="session.start")]
+            if self.fresh and not self.started
+            else []
+        )
+        self.started = True
+        content = data.get("content")
+        blocks = [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+        texts = [block["data"] for block in blocks
+                 if block.get("kind") == "text" and isinstance(block.get("data"), str) and block["data"].strip()]
+        kind = r.get("kind")
+        if kind == "Prompt" and texts:
+            out.append(dict(copy.deepcopy(base), kind="prompt", text="\n".join(texts)))
+        elif kind == "AssistantMessage":
+            if texts:
+                out.append(dict(copy.deepcopy(base), kind="response", text="\n".join(texts)))
+            for block in blocks:
+                use = block.get("data")
+                if block.get("kind") == "toolUse" and isinstance(use, dict):
+                    out.extend(self.kiro_tool_call(base, use.get("toolUseId"), use.get("name") or "", use.get("input")))
+        elif kind == "ToolResults":
+            for block in blocks:
+                result = block.get("data")
+                if block.get("kind") != "toolResult" or not isinstance(result, dict):
+                    continue
+                parts = result.get("content")
+                parts = [part for part in parts if isinstance(part, dict)] if isinstance(parts, list) else []
+                output = "\n".join(part["data"] if isinstance(part.get("data"), str) else json.dumps(part.get("data"))
+                                   for part in parts)
+                out.append(self.kiro_tool_result(base, result.get("toolUseId"), output,
+                                                 result.get("status") != "success"))
+        return out
+
+    def kiro(self, r, line):
+        if "payload" not in r and "kind" in r:
+            return self.kiro_classic(r, line)
+        payload = r.get("payload")
+        if not isinstance(payload, dict):
+            self.record_gaps.append("malformed_record")
+            return []
+        if not self.kiro_loaded:
+            self.kiro_loaded = True
+            session_id, cwd, model, self.kiro_subagent = self.kiro_session()
+            self.session = {"id": session_id, "cwd": cwd}
+            self.session_known = True
+            self.agent = {"product": self.product, "version": "", "model": model}
+            # The chat's own file starts the session; a sub-agent file does not.
+            self.started = self.started or self.kiro_subagent
+        base = self.base(r, line)
+        out = (
+            [dict(copy.deepcopy(base), kind="session.start")]
+            if self.fresh and not self.started
+            else []
+        )
+        self.started = True
+        kind = payload.get("type")
+        content = payload.get("content")
+        if kind == "user" and not self.kiro_subagent:
+            if isinstance(content, str) and content.strip():
+                out.append(dict(copy.deepcopy(base), kind="prompt", text=content))
+        elif kind == "assistant":
+            # Reasoning records hold only a placeholder; Say records are the reply.
+            if payload.get("operationType") == "Say" and isinstance(content, str) and content.strip():
+                out.append(dict(copy.deepcopy(base), kind="response", text=content))
+        elif kind == "tool_call":
+            out.extend(self.kiro_tool_call(base, payload.get("toolCallId"), payload.get("toolName") or "",
+                                           payload.get("args")))
+        elif kind == "tool_result":
+            out.append(self.kiro_tool_result(base, payload.get("toolCallId"),
+                                             content_text(content, gaps=self.record_gaps),
+                                             payload.get("success") is False))
+        return out
 
     def claude(self, r, line):
         if r.get("type") not in ("user", "assistant"):
@@ -715,6 +890,8 @@ class Collector:
         self.patterns = [str(Path(h) / PATTERNS[product]) for h in homes] + list(
             extra or []
         )
+        if product == "kiro":
+            self.patterns = [pattern for h in homes for pattern in kiro_patterns(Path(h) / ".kiro")] + list(extra or [])
         if product == "cowork":
             roots = ("AppData/Roaming/Claude", "AppData/Local/Claude") if sys.platform == "win32" else ("Library/Application Support/Claude",)
             self.patterns = [str(Path(h) / root / "local-agent-mode-sessions" / tail)

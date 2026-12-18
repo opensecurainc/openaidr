@@ -982,7 +982,8 @@ def test_project_metadata_heartbeat_repairs_history_without_replaying_usage(dash
     monkeypatch.setattr(integrations, "configured_paths", lambda config, agent: [tmp_path / "default-account/config.toml"])
     config = SensorConfig(tmp_path / "sensor.yaml", server_url="http://localhost", sensor_id=str(device["id"]),
         tenant_id=str(device["tenant_id"]), sensor_token=token, data_dir=str(tmp_path / "data"),
-        telemetry={"enabled": False}, inventory={"enabled": False}, collectors={"cowork": {"enabled": False}})
+        telemetry={"enabled": False}, inventory={"enabled": False},
+        collectors={"cowork": {"enabled": False}, "kiro": {"enabled": False}})
     sensor = Sensor(config)
     (tmp_path / "data/hook-health-directories.json").write_text(json.dumps([str(home / "openaidr-hook-health")]))
     sent = []

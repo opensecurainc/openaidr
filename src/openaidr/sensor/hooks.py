@@ -42,7 +42,7 @@ import tomlkit.exceptions
 import tomlkit.items
 import yaml
 from openaidr.core.event import now
-from openaidr.core.hook_protocol import APP_EVENTS, PRODUCTS, ROUTES, controls, normalize
+from openaidr.core.hook_protocol import APP_EVENTS, PRODUCTS, ROUTES, controls, grok_compat, normalize
 from openaidr.core.files import atomic_write
 from openaidr.core.protocol import AGENT_HOOK_TIMEOUTS_NS, HOOK_TIMEOUT_SECONDS, HOOK_WORK_TIMEOUT_SECONDS, WINDOWS_AGENT_HOOK_TIMEOUT_SECONDS
 from openaidr.core.reasoning import reasoning_effort
@@ -52,9 +52,14 @@ from .settings_files import content_hash, edit_settings, publication_state
 from openaidr.core.toolmap import map_tool
 from .collectors import content_text
 from .local_http import BoundedThreadingMixIn, HookAdmissionMixIn, LoopbackHTTPServer, loopback_host
-from . import hook_runtime, workbuddy
+from . import hook_runtime, kiro, workbuddy
 
 AGENTS = tuple(PRODUCTS)
+# Agents recorded another way whose hooks are no longer installed. Kiro is read
+# from its session files: Kiro shows a chat card for every hook run. They stay
+# in AGENTS so status, removal and hooks already running keep working.
+RETIRED = frozenset({"kiro"})
+INSTALLABLE = tuple(agent for agent in AGENTS if agent not in RETIRED)
 # Callers without a timeout owner get a decision only if evaluation finishes
 # within this grace after the check deadline (response formatting time).
 LEGACY_RESULT_GRACE_SECONDS = 0.05
@@ -106,7 +111,14 @@ HOMES = {
     "opencode": ("OPENCODE_CONFIG_DIR", ".config/opencode", "plugins/openaidr.js"),
     "hermes": ("HERMES_HOME", ".hermes", "config.yaml"),
     "workbuddy": ("WORKBUDDY_CONFIG_DIR", ".workbuddy-ai", "settings.json"),
+    "kiro": ("KIRO_HOME", kiro.DEFAULT, "hooks/openaidr.json"),
+    # Grok Build loads every *.json file directly in $GROK_HOME/hooks.
+    "grok": ("GROK_HOME", ".grok", "hooks/openaidr.json"),
 }
+# Hooks the user turned off in Grok Build's /hooks browser, by hook name.
+GROK_DISABLED = "disabled-hooks"
+# Grok names each global hook "global/<file stem>:<event>[group].hooks[handler]".
+GROK_HOOK_NAME = "global/openaidr:"
 # The recorded OpenCode global directory. ``homes["opencode"]`` holds
 # OPENCODE_CONFIG_DIR when set, which OpenCode loads in addition to it.
 OPENCODE_GLOBAL = "opencode_global"
@@ -120,11 +132,18 @@ def _opencode_global_home():
 
 def _environment_home(agent):
     variable, default, _ = HOMES[agent]
+    if agent == "kiro":
+        # Kiro ignores a relative KIRO_HOME and one that holds the home directory.
+        root = kiro.environment_root()
+        return root.resolve() if root else None
     # Codex canonicalizes CODEX_HOME, and its trust keys use that path; the
     # default ~/.codex is used as is. Claude Code's directory follows suit.
     value = os.environ.get(variable) if variable else None
     if agent == "workbuddy" and value:
         value = value.strip()
+    if agent == "grok" and value and not Path(value).is_absolute():
+        # Grok uses a relative GROK_HOME from each session's own directory.
+        return None
     if agent == "opencode" and not value:
         return _opencode_global_home()
     return Path(value).expanduser().resolve() if value else None
@@ -183,8 +202,10 @@ def profile_homes(agent, config=None):
     one of Hermes' profile identity files. OpenCode loads its global
     directory in every session and adds OPENCODE_CONFIG_DIR only in sessions
     that set it; its plugin registers once per OpenCode instance when both
-    directories have it. Copilot, Cursor and Antigravity each load one
-    user-level directory, and WorkBuddy editions are found by ``agent_paths``.
+    directories have it. Grok Build, like Kiro, uses ``~/.grok`` unless a
+    session sets GROK_HOME, so both are covered. Copilot, Cursor and
+    Antigravity each load one user-level directory, and WorkBuddy editions are
+    found by ``agent_paths``.
     """
     home = Path.home()
     if agent == "hermes":
@@ -194,6 +215,9 @@ def profile_homes(agent, config=None):
                 if path.is_dir() and any((path / name).is_file() for name in HERMES_PROFILE_FILES)]
     if agent == "opencode":
         return [_opencode_global_home() or recorded_home(config, OPENCODE_GLOBAL) or home / HOMES[agent][1]]
+    if agent in ("kiro", "grok"):
+        # KIRO_HOME and GROK_HOME apply only to sessions that set them.
+        return [home / HOMES[agent][1]]
     if agent != "claude":
         return []
     default = home / ".claude"
@@ -308,12 +332,20 @@ def detect_apps(config=None):
     result = {}
     home = Path.home()
     for agent in APP_EVENTS:
+        if agent == "grok":
+            result[agent] = grok_installed(config)
+            continue
         directories = ([home / ".gemini" / name for name in ("antigravity", "antigravity-cli", "antigravity-ide")]
                        if agent == "antigravity" else [agent_home(agent, config)])
-        if sys.platform == "win32" and agent in ("cursor", "antigravity"):
+        if agent == "kiro":
+            directories += profile_homes(agent, config)
+        if sys.platform == "win32" and agent in ("cursor", "antigravity", "kiro"):
             local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData/Local")
-            directories.append(local / ("cursor-agent" if agent == "cursor" else "agy/bin"))
-        names = {"cursor": ("cursor", "cursor-agent"), "antigravity": ("agy", "antigravity")}.get(agent, (agent,))
+            directories.append(local / {"cursor": "cursor-agent", "antigravity": "agy/bin", "kiro": "Programs/Kiro"}[agent])
+        if sys.platform.startswith("linux") and agent == "kiro":
+            directories.append(Path("/opt/kiro"))
+        names = {"cursor": ("cursor", "cursor-agent"), "antigravity": ("agy", "antigravity"),
+                 "kiro": ("kiro", "kiro-cli")}.get(agent, (agent,))
         found = any(path.is_dir() for path in directories) or any(shutil.which(name) for name in names)
         for directory in BINARY_DIRECTORIES + ("~/.opencode/bin",):
             for name in names:
@@ -322,11 +354,25 @@ def detect_apps(config=None):
         if agent == "copilot":
             found = found or any(any((home / folder / "extensions").glob("github.copilot-chat-*"))
                                  for folder in (".vscode", ".vscode-insiders"))
-        if sys.platform == "darwin" and agent in ("cursor", "antigravity"):
+        if sys.platform == "darwin" and agent in ("cursor", "antigravity", "kiro"):
             found = found or any((base / (agent.capitalize() + ".app")).is_dir()
                                  for base in (Path("/Applications"), home / "Applications"))
         result[agent] = bool(found)
     return result
+
+
+def grok_installed(config=None):
+    """Grok Build's installers place ``grok`` in ``$GROK_HOME/bin``; WinGet adds a link.
+
+    A ``~/.grok`` directory alone is not evidence: other Grok clients use it.
+    """
+    name = "grok.exe" if os.name == "nt" else "grok"
+    homes = [agent_home("grok", config), *profile_homes("grok", config)]
+    candidates = [home / "bin" / name for home in homes]
+    if sys.platform == "win32":
+        local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
+        candidates.append(local / "Microsoft/WinGet/Links" / name)
+    return any(path.is_file() and os.access(path, os.X_OK) for path in candidates)
 
 
 def load_settings(path, *, text=None):
@@ -483,7 +529,7 @@ def command_args(executable, event, agent="claude", config_path=None):
 def command_line(executable, event, agent="claude", config_path=None, *, health_dir=None):
     return hook_runtime.command(
         command_args(executable, event, agent, config_path),
-        health_dir or hook_runtime.directory(settings_path(agent)), agent, event,
+        health_dir or hook_runtime.directory(settings_path(agent), agent), agent, event,
         windows=os.name == "nt",
         socket_path=native_socket(config_path),
     )
@@ -569,7 +615,9 @@ def install(path, executable="openaidr", agent="claude", config_path=None, *, ex
             config_toml=None):
     """Install or repair our hooks. ``explicit`` is a person asking for them
     (CLI or administrator command); only that re-enables handlers the user
-    turned off in Codex or Antigravity. Automatic setup passes the default."""
+    turned off in Codex, Antigravity, Kiro or Grok Build. Automatic setup passes the default."""
+    if agent in RETIRED:
+        raise ValueError(f"{PRODUCTS[agent]} is recorded from its session files; OpenAIDR no longer installs its hooks")
     if agent == "codex":
         return install_codex(path, executable, config_toml, config_path=config_path, explicit=explicit)
     if agent == "opencode":
@@ -616,6 +664,8 @@ def install(path, executable="openaidr", agent="claude", config_path=None, *, ex
         files.write(path, settings_text(path, settings))
 
     edit_settings([path], update)
+    if agent == "grok" and explicit:
+        enable_grok_hooks(path)
     if agent == "claude":
         record_result_capability(config_path, agent)
 
@@ -632,6 +682,10 @@ def uninstall(path, agent="claude", config_toml=None, *, config_path=None):
         from . import hook_opencode
 
         return hook_opencode.uninstall(path, config_path)
+    if agent == "kiro":
+        from . import hook_kiro
+
+        return hook_kiro.uninstall(path, config_path)
     path = Path(path)
 
     def update(files):
@@ -649,6 +703,11 @@ def uninstall(path, agent="claude", config_toml=None, *, config_path=None):
                         del hooks[event]
             if (not hooks and agent not in ("copilot", "cursor")) or (agent == "antigravity" and set(hooks) <= {"enabled"}):
                 settings.pop(key, None)
+        if agent == "grok" and not settings:
+            # This file is ours alone; Grok would otherwise load an empty file.
+            if files.text(path):
+                files.delete(path)
+            return
         files.write(path, settings_text(path, settings))
 
     edit_settings([path], update)
@@ -661,6 +720,10 @@ def present(path=None, agent="claude"):
         from . import hook_opencode
 
         return hook_opencode.present(path or settings_path(agent))
+    if agent == "kiro":
+        from . import hook_kiro
+
+        return hook_kiro.present(path or settings_path(agent))
     try:
         settings = load_settings(path or settings_path(agent))
     except (OSError, ValueError):
@@ -671,7 +734,27 @@ def present(path=None, agent="claude"):
     )
 
 
+def grok_disabled_names(path):
+    """Our hook names listed in Grok Build's ``disabled-hooks`` beside ``hooks/``."""
+    try:
+        lines = (Path(path).parent.parent / GROK_DISABLED).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    return [line.strip() for line in lines if line.strip().startswith(GROK_HOOK_NAME)]
+
+
+def enable_grok_hooks(path):
+    """Remove our hook names from ``disabled-hooks``, keeping every other line."""
+    target = Path(path).parent.parent / GROK_DISABLED
+    if not grok_disabled_names(path):
+        return
+    lines = target.read_text(encoding="utf-8").splitlines(keepends=True)
+    atomic_write(target, "".join(line for line in lines if not line.strip().startswith(GROK_HOOK_NAME)))
+
+
 def settings_disabled(settings, agent, path=None):
+    if agent == "grok":
+        return bool(path and grok_disabled_names(path))
     if agent == "antigravity":
         return isinstance(settings.get("openaidr"), dict) and settings["openaidr"].get("enabled") is False
     if agent == "copilot" and path and Path(path).parent.name == "hooks":
@@ -685,6 +768,10 @@ def file_disabled(path, agent):
     """Whether this settings file turns off hooks; unreadable files are not."""
     if agent == "opencode":
         return False
+    if agent == "kiro":
+        from . import hook_kiro
+
+        return hook_kiro.disabled(path)
     try:
         return settings_disabled(load_settings(path), agent, path)
     except (OSError, ValueError):
@@ -706,6 +793,10 @@ def coverage(path=None, agent="claude"):
         from . import hook_opencode
 
         return set(managed_events(agent)) if hook_opencode.available(path or settings_path(agent)) else set()
+    if agent == "kiro":
+        from . import hook_kiro
+
+        return set(managed_events(agent)) if hook_kiro.available(path or settings_path(agent)) else set()
     try:
         settings = load_settings(path or settings_path(agent))
         if settings_disabled(settings, agent, path or settings_path(agent)):
@@ -735,6 +826,10 @@ def current(config_path, agent="claude", path=None):
         from . import hook_opencode
 
         return hook_opencode.current(path, config_path)
+    if agent == "kiro":
+        from . import hook_kiro
+
+        return hook_kiro.current(path, config_path)
     if agent == "codex" and codex_pending_path(path).exists():
         return False
     try:
@@ -791,6 +886,10 @@ def executables(agent="claude", path=None):
         from . import hook_opencode
 
         return hook_opencode.executables(path or settings_path(agent))
+    if agent == "kiro":
+        from . import hook_kiro
+
+        return hook_kiro.executables(path or settings_path(agent))
     found = set()
     try:
         settings = load_settings(path or settings_path(agent))
@@ -1276,6 +1375,8 @@ def status(paths=None, config=None):
             # (they would block every action), so the app is not set up.
             if agent == "workbuddy" and detected[agent] and workbuddy.hook_shell_unavailable():
                 result[agent].update(available=False, shell_unavailable=True)
+            if agent in RETIRED:
+                result[agent]["retired"] = True
             result[agent]["control_events"] = [event for event in managed_events(agent) if controls(PRODUCTS[agent], event)]
         if agent == "hermes":
             # Each profile keeps its own approvals, given in that profile's chat.
@@ -1290,6 +1391,33 @@ def status(paths=None, config=None):
     if codex_disabled(paths.get("codex"), paths.get("codex_config")):
         result["codex"]["disabled"] = True
     return result
+
+
+def retire_pending(config=None):
+    """Whether this account still has hooks or settings to undo for a retired agent."""
+    from . import kiro_trust
+
+    return (any(present(path, agent) for agent in RETIRED for path in agent_paths(agent, config))
+            or kiro_trust.marker_path().is_file())
+
+
+def retire(config):
+    """Remove this sensor's hooks for retired agents and undo their setup.
+
+    Hooks of another sensor configuration are left in place, as removal does.
+    Kiro Workspace Trust, which an earlier version turned off for its hooks,
+    is restored. Failures are logged; recording does not depend on them.
+    """
+    from . import kiro_trust, removal
+
+    for agent in sorted(RETIRED):
+        for path in agent_paths(agent, config):
+            if present(path, agent):
+                try:
+                    removal.remove_hooks(config, agent, path=path)
+                except (OSError, ValueError) as exc:
+                    logging.warning("Could not remove retired %s hooks from %s: %s", agent, path, exc)
+    kiro_trust.apply(kiro_trust.restore)
 
 
 def set_opt_out(config, agent, opted_out, *, profile=None):
@@ -1535,6 +1663,10 @@ class HookServer:
         """``started_ns`` is the hook command's own start time, in wall clock
         nanoseconds, so a decision's latency covers the hop from the agent."""
         begun = time.perf_counter()
+        if product in ("claude-code", "cursor") and grok_compat(p):
+            # Grok Build also runs Claude Code and Cursor hook files, with its own
+            # payload. Its actions are recorded and checked once, by its own hook.
+            return {"decision": "allow", "claude_code": {}, "output": {}}
         try:
             p = normalize(product, p)
         except (ValueError, TypeError):

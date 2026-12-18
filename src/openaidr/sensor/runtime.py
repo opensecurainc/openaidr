@@ -21,7 +21,7 @@ from openaidr.core.enrollment import validate_server_url
 from .tls import client_options, same_origin, validate_ca_certificate
 from . import network_proxy
 from . import hostinfo, hook_runtime, hooks, service
-from .collectors import Collector, Offsets
+from .collectors import Collector, Offsets, kiro_patterns
 from .spool import Spool
 from .health import HealthReporter
 from .telemetry import Telemetry, settings as telemetry_settings
@@ -36,6 +36,15 @@ NOT_ENROLLED = (
 )
 
 HOOK_CONCURRENCY = 8
+# Transcript collectors that run without configuration. Kiro is recorded from
+# its session files, which, unlike its hooks, add nothing to Kiro's chat.
+DEFAULT_COLLECTORS = ("cowork", "kiro")
+
+
+def kiro_roots(config):
+    """Kiro directories besides each user's ~/.kiro: a KIRO_HOME seen or recorded."""
+    root = hooks.agent_home("kiro", config)
+    return [] if root.resolve() == (Path.home() / ".kiro").resolve() else [root]
 
 
 def _discard_policy_rules(response):
@@ -537,14 +546,18 @@ class Sensor:
         self.offsets = Offsets(directory / "offsets.json")
         self.collectors = []
         cfg = config.get("collectors") or {}
-        for product in ("claude-code", "codex-cli", "gemini-cli", "cowork"):
+        for product in ("claude-code", "codex-cli", "gemini-cli", "cowork", "kiro"):
             options = cfg.get(product.replace("-", "_")) or {}
-            if options.get("enabled", product == "cowork"):
+            if options.get("enabled", product in DEFAULT_COLLECTORS):
+                extra = list(options.get("paths", []))
+                if product == "kiro":
+                    # A KIRO_HOME recorded from a shell; ~/.kiro comes from the homes.
+                    extra += [pattern for root in kiro_roots(config) for pattern in kiro_patterns(root)]
                 self.collectors.append(
                     Collector(
                         product,
                         hostinfo.homes(),
-                        options.get("paths", []),
+                        extra,
                         self.offsets,
                         cfg.get("backfill", False),
                         self.emit,
@@ -558,7 +571,7 @@ class Sensor:
             self.host,
             {
                 product: not (cfg.get(product.replace("-", "_")) or {}).get(
-                    "enabled", False
+                    "enabled", product == "kiro"
                 )
                 for product in hooks.PRODUCTS.values()
             },
@@ -830,7 +843,7 @@ class Sensor:
                     self.wake.set()
                 elif typ in ("install_hook", "uninstall_hook"):
                     agent = (command.get("params") or {}).get("agent") or "claude"
-                    agents = list(hooks.AGENTS) if agent == "all" else [agent]
+                    agents = list(hooks.INSTALLABLE if typ == "install_hook" else hooks.AGENTS) if agent == "all" else [agent]
                     if any(name not in hooks.AGENTS for name in agents):
                         raise ValueError("unknown hook agent " + str(agent))
                     for name in agents:
@@ -860,7 +873,7 @@ class Sensor:
         with self.hook_receipts_lock:
             directories = hook_runtime.registered_directories(self.config)
             homes = self.agent_homes()
-            directories.update(hook_runtime.directory(path)
+            directories.update(hook_runtime.directory(path, agent)
                                for agent in hooks.AGENTS for path in hooks.agent_paths(agent, homes))
             for directory in directories:
                 hook_runtime.collect(directory, self.emit, sensor_id=self.config["sensor_id"],
@@ -1057,6 +1070,12 @@ class Sensor:
                 errors.append(exc)
                 stop.set()
 
+        try:
+            # Kiro is recorded from its session files; undo an earlier version's Kiro hooks.
+            if hooks.retire_pending(self.config):
+                hooks.retire(self.config)
+        except Exception as exc:
+            logging.warning("Could not remove retired agent hooks: %s", exc)
         funcs = [self.hooks.run, self.ship_loop, self.heartbeat_loop, self.hook_receipts_loop] + [
             c.run for c in self.collectors
         ]

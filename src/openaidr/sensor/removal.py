@@ -134,7 +134,11 @@ def remove_hooks(config, agent, *, path=None, config_toml=None):
         return
     path = path or hooks.settings_path(agent, config)
     if not path.exists():
-        hook_runtime.cleanup(hook_runtime.directory(path), agent, config.path)
+        hook_runtime.cleanup(hook_runtime.directory(path, agent), agent, config.path)
+        if agent == "kiro":
+            from . import kiro_trust
+
+            kiro_trust.apply(kiro_trust.restore)
         return
     # Another manually configured sensor can share the user's agent settings.
     # Leave its handlers untouched rather than removing all OpenAIDR hooks.
@@ -142,6 +146,10 @@ def remove_hooks(config, agent, *, path=None, config_toml=None):
         from . import hook_opencode
 
         commands = hook_opencode.read(path)["commands"].values() if hook_opencode.present(path) else []
+    elif agent == "kiro":
+        from . import hook_kiro
+
+        commands = hook_kiro.commands(path).values() if hook_kiro.present(path) else []
     else:
         document = hooks.load_settings(path)
         events = document.get("openaidr" if agent == "antigravity" else "hooks")

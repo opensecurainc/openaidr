@@ -243,6 +243,7 @@ def test_default_and_project_file_discovery_is_bounded(tmp_path, monkeypatch):
         project / ".mcp.json",
         project / ".cursor/mcp.json",
         project / ".codex/config.toml",
+        project / ".kiro/settings/mcp.json",
     ]
     for path in [
         *paths,
@@ -251,6 +252,7 @@ def test_default_and_project_file_discovery_is_bounded(tmp_path, monkeypatch):
     ]:
         write(path, "")
     monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setattr(inventory.sys, "platform", "darwin")
     monkeypatch.setenv("CODEX_HOME", str(custom))
     expand = inventory._Scan.expand
     monkeypatch.setattr(

@@ -665,8 +665,12 @@ def setup(config, *, require_control=False, match_version=False):
     # up and checked on its own; the agent-wide state covers all of them.
     targets = [(agent, path, hooks.codex_config_path(config),
                 {**hook_state[agent], **hooks.path_state(path, agent)})
-               for agent in (*integrations.AGENTS, *hooks.APP_EVENTS) if agent != "codex"
+               for agent in (*integrations.AGENTS, *hooks.APP_EVENTS)
+               if agent != "codex" and agent not in hooks.RETIRED
                for path in hooks.agent_paths(agent, config)]
+    # Kiro is recorded from its session files; remove hooks an earlier version added.
+    if hooks.retire_pending(config):
+        attempt("hooks.retire", lambda: hooks.retire(config), agents=sorted(hooks.RETIRED))
     codex_paths = hooks.codex_paths(config)
     profiles = hooks.codex_profiles(config, codex_paths)
     profiles[0]["available"] |= detected["codex_available"]

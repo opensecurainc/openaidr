@@ -86,7 +86,7 @@ def test_codex_profiles_discovery_setup_controls_and_removal(tmp_path, monkeypat
     assert all('model = "preserved"' in (profile / "config.toml").read_text() for profile in profiles)
 
 
-@pytest.mark.parametrize("agent", hooks.AGENTS)
+@pytest.mark.parametrize("agent", hooks.INSTALLABLE)
 def test_desktop_guardrail_setup_preserves_profiles_and_opt_out(tmp_path, monkeypatch, sensor_executable, agent):
     cfg = sensor_config(tmp_path)
     profile = tmp_path / "custom profile" / agent
@@ -115,6 +115,7 @@ def test_desktop_guardrail_setup_preserves_profiles_and_opt_out(tmp_path, monkey
     assert installed["installed"] and installed["available"] and not installed["opted_out"]
     assert installed["config_exists"] and installed["config_path"] == str(path)
     assert call("guardrails.configuration") == {"path": str(path.resolve())}
+    # Kiro hooks observe only; every other agent can restrict tool calls.
     assert "PreToolUse" in installed["control_events"]
     if agent == "hermes":
         assert installed["approval_pending"] and not hooks.hermes_approved(path)

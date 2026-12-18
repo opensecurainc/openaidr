@@ -20,6 +20,13 @@ from test_store import db as db, tenant, sensor
 from lifecycle_fixtures import finding, investigation
 
 
+def test_lifecycle_accepts_current_migrations_and_requires_agent_constraint(db):
+    life.require_supported_schema(db)
+    db.execute("DELETE FROM schema_migrations WHERE version=163")
+    with pytest.raises(ValueError, match='storage inventory'):
+        life.require_supported_schema(db)
+
+
 @pytest.fixture
 def configured(db):
     url = os.environ.get('OPENAIDR_TEST_REGISTER_URL')
