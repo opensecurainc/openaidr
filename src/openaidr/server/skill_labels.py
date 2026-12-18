@@ -83,7 +83,8 @@ def published(st, tenant, hashes):
     stored = {row["sha256"]: row for row in rows}
     inputs = st.many(BASE + """SELECT g.id AS sha256,g.name,g.description,g.agents,b.manifest,b.report
         FROM grouped g JOIN skill_bundles b ON b.tenant_id=$1 AND b.sha256=g.id
-        WHERE g.bundle_complete AND b.status='complete' AND b.report IS NOT NULL
+        WHERE g.bundle_complete AND (b.status='complete' OR b.rescan_report_status IN ('complete','stale'))
+        AND b.report IS NOT NULL
         AND g.id=ANY($2::text[])""", tenant, list(stored))
     result = {}
     for item in inputs:

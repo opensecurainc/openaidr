@@ -33,7 +33,7 @@ def save(st, tenant, cfg, buffer, data, actor):
             current = read(st, tenant, cfg, buffer)
             require(current["worker_available"], "Update or start the skill scanner before enabling model analysis.", 409)
             require(current["key_configured"], "Configure the tenant Intelligence service connection first.", 409)
-        with st.transaction() as conn:
+        with skill_llm.queue_transaction(st, tenant) as conn:
             st.execute("INSERT INTO tenant_skill_llm_settings(tenant_id) VALUES($1) ON CONFLICT DO NOTHING", tenant, conn=conn)
             previous = st.one("SELECT mode FROM tenant_skill_llm_settings WHERE tenant_id=$1 FOR UPDATE", tenant, conn=conn)
             st.execute("UPDATE tenant_skill_llm_settings SET mode=$2,updated_at=now() WHERE tenant_id=$1", tenant, mode, conn=conn)
@@ -42,11 +42,11 @@ def save(st, tenant, cfg, buffer, data, actor):
                 # never an accepted lease, prior attempt or retained profile.
                 if previous["mode"] != "pilot":
                     st.execute("DELETE FROM skill_llm_jobs WHERE tenant_id=$1 AND profile=$2 "
-                               "AND status='pending' AND lease_id IS NULL", tenant, buffer.llm_profile, conn=conn)
+                               "AND status='pending' AND lease_id IS NULL AND lease_until IS NULL", tenant, buffer.llm_profile, conn=conn)
                 pending = st.scalar("SELECT count(*) FROM skill_llm_jobs WHERE tenant_id=$1 AND profile=$2 "
                                     "AND status IN ('pending','running')", tenant, buffer.llm_profile, conn=conn)
                 if not pending:
-                    skill_llm.schedule(st, tenant, buffer.llm_profile, limit=skill_llm.PILOT_SIZE, conn=conn)
+                    skill_llm.schedule(st, tenant, buffer.llm_profile, limit=skill_llm.PILOT_SIZE, customer=True, conn=conn)
                 require(st.scalar("SELECT count(*) FROM skill_llm_jobs WHERE tenant_id=$1 AND profile=$2 "
                                   "AND status IN ('pending','running')", tenant, buffer.llm_profile, conn=conn),
                         "No eligible collected bundles. Wait for a sensor upload or select automatic scanning.", 409)
