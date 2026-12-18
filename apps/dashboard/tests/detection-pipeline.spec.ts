@@ -149,7 +149,7 @@ test("disabled detection explains zero inspections and lists session eligibility
   const ids = [1, 2].map((n) => `a0b0c0d0-e0f0-4a0b-8c0d-${String(n).padStart(12, "0")}`);
   const decisions = [
     { status: "eligible", reason: "worker_unavailable", owner: { id: "owner", name: "Verified person", email: "person@example.test" }, history_available: true },
-    { status: "waiting", reason: "evaluation_pending", owner: null, history_available: false },
+    { status: "selected", reason: "credit_limited", owner: null, history_available: false },
   ];
   const requests: string[] = [];
   await page.route("**/api/v1/detections/eligibility?**", async (route) => {
@@ -178,6 +178,7 @@ test("disabled detection explains zero inspections and lists session eligibility
   await expect(eligibility).toContainText("Recent user history available");
   await eligibility.getByRole("button", { name: /Load more/ }).click();
   await expect(eligibility).toContainText("captured-person");
+  await expect(eligibility).toContainText("This investigation is queued until enough credits are available.");
   await expect(eligibility).toContainText("Reported OS user; ownership unverified");
   await expect(eligibility).toContainText("Session evidence only");
   await expect(eligibility.getByRole("link").first()).toHaveAttribute("href", `/sessions/${ids[0]}`);

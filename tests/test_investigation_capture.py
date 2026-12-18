@@ -9,7 +9,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from openaidr_api_client.client import Connection
-from openaidr.server import detection_selection, investigation_admission as admission
+from openaidr.server import detection_eligibility as eligibility, detection_selection, investigation_admission as admission
 from openaidr.server import investigation_evidence as evidence, investigation_recovery as recovery
 from openaidr.server import investigation_submissions as submissions, raw_retention
 from openaidr.server import session_aggregation as aggregation, session_investigator as inv
@@ -61,6 +61,26 @@ def claim(db, account):
     with db.transaction() as conn:
         detection_selection.record(db, tid, session, settings, 100, 5, "signal", conn)
         return admission.claim(db, job, connection, "test", expected_rate_version="test-rate", conn=conn)
+
+
+def test_only_queued_complete_jobs_report_a_credit_block(db, account):
+    tenant_id = account[0].tenant_id
+    settings = aggregation.get_settings(db, tenant_id)
+    now = db.scalar("SELECT clock_timestamp()")
+    row = dict(stored={"routing": {"status": "queued"}}, sensor_disabled=False, deleted_at=None,
+               registration_id=None, finalization_error=None, dirty=False, settings_version=settings["version"],
+               next_evaluation_at=None, evaluated_at=now, owner_id=None, job_id=new_id(), job_state="queued", job_protocol=4)
+
+    def reason(**changes):
+        with db.transaction() as conn:
+            budget = eligibility._Budget(db, tenant_id, conn)
+            return eligibility._assessment({**row, **changes}, settings, now, budget)["reason"]
+
+    assert reason() == "queued"
+    assert claim(db, account)
+    assert reason() == "credit_limited"
+    assert reason(job_state="running") == "running"
+    assert reason(job_protocol=3) == "queued"
 
 
 @pytest.mark.parametrize("large,base,seconds", [
