@@ -739,6 +739,17 @@
         "apps/dashboard/tests/skills-inventory.spec.ts",
         "docs/guide.md"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "895efdda9cf81a14c5378a8bffbc48c498f0f6d6",
+      "source_base_commit": "c5954a8d5a0bdb8e0635379c2b967b2f1f0bd955",
+      "target_base_commit": "5f7ae1f486347eb04e3bb9d660abc705db1de4e2",
+      "paths": [
+        "src/openaidr/server/investigation_controller.py",
+        "src/openaidr/server/migrations/0195_investigation_submission_status.sql",
+        "tests/test_investigation_storage.py"
+      ]
     }
   ]
 }

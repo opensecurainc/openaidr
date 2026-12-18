@@ -150,7 +150,7 @@ def test_missing_lower_migration_applies_after_storage(db):
 def test_submission_identity_tenant_binding_and_recovery_metadata(db):
     tid, other = tenant(db)["id"], tenant(db)["id"]
     ident = attempt(db, tid, protocol=4)
-    for value in ({}, {"request_id": None}, {"request_id": new_id()}, []):
+    for value in ({}, {"request_id": None}, {"request_id": new_id()}, [], ident):
         with pytest.raises(CheckViolation):
             submission(db, ident, tid, request=value)
     with pytest.raises(CheckViolation):
@@ -158,7 +158,8 @@ def test_submission_identity_tenant_binding_and_recovery_metadata(db):
     with pytest.raises(ForeignKeyViolation):
         submission(db, ident, other)
     submission(db, ident, tid)
-    for assignment in ("origin='https://other.example.test'", "request='{}'", "request_sha256=repeat('d',64)",
+    for assignment in ("origin='https://other.example.test'", "request='{}'", "request=request || ' '",
+                       "attempt_id=gen_random_uuid()", "created_at=created_at+interval '1 second'", "request_sha256=repeat('d',64)",
                        "remote_id=gen_random_uuid()", "remote_status='unknown'"):
         with pytest.raises(CheckViolation):
             db.execute(f"UPDATE session_investigation_submissions SET {assignment} WHERE attempt_id=$1", ident)
@@ -177,6 +178,21 @@ def test_submission_identity_tenant_binding_and_recovery_metadata(db):
     current = db.one("SELECT * FROM session_investigation_submissions WHERE attempt_id=$1", ident)
     for field in ("request", "request_sha256", "origin", "api_tenant_id", "remote_id"):
         assert current[field] == saved[field]
+
+
+def test_status_poll_does_not_read_large_stored_evidence(db):
+    tid = tenant(db)["id"]
+    ident = attempt(db, tid, protocol=4)
+    # Store the 2 MiB input out of line without compression so reading it
+    # requires more than 256 database blocks regardless of wall-clock speed.
+    db.execute("ALTER TABLE session_investigation_submissions ALTER COLUMN request SET STORAGE EXTERNAL")
+    submission(db, ident, tid, request={"request_id": ident, "evidence": "x" * (2 << 20)})
+    update = """UPDATE session_investigation_submissions SET remote_id=attempt_id,
+        remote_status='running',checked_at=clock_timestamp() WHERE attempt_id=$1"""
+    with db.transaction() as conn:
+        db.execute(update, ident, conn=conn)
+        plan = db.scalar("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) " + update, ident, conn=conn)[0]["Plan"]
+    assert plan["Shared Hit Blocks"] + plan["Shared Read Blocks"] < 128
 
 
 def test_submission_reads_need_no_steps_and_keep_evidence_immutable(db):
@@ -238,3 +254,23 @@ def test_request_canonical_bytes_survive_postgres(db, number):
     actual = row["request"]
     assert actual == raw
     assert hashlib.sha256(actual.encode()).hexdigest() == row["request_sha256"] == digest
+
+
+def test_poll_backoff_is_limited_to_expired_cancelled_submissions_with_no_status(db):
+    from openaidr.server.config import Config
+    from openaidr.server.investigation_controller import Investigator
+
+    tid = tenant(db)["id"]
+    ident = attempt(db, tid, protocol=4)
+    submission(db, ident, tid)
+    controller = Investigator(db, Config(tenant_id=tid), reconciliation_seconds=60)
+    db.execute("""UPDATE session_investigation_attempts SET deadline_at=now()-interval '2 hours'
+        WHERE id=$1""", ident)
+    db.execute("""UPDATE session_investigation_submissions SET closed_at=now(),cancel_requested=true,
+        checked_at=now()-interval '59 minutes' WHERE attempt_id=$1""", ident)
+    assert controller._due() is None
+    db.execute("UPDATE session_investigation_submissions SET checked_at=now()-interval '61 minutes'")
+    assert controller._due()["attempt_id"] == ident
+    db.execute("""UPDATE session_investigation_submissions SET checked_at=now()-interval '2 minutes',
+        remote_status='running',remote_id=attempt_id""")
+    assert controller._due()["attempt_id"] == ident
