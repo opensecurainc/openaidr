@@ -45,6 +45,24 @@ To stop delivery, disable telemetry or add `antigravity` to
 `telemetry.disabled_agents`. Update the workspace server first. If the server
 cannot accept reports, unconfirmed records stay eligible until they expire.
 
+### Transcript history on enrolled devices
+
+On a self-hosted server, importing pre-installation history, recovering
+activity from sensor downtime, and scoring imported history are separate
+choices. All start off. An IT admin can enable them in
+[Agent history and recovery](guide.md#agent-history-and-recovery). These
+controls apply only to enrolled devices. Local Usage can still read supported
+usage records to calculate totals on your device.
+
+History import includes home folder paths and supported transcript activity.
+Downtime recovery covers at most seven days after an enabled sensor stops.
+It requires fresh permission after restart. Both honor capture settings and
+redaction. Recovered activity is marked **Recovered** on the Evidence timeline.
+Findings from recovery can send alerts if received within a day. Importing
+pre-installation history does not send alerts. Scoring sends imported
+actions and context to the configured Guardrail service. Turning off an
+option does not remove data already received.
+
 ## Controls before anything leaves the machine
 
 | Setting | Default | Effect |
@@ -105,6 +123,12 @@ at the specified commit. These requests use your proxy settings. GitHub can
 see the source IP address and request time. The requests contain no device
 credentials, model names, prompts or usage counts. The sensor keeps rates on
 disk for offline use.
+
+For a local estimate, the desktop can apply prices from the first direct
+download to earlier calls with matching models and sufficient usage data.
+Usage shows how many estimates use these rates. Prices at the time of the
+calls may have differed. This estimate leaves recorded costs, workspace
+reports, and gaps between known pricing periods unchanged.
 
 ## What the dashboard server keeps
 
