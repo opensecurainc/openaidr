@@ -22,6 +22,7 @@ from .tls import client_options, same_origin, validate_ca_certificate
 from . import network_proxy
 from . import hostinfo, hook_runtime, hooks, service
 from .collectors import Collector, Offsets, kiro_patterns
+from .watermark import Coverage, INTERVAL_S as COVERAGE_INTERVAL_S
 from .spool import Spool
 from .health import HealthReporter
 from .telemetry import Telemetry, settings as telemetry_settings
@@ -544,6 +545,9 @@ class Sensor:
         self.hook_clients = HookClientPool()
         self.hook_receipts_lock = threading.Lock()
         self.offsets = Offsets(directory / "offsets.json")
+        # Read before this run records its own coverage.
+        self.coverage = Coverage(directory) if config.get("connection_mode", "organization") == "organization" else None
+        self.first_heartbeat = threading.Event()
         self.collectors = []
         cfg = config.get("collectors") or {}
         for product in ("claude-code", "codex-cli", "gemini-cli", "cowork", "kiro"):
@@ -627,6 +631,10 @@ class Sensor:
         from .posture_assessments import Worker
 
         self.posture = Worker(config, paused=lambda: self.disabled)
+        from .history_import import HistoryImporter
+
+        # Inert until a backend's heartbeat enables history import for the tenant.
+        self.history = HistoryImporter(self) if self.coverage else None
 
     def agent_homes(self):
         """Agent directories recorded since this process started.
@@ -810,6 +818,7 @@ class Sensor:
             inventory=self.inventory.status(),
             component_inventory=self.component_inventory.status(),
             update=dict(self.updates.result),
+            history_import=self.history.status() if self.history else None,
         )
 
     def apply(self, response):
@@ -952,10 +961,19 @@ class Sensor:
                 metadata = None
             if metadata is not None:
                 body["project_metadata"] = metadata
+            if self.history and self.history.setting and not self.disabled:
+                try:
+                    body["history_import"] = self.history.report()
+                except Exception as exc:
+                    logging.warning("history import report failed: %s", exc)
             response = self.client.post("heartbeat", body)
             acknowledgements = self.apply(response)
+            if self.history:
+                self.history.apply(None if self.disabled else response.get("history_import"))
+                self.history.recovery.apply({"enabled": False} if self.disabled else response.get("downtime_recovery"))
             self.project_metadata.accept(metadata, response.get("project_metadata"))
             self.last_heartbeat, self.heartbeat_error = now(), ""
+            self.first_heartbeat.set()
             for command_id, ack in acknowledgements:
                 self.client.post("commands/" + command_id + "/ack", ack)
             if self.config.get("auth_mode") == "mtls" and not self.disabled:
@@ -1059,6 +1077,33 @@ class Sensor:
                     if stop.wait(delay):
                         break
 
+    def recovery_enabled(self):
+        return bool(self.history and self.history.recovery.setting and not self.disabled)
+
+    def run_collector(self, collector, stop):
+        if self.coverage and not collector.backfill:
+            # A local watermark alone never grants permission to replay a transcript.
+            if self.coverage.start() is not None:
+                while not stop.is_set() and not self.first_heartbeat.wait(0.5):
+                    pass
+                if self.recovery_enabled():
+                    collector.since = self.coverage.since()
+            collector.skip_downtime = collector.since is None
+        if not stop.is_set():
+            collector.run(stop)
+
+    def coverage_loop(self, stop):
+        """Record every few seconds that this run captures, and whether the
+        backend has it disabled; a disabled run's downtime is never read."""
+        while True:
+            try:
+                if self.first_heartbeat.is_set():
+                    self.coverage.beat(not self.recovery_enabled())
+            except OSError as exc:
+                logging.warning("Could not record sensor coverage: %s", exc)
+            if stop.wait(COVERAGE_INTERVAL_S):
+                return
+
     def run(self, stop=None):
         stop = stop or threading.Event()
         errors = []
@@ -1077,7 +1122,7 @@ class Sensor:
         except Exception as exc:
             logging.warning("Could not remove retired agent hooks: %s", exc)
         funcs = [self.hooks.run, self.ship_loop, self.heartbeat_loop, self.hook_receipts_loop] + [
-            c.run for c in self.collectors
+            lambda stop, c=c: self.run_collector(c, stop) for c in self.collectors
         ]
         funcs.append(self.project_metadata.run)
         if self.telemetry:
@@ -1092,9 +1137,17 @@ class Sensor:
         if self.component_inventory.options["enabled"]:
             funcs.append(self.component_inventory.run)
         funcs.append(self.posture.run)
+        if self.history:
+            funcs.extend([self.coverage_loop, self.history.run])
         threads = [
             threading.Thread(target=worker, args=(fn,), daemon=True) for fn in funcs
         ]
+        # The window ends as the hook listener starts accepting connections.
+        try:
+            if self.history:
+                self.history.recovery.record(self.coverage.start(), time.time())
+        except Exception as exc:
+            logging.warning("Could not record the sensor downtime window: %s", exc)
         for thread in threads:
             thread.start()
         self.emit(
@@ -1109,6 +1162,12 @@ class Sensor:
         self.ship_wake.set()
         for thread in threads:
             thread.join(timeout=35)
+        try:
+            # After the hook listener closed: the next run starts its window here.
+            if self.coverage and self.first_heartbeat.is_set():
+                self.coverage.stopped(not self.recovery_enabled())
+        except OSError as exc:
+            logging.warning("Could not record sensor coverage: %s", exc)
         try:
             self.offsets.flush()
         except OSError as exc:

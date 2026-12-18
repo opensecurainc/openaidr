@@ -1333,6 +1333,59 @@ def test_collector_restart_preserves_identity_without_persisting_content(tmp_pat
     assert output["evidence"]["logical_id"] == replay_output["evidence"]["logical_id"]
 
 
+def test_a_restart_reads_transcripts_written_while_the_sensor_was_stopped(tmp_path):
+    from datetime import datetime, timezone
+
+    from openaidr.sensor.collectors import _before
+    from openaidr.sensor.watermark import MAX_WINDOW_S, Coverage
+
+    data = tmp_path / "data"
+    data.mkdir()
+    assert Coverage(data).since() is None, "no window after a first installation"
+    Coverage(data).stopped(False)
+    since = Coverage(data).since()
+    assert since is not None and since <= time.time()
+
+    def record(text, offset):
+        moment = datetime.fromtimestamp(since + offset, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        return json.dumps({"sessionId": "s", "type": "user", "uuid": text, "timestamp": moment,
+                           "message": {"content": text}}) + "\n"
+
+    # One session continued while the sensor was stopped; an older file was not touched since.
+    written = tmp_path / "written.jsonl"
+    written.write_text(record("before the stop", -60) + record("while stopped", 30))
+    untouched = tmp_path / "untouched.jsonl"
+    untouched.write_text(record("long ago", -7200))
+    os.utime(untouched, (since - 3600, since - 3600))
+    events = []
+    collector = Collector("claude-code", [], [str(tmp_path / "*.jsonl")], Offsets(tmp_path / "offsets"), False,
+                          events.append)
+    collector.since = since
+    collector.poll(True)
+    assert [event["text"] for event in events if event["kind"] == "prompt"] == ["while stopped"]
+    # The session began before the stop and still has its start, with the session's own time.
+    starts = [event for event in events if event["kind"] == "session.start"]
+    assert [Path(event["source"]["path"]).name for event in starts] == ["written.jsonl"]
+    assert _before(starts[0], since)
+    gaps = [event for event in events if event["kind"] == "sensor"]
+    assert sorted(Path(event["source"]["path"]).name for event in gaps) == ["untouched.jsonl", "written.jsonl"]
+    assert all(event["evidence"]["gaps"] == ["skipped_history"] for event in gaps)
+    with written.open("a") as file:
+        file.write(record("captured live", 90))
+    collector.poll()
+    assert [event["text"] for event in events if event["kind"] == "prompt"] == ["while stopped", "captured live"]
+
+    # A crash leaves the last alive time; a disabled run, or a clock that moved back, leaves no window.
+    (data / "coverage.json").write_text(json.dumps({"alive_at": since, "disabled": False}))
+    assert Coverage(data).since() == since
+    (data / "coverage.json").write_text(json.dumps({"alive_at": since, "stopped_at": since, "disabled": True}))
+    assert Coverage(data).since() is None
+    (data / "coverage.json").write_text(json.dumps({"alive_at": time.time() + 3600, "disabled": False}))
+    assert Coverage(data).since() is None
+    (data / "coverage.json").write_text(json.dumps({"alive_at": 1.0, "disabled": False}))
+    assert Coverage(data).since() >= time.time() - MAX_WINDOW_S - 5
+
+
 def test_codex_replay_ids_survive_skipped_history_and_fresh_backfill(tmp_path):
     path = tmp_path / "rollout.jsonl"
     metadata = {"type": "session_meta", "payload": {"id": "native-session"}}
@@ -2118,6 +2171,100 @@ def test_sensor_emit_disabled_and_redacted(tmp_path, monkeypatch):
         assert sensor.status()["last_heartbeat_at"] and not sensor.heartbeat_error
     finally:
         sensor.client.close()
+
+
+@pytest.mark.parametrize("stamp", [1e30, float("inf"), float("nan"), -(10**400)])
+def test_workbuddy_bad_timestamp_emits_a_gap_and_continues(tmp_path, stamp):
+    reader = Parser("workbuddy", str(tmp_path / "session.jsonl"))
+    record = {"sessionId": "s", "type": "message", "role": "user", "providerData": {"startsNewUserRequest": True},
+              "content": [{"type": "input_text", "text": "next"}]}
+    gap = reader.parse({**record, "timestamp": stamp})
+    assert gap and "malformed_record" in gap[0]["evidence"]["gaps"]
+    events = reader.parse({**record, "timestamp": 1797623116000})
+    assert [event["text"] for event in events if event["kind"] == "prompt"] == ["next"]
+
+
+def test_restart_waits_for_the_first_successful_policy_response(tmp_path, monkeypatch):
+    from openaidr.sensor.watermark import Coverage
+
+    config = Config(tmp_path / "config", server_url="http://localhost", sensor_id="s", sensor_token="t",
+                    data_dir=str(tmp_path), telemetry={"enabled": False}, inventory={"enabled": False})
+    Coverage(tmp_path).stopped(False)
+    sensor = Sensor(config)
+    try:
+        def offline(*args):
+            raise OSError("not online yet")
+
+        sensor.client.post = offline
+        sensor.heartbeat_once()
+        assert not sensor.first_heartbeat.is_set()
+        stop = threading.Event()
+        collector = Collector("kiro", [], [], sensor.offsets)
+        polls = []
+        collector.run = lambda stop: polls.append(collector.since)
+        waits = []
+
+        def delayed(timeout):
+            waits.append(timeout)
+            if len(waits) == 1:
+                return False
+            sensor.client.post = lambda path, body: {"downtime_recovery": {"enabled": True}}
+            sensor.heartbeat_once()
+            return sensor.first_heartbeat.is_set()
+
+        monkeypatch.setattr(sensor.first_heartbeat, "wait", delayed)
+        sensor.run_collector(collector, stop)
+        assert len(waits) == 2 and polls == [sensor.coverage.since()] and polls[0] is not None
+        assert not collector.skip_downtime
+    finally:
+        sensor.client.close()
+        sensor.spool.close()
+
+
+@pytest.mark.parametrize("setting", [None, {"enabled": False}, {"enabled": True}])
+def test_collector_replay_requires_current_recovery_consent(tmp_path, setting):
+    from datetime import datetime, timezone
+
+    from openaidr.sensor.watermark import Coverage
+
+    config = Config(tmp_path / "config", server_url="http://localhost", sensor_id="s", sensor_token="t",
+                    data_dir=str(tmp_path), telemetry={"enabled": False}, inventory={"enabled": False})
+    Coverage(tmp_path).stopped(False)
+    sensor = Sensor(config)
+    try:
+        reports = []
+        sensor.client.post = lambda path, body: reports.append(body) or {"downtime_recovery": setting}
+        sensor.heartbeat_once()
+        assert sensor.last_heartbeat and "history_import" not in reports[0]
+        prompts = []
+
+        def collector():
+            return Collector("claude-code", [], [str(tmp_path / "*.jsonl")], sensor.offsets, False,
+                             lambda e: prompts.append(e["text"]) if e["kind"] == "prompt" else None)
+
+        def append(name, text):
+            with (tmp_path / name).open("a") as file:
+                file.write(json.dumps({"sessionId": name, "type": "user", "uuid": text,
+                                       "timestamp": datetime.now(timezone.utc).isoformat(),
+                                       "message": {"content": text}}) + "\n")
+
+        append("seen.jsonl", "previous")
+        collector().poll(True)
+        append("seen.jsonl", "appended")
+        append("new.jsonl", "new")
+        reader = collector()
+        reader.run = lambda stop: reader.poll(True)
+        sensor.run_collector(reader, threading.Event())
+        assert sorted(prompts) == (["appended", "new"] if setting and setting["enabled"] else [])
+        append("seen.jsonl", "live")
+        reader.poll()
+        assert prompts[-1] == "live"
+        sensor.client.post = lambda path, body: {"disabled": True, "downtime_recovery": {"enabled": True}}
+        sensor.heartbeat_once()
+        assert not sensor.recovery_enabled()
+    finally:
+        sensor.client.close()
+        sensor.spool.close()
 
 
 def test_sensor_heartbeat_refreshes_tenant_name_with_older_server_fallback(tmp_path, monkeypatch):

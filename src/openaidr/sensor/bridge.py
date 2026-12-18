@@ -410,6 +410,8 @@ def status(config, *, deadline=None, private=False):
             "last_error": (live.get("ship") or {}).get("last_error", ""),
         } if live is not None else None,
         "telemetry": telemetry,
+        # Only the state, so the app can disclose that earlier agent history is uploaded.
+        "history_import": history_import_status(live),
         "agent_presence": integrations.presence(config),
         "hooks": hook_state,
         "config_path": str(config.path),
@@ -429,6 +431,12 @@ def status(config, *, deadline=None, private=False):
         "recorded_service_version": recorded,
         **service_state(live or {}, options, app_version()),
     }
+
+
+def history_import_status(live):
+    """The sensor's history import state, or None when unknown."""
+    state = ((live or {}).get("history_import") or {}).get("state")
+    return {"state": state} if isinstance(state, str) and state else None
 
 
 def setup(config, *, require_control=False, match_version=False):

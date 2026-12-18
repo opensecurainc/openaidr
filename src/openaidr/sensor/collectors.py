@@ -25,7 +25,17 @@ PATTERNS = {
     "gemini-cli": ".gemini/tmp/*/chats/session-*.json",
     "cowork": "Library/Application Support/Claude/local-agent-mode-sessions/*/*/local_*/audit.jsonl",
     "kiro": ".kiro/sessions/*/sess_*/messages.jsonl",
+    # History import only: live WorkBuddy capture uses its hooks.
+    "workbuddy": ".workbuddy-ai/projects/*/*.jsonl",
 }
+# WorkBuddy's international (.workbuddy-ai) and China (.workbuddy) editions
+# keep each session in <profile>/projects/<workspace>/<session ID>.jsonl.
+WORKBUDDY_PROFILES = (".workbuddy-ai", ".workbuddy")
+
+
+def workbuddy_pattern(root):
+    """Session file pattern for one WorkBuddy profile directory."""
+    return str(Path(root) / "projects" / "*" / "*.jsonl")
 # Kiro IDE and the Kiro CLI V3 engine keep each chat in
 # <Kiro directory>/sessions/<workspace hash>/sess_<id>/: messages.jsonl for the
 # chat and sub-executions/<id>.jsonl for sub-agents. The Kiro CLI V2 engine, the
@@ -239,6 +249,8 @@ class Parser:
                 if self.product == "cowork"
                 else self.kiro(record, line)
                 if self.product == "kiro"
+                else self.workbuddy(record, line)
+                if self.product == "workbuddy"
                 else self.codex(record, line)
             )
         except (AttributeError, KeyError, TypeError, ValueError):
@@ -411,6 +423,61 @@ class Parser:
             out.append(self.kiro_tool_result(base, payload.get("toolCallId"),
                                              content_text(content, gaps=self.record_gaps),
                                              payload.get("success") is False))
+        return out
+
+    def workbuddy(self, r, line):
+        """A WorkBuddy session record, with the IDs its hooks report live.
+
+        Checked against WorkBuddy 5.9.4: records carry ``sessionId``, a
+        millisecond ``timestamp``, and ``cwd``; tool calls and results share
+        the ``callId`` that hooks send as ``tool_use_id``. Hook outcome
+        messages, titles, file snapshots, and session metadata are not agent
+        activity, and a user message that does not start a request is not a
+        prompt the UserPromptSubmit hook would report.
+        """
+        kind = r.get("type")
+        provider = r.get("providerData") if isinstance(r.get("providerData"), dict) else {}
+        session = r.get("sessionId")
+        if kind not in ("message", "function_call", "function_call_result") or provider.get("hookEvent"):
+            return []
+        stamp = r.get("timestamp")
+        if (not isinstance(session, str) or not 1 <= len(session) <= 256
+                or not isinstance(stamp, (int, float)) or isinstance(stamp, bool)):
+            self.record_gaps.append("malformed_record")
+            return []
+        try:
+            moment = datetime.fromtimestamp(stamp / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
+        except (ValueError, OverflowError, OSError):
+            self.record_gaps.append("malformed_record")
+            return []
+        if not self.session_known or self.session.get("id") != session:
+            self.session = {"id": session, "cwd": r.get("cwd") if isinstance(r.get("cwd"), str) else ""}
+            self.session_known = True
+        base = self.base({"id": r.get("id") or "", "timestamp": moment}, line)
+        out = [dict(copy.deepcopy(base), kind="session.start")] if self.fresh and not self.started else []
+        self.started = True
+        if kind == "message":
+            content = r.get("content") if isinstance(r.get("content"), list) else []
+            text = "\n".join(block["text"] for block in content
+                             if isinstance(block, dict) and block.get("type") in ("input_text", "output_text")
+                             and isinstance(block.get("text"), str) and block["text"].strip())
+            if text and r.get("role") == "user" and provider.get("startsNewUserRequest") is True:
+                out.append(dict(copy.deepcopy(base), kind="prompt", text=text))
+            elif text and r.get("role") == "assistant":
+                out.append(dict(copy.deepcopy(base), kind="response", text=text))
+        elif kind == "function_call":
+            raw = r.get("arguments")
+            try:
+                args = json.loads(raw) if isinstance(raw, str) else raw
+            except ValueError:
+                args = None
+            out.extend(self.kiro_tool_call(base, r.get("callId"), r.get("name") or "",
+                                           args if isinstance(args, dict) else {}))
+        else:
+            output = r.get("output")
+            text = output.get("text") if isinstance(output, dict) else output
+            out.append(self.kiro_tool_result(base, r.get("callId"), text if isinstance(text, str) else "",
+                                             r.get("status") != "completed"))
         return out
 
     def claude(self, r, line):
@@ -884,14 +951,31 @@ class Offsets:
                 Path(name).unlink(missing_ok=True)
 
 
+def _before(event, since):
+    """Whether an event's own time is earlier than ``since`` (epoch seconds)."""
+    try:
+        moment = datetime.fromisoformat(str(event.get("time")).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return moment.tzinfo is not None and moment.timestamp() < since
+
+
 class Collector:
     def __init__(self, product, homes, extra, offsets, backfill=False, emit=None):
         self.name, self.offsets, self.backfill = product, offsets, backfill
+        # When the previous run last captured, after a downtime: the first
+        # poll reads files written since then from their start instead of
+        # their end, and keeps their records from that time on.
+        self.since = None
+        self.skip_downtime = False
         self.patterns = [str(Path(h) / PATTERNS[product]) for h in homes] + list(
             extra or []
         )
         if product == "kiro":
             self.patterns = [pattern for h in homes for pattern in kiro_patterns(Path(h) / ".kiro")] + list(extra or [])
+        if product == "workbuddy":
+            self.patterns = [workbuddy_pattern(Path(h) / profile)
+                             for h in homes for profile in WORKBUDDY_PROFILES] + list(extra or [])
         if product == "cowork":
             roots = ("AppData/Roaming/Claude", "AppData/Local/Claude") if sys.platform == "win32" else ("Library/Application Support/Claude",)
             self.patterns = [str(Path(h) / root / "local-agent-mode-sessions" / tail)
@@ -967,13 +1051,23 @@ class Collector:
                 if victim is None:
                     raise OSError("Transcript collection is waiting for pending records")
                 del self.files[victim]
+            # An existing cursor can also reveal records appended while stopped.
+            if initial and self.skip_downtime and off and (
+                off.get("id") != identity or off.get("size") != stat.st_size
+                or off.get("mtime_ns") != stat.st_mtime_ns or "since" in off
+                or (self.name != "gemini-cli" and off.get("offset") != stat.st_size)
+            ):
+                off = None
             new_offset = off is None
-            fresh = off is None and (not initial or self.backfill)
+            # Allow for coarse file system timestamps.
+            recover = (off is None and initial and not self.backfill and self.since is not None
+                       and self.name != "gemini-cli" and stat.st_mtime >= self.since - 2)
+            fresh = off is None and (not initial or self.backfill or recover)
             if off is None:
                 offset = 0
                 line = 0
                 discarding = False
-                if initial and not self.backfill and self.name != "gemini-cli":
+                if initial and not self.backfill and self.name != "gemini-cli" and not recover:
                     offset = stat.st_size
                     discarding = bool(offset)
                 off = {
@@ -991,7 +1085,11 @@ class Collector:
                 if offset:
                     off["gaps"] = ["skipped_history"]
                     first_gap = "skipped_history"
+                if recover:
+                    off["since"] = self.since
             elif off.get("offset"):
+                if initial and self.since is not None and self.name != "gemini-cli":
+                    off["since"] = self.since
                 off["gaps"] = sorted(set(off.get("gaps", []) + ["parser_restart"]))
                 first_gap = "parser_restart"
             if self.name == "gemini-cli" and "baseline_pending" not in off:
@@ -1154,6 +1252,9 @@ class Collector:
                     position = f.tell() + 1
                     line = f.readline((8 << 20) + 1)
                     if not line:
+                        # Read to the end: later records are live.
+                        off.pop("since", None)
+                        off.pop("since_gap", None)
                         break
                     consumed += len(line)
                     if off.get("discarding") or len(line) > 8 << 20:
@@ -1179,6 +1280,18 @@ class Collector:
                         events = parser.gap(
                             "malformed_record", sequence, position=position
                         )
+                    if off.get("since") is not None:
+                        # Records from before the downtime stay skipped, as on any start.
+                        # A session that began before it keeps its session.start: the
+                        # parser emits it only once, with the session's first record.
+                        starts = [event for event in events if event["kind"] == "session.start"]
+                        kept = [event for event in events
+                                if event["kind"] != "session.start" and not _before(event, off["since"])]
+                        if len(starts) + len(kept) < len(events) and not off.get("since_gap"):
+                            off["since_gap"] = True
+                            parser.stream_gaps = sorted(set(parser.stream_gaps + ["skipped_history"]))
+                            kept = parser.gap("skipped_history", sequence, position=position) + kept
+                        events = starts + kept
                     # Parsing mutates native tool/session state. Retry this exact
                     # batch after managed startup or durable storage backpressure,
                     # without reparsing it or advancing the source checkpoint.

@@ -2835,6 +2835,15 @@ test('connected agents follow current telemetry and guardrail settings on refres
   }
 });
 
+test('sensor status shows no history import notice while the organization imports history', async ({page}) => {
+  const status = {...converged,connection_mode:'organization',heartbeat:{last_success_at:'2026-11-16T00:00:00Z',error:''},history_import:{state:'running'}};
+  await boot(page,{status,maxWindowHeight:720});
+  await openSensorStatus(page);
+  await expect(page.locator('#sensor-details summary')).toBeVisible();
+  await expect(page.getByText(/history import/i)).toHaveCount(0);
+  await expectFitsWindow(page);
+});
+
 test('status details and recovery stay reachable in a short window', async ({page}) => {
   const status = {...converged,heartbeat:{last_success_at:null,error:''},telemetry:{...converged.telemetry,queue_depth:1,forwarded:1248023,received:1247341}};
   await boot(page, {status,maxWindowHeight:320,usage:usageTotals(279440000)});
