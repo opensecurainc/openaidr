@@ -45,7 +45,7 @@ def attempt(db, tid, *, protocol=None):
         (id,tenant_id,sensor_id,registration_id,snapshot_id,detector_config_version,settings_version,
          configuration,routing_reason{columns})
         VALUES($1,$2,$3,$4,$5,1,1,$6,'risk_threshold'{values})""",
-        job, tid, sid, registration, snapshot, Jsonb({"retained": "configuration"}), *args)
+        job, tid, sid, registration, snapshot, Jsonb({"retained": "configuration", "retry_delay_seconds": 30}), *args)
     db.execute("""INSERT INTO session_investigation_attempts
         (id,job_id,tenant_id,ordinal,claim_token,worker_id,state,reserved_tokens,reserved_cost_usd,
          window_start,deadline_at)
@@ -274,3 +274,51 @@ def test_poll_backoff_is_limited_to_expired_cancelled_submissions_with_no_status
     db.execute("""UPDATE session_investigation_submissions SET checked_at=now()-interval '2 minutes',
         remote_status='running',remote_id=attempt_id""")
     assert controller._due()["attempt_id"] == ident
+
+
+@pytest.mark.parametrize("sent", [False, True])
+def test_stopped_submission_releases_only_provably_unsent_work(db, sent):
+    from openaidr.server import investigation_recovery as recovery
+    from openaidr.server.config import Config
+    from openaidr.server.investigation_controller import Investigator
+
+    tid = tenant(db)["id"]
+    ident = attempt(db, tid, protocol=4)
+    job = db.one("""SELECT j.sensor_id,j.registration_id FROM session_investigation_jobs j
+        JOIN session_investigation_attempts a ON a.job_id=j.id WHERE a.id=$1""", ident)
+    agent = new_id()
+    db.execute("INSERT INTO agents(id,tenant_id,sensor_id,product) VALUES($1,$2,$3,'codex-cli')",
+        agent, tid, job["sensor_id"])
+    db.execute("""INSERT INTO agent_sessions
+        (id,tenant_id,agent_id,sensor_id,registration_id,external_id,product,started_at,last_event_at)
+        VALUES($1,$2,$3,$4,$5,'retained','codex-cli',now(),now())""",
+        new_id(), tid, agent, job["sensor_id"], job["registration_id"])
+    db.execute("""UPDATE session_investigation_attempts SET state='dispatched',dispatched_at=now(),
+        reserved_credits_microcredits=1000 WHERE id=$1""", ident)
+    db.execute("""UPDATE session_investigation_jobs j SET state='running',claim_token=a.claim_token
+        FROM session_investigation_attempts a WHERE a.job_id=j.id AND a.id=$1""", ident)
+    db.execute("""INSERT INTO session_investigation_submissions
+        (attempt_id,tenant_id,origin,api_tenant_id,request,request_sha256,create_started_at)
+        VALUES($1,$2,'https://intelligence.example.test',$2,$3,$4,NULL)""",
+        ident, tid, json.dumps({"request_id": ident}), "c" * 64)
+    if sent:
+        db.execute("UPDATE session_investigation_submissions SET create_started_at=clock_timestamp() WHERE attempt_id=$1", ident)
+        with pytest.raises(CheckViolation):
+            db.execute("UPDATE session_investigation_submissions SET create_started_at=NULL WHERE attempt_id=$1", ident)
+    recovery._stop(db, recovery._row(db, tid, ident), "cancelled")
+    assert db.scalar("SELECT state FROM session_investigation_attempts WHERE id=$1", ident) == (
+        "uncertain" if sent else "released")
+    config = Config(tenant_id=tid)
+    due = Investigator(db, config)._due()
+    if sent:
+        assert due["attempt_id"] == ident
+    else:
+        assert due is None
+        assert recovery.reconcile(db, config, tid, ident) is False
+
+
+def test_old_submission_writers_default_to_possibly_sent(db):
+    tid = tenant(db)["id"]
+    ident = attempt(db, tid, protocol=4)
+    submission(db, ident, tid)
+    assert db.scalar("SELECT create_started_at IS NOT NULL FROM session_investigation_submissions WHERE attempt_id=$1", ident)

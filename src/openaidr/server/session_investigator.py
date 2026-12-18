@@ -1755,7 +1755,13 @@ def _publish_validated(st, c, coverage, result):
     }
 
 
-def stop_attempt(st, claim, code, *, retryable=False, conn=None):
+def stop_attempt(st, claim, code, *, retryable=False, unsent=False, conn=None):
+    """Stop the claimed attempt.
+
+    ``unsent`` is set only by callers that hold the submission row and found no
+    create marker: a complete job that never sent a request releases its
+    reservation instead of holding it as an uncertain dispatch.
+    """
     with st.transaction() if conn is None else nullcontext(conn) as conn:
         rows = st.many(
             "SELECT * FROM session_investigation_jobs WHERE id=$1 FOR UPDATE",
@@ -1790,7 +1796,7 @@ def stop_attempt(st, claim, code, *, retryable=False, conn=None):
             if active:
                 if not complete:
                     aggregation._uncertain_requests(st, attempt["id"], conn, now)
-                unused = attempt["dispatched_at"] is None
+                unused = attempt["dispatched_at"] is None or complete and unsent
                 retry = bool(
                     unused
                     and not complete

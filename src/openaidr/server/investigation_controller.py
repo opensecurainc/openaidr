@@ -59,6 +59,7 @@ class Investigator:
                     JOIN session_investigation_jobs j ON j.id=a.job_id AND j.tenant_id=a.tenant_id
                     LEFT JOIN service_credit_receipts r ON r.tenant_id=b.tenant_id AND r.request_id=b.attempt_id
                     WHERE b.tenant_id=$1 AND j.protocol_version=4 AND NOT (b.attempt_id=ANY($2::uuid[]))
+                      AND NOT (b.closed_at IS NOT NULL AND b.remote_id IS NULL AND b.create_started_at IS NULL)
                       AND (b.closed_at IS NULL OR r.state IS NULL OR r.state IN ('pending','reserved')
                            OR b.remote_status IS NULL OR b.remote_status NOT IN ('completed','failed','cancelled'))
                       AND (b.checked_at IS NULL OR b.checked_at<=clock_timestamp()-
@@ -85,12 +86,14 @@ class Investigator:
                 # finite local retrieval horizon, never proof of zero charge.
                 with self.st.transaction() as conn:
                     self.st.one("SELECT id FROM session_investigation_jobs WHERE id=$1 FOR UPDATE", row["job_id"], conn=conn)
-                    current = self.st.one("SELECT remote_status,closed_at,publication FROM session_investigation_submissions WHERE attempt_id=$1 FOR UPDATE",
+                    current = self.st.one("""SELECT remote_status,closed_at,publication,
+                        create_started_at IS NULL AND remote_id IS NULL AS unsent
+                        FROM session_investigation_submissions WHERE attempt_id=$1 FOR UPDATE""",
                                           row["attempt_id"], conn=conn)
                     if current["closed_at"] is not None or current["publication"] is not None:
                         return True
                     code = "result_unavailable" if current["remote_status"] == "completed" else "service_unavailable"
-                    inv.stop_attempt(self.st, recovery._claim(row), code, conn=conn)
+                    inv.stop_attempt(self.st, recovery._claim(row), code, unsent=current["unsent"] is True, conn=conn)
                     self.st.execute("""UPDATE session_investigation_submissions SET closed_at=clock_timestamp(),
                         cancel_requested=true,last_error=$3 WHERE tenant_id=$1 AND attempt_id=$2
                         AND publication IS NULL AND closed_at IS NULL""", self.tenant, row["attempt_id"], code, conn=conn)

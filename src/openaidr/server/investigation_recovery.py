@@ -91,7 +91,12 @@ def _publish(st, row, connection, request, remote):
 
 def _stop(st, row, code):
     with st.transaction() as conn:
-        inv.stop_attempt(st, _claim(row), code, conn=conn)
+        # Match the job/submission lock order used by capture and recovery.
+        st.one("SELECT id FROM session_investigation_jobs WHERE id=$1 FOR UPDATE", row["job_id"], conn=conn)
+        unsent = st.scalar("""SELECT create_started_at IS NULL AND remote_id IS NULL
+            FROM session_investigation_submissions WHERE tenant_id=$1 AND attempt_id=$2 FOR UPDATE""",
+            row["tenant_id"], row["attempt_id"], conn=conn)
+        inv.stop_attempt(st, _claim(row), code, unsent=unsent is True, conn=conn)
         st.execute("""UPDATE session_investigation_submissions SET closed_at=clock_timestamp(),last_error=$3
             WHERE tenant_id=$1 AND attempt_id=$2 AND publication IS NULL""",
             row["tenant_id"], row["attempt_id"], code, conn=conn)
@@ -105,6 +110,8 @@ def reconcile(st, config, tenant, attempt_id, *, transport=None):
     """
     wire = submissions._contracts()
     row = _row(st, tenant, attempt_id)
+    if row["closed_at"] is not None and row["remote_id"] is None and row["create_started_at"] is None:
+        return False
     if (row["closed_at"] is not None and row["remote_status"] in wire.TERMINAL
             and row["billing_state"] in ("disabled", "settled", "released")):
         return False
@@ -152,6 +159,11 @@ def reconcile(st, config, tenant, attempt_id, *, transport=None):
                         inv._need(aggregation._job_current(st, c["job"], c["settings"], c["conn"])
                                   and aggregation._threshold_matches(st, c["job"], c["settings"], c["conn"]),
                                   "settings_changed")
+                        # Commit the marker before the first create request can leave the tenant.
+                        inv._need(st.execute("""UPDATE session_investigation_submissions
+                            SET create_started_at=COALESCE(create_started_at,clock_timestamp())
+                            WHERE tenant_id=$1 AND attempt_id=$2 AND closed_at IS NULL AND NOT cancel_requested""",
+                            tenant, attempt_id, conn=c["conn"]) == 1, "scope_unavailable")
                     remaining = wire.stamp(request["deadline_at"]) - st.scalar("SELECT clock_timestamp()").timestamp()
                     inv._need(remaining > 0, "claim_expired")
                     raw = client.request("/v1/investigations", request, wire.MAX_BODY, min(10, remaining),
