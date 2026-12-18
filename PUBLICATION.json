@@ -336,6 +336,21 @@
         "tests/test_store.py",
         "tests/test_telemetry_server.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "c4825e4bd7d42235f257f5ea04fc97b726bd4005",
+      "source_base_commit": "fa30d945bb9b26c521a2e126b09ea6668d6cd26b",
+      "target_base_commit": "c592a9f804453953f390c7f27df31a67c894d22d",
+      "paths": [
+        "README.md",
+        "apps/desktop/CHANGELOG.md",
+        "docs/guide.md",
+        "src/openaidr/core/toolmap.py",
+        "src/openaidr/sensor/hook_opencode.js",
+        "tests/test_hook_apps.py",
+        "tests/test_opencode_usage.py"
+      ]
     }
   ]
 }

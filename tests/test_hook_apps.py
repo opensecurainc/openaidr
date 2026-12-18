@@ -152,7 +152,11 @@ def test_observation_boundaries_cannot_restrict(tmp_path, backend_hook, agent):
     ("antigravity", "write_to_file", {"TargetFile": "/new"}, "file.write", "/new"),
     ("antigravity", "multi_replace_file_content", {"TargetFile": "/new"}, "file.write", "/new"),
     ("opencode", "read", {"filePath": "/secret"}, "file.read", "/secret"),
+    ("opencode", "read", {"path": "/secret"}, "file.read", "/secret"),
     ("opencode", "write", {"filePath": "/new"}, "file.write", "/new"),
+    ("opencode", "write", {"path": "/new"}, "file.write", "/new"),
+    ("opencode", "edit", {"path": "/existing"}, "file.write", "/existing"),
+    ("opencode", "shell", {"command": "echo test", "workdir": "/src"}, "command", "/src"),
     ("opencode", "apply_patch", {"patchText": "*** Begin Patch\n*** Delete File: /old\n*** End Patch"}, "file.write", "/old"),
     ("antigravity", "read_url_content", {"Url": "https://example.test/a"}, "network", "https://example.test/a"),
     ("opencode", "webfetch", {"url": "https://example.test/a"}, "network", "https://example.test/a"),
@@ -532,4 +536,138 @@ await hooks.event({ event: { type: "session.created", properties: { info: { id: 
                              "const hooks=await OpenAIDR({directory:'/project'});"
                              "await hooks['tool.execute.before']({sessionID:'s',tool:'bash'},{args:{}});"],
                             capture_output=True, timeout=3)
+    assert result.returncode == 0 and result.stdout == b"" and result.stderr == b"", result
+
+
+def test_opencode_v2_plugin_executes_deduplicates_and_only_throws_for_valid_denial(tmp_path):
+    node = shutil.which("node")
+    assert node, "Node.js is required to verify the OpenCode plugin"
+    plugin = tmp_path / "openaidr.mjs"
+    received = tmp_path / "received.jsonl"
+    script = (
+        f"import fs from 'node:fs';"
+        f"process.stdin.resume();"
+        f"let body='';"
+        f"process.stdin.on('data',c=>body+=c);"
+        f"process.stdin.on('end',()=>{{"
+        f"fs.appendFileSync({json.dumps(str(received))}, body+'\\n');"
+        f"process.stdout.write(process.env.TEST_REPLY || '');"
+        f"}});"
+    )
+    config = {"timeout": 3, "invocations": {event: [node, "-e", script] for event in APP_EVENTS["opencode"]}}
+    plugin.write_text(hook_opencode.render(config))
+    (tmp_path / "copy.mjs").write_text(hook_opencode.render(config))
+    runner = tmp_path / "check_v2.mjs"
+    runner.write_text('''
+import assert from "node:assert/strict";
+import plugin from "./openaidr.mjs";
+import copy from "./copy.mjs";
+
+assert.equal(plugin.id, "openaidr");
+assert.equal(typeof plugin.setup, "function");
+assert.equal(typeof plugin.server, "function");
+
+function makeCtx(directory, workspaceID) {
+  const toolHooks = {};
+  const sessionHooks = {};
+  const events = [];
+  return {
+    location: { directory, workspaceID },
+    toolHooks,
+    sessionHooks,
+    pushEvent(evt) { events.push(evt); },
+    tool: {
+      async hook(name, fn) { toolHooks[name] = fn; return { dispose: async () => {} }; },
+    },
+    session: {
+      async hook(name, fn) { sessionHooks[name] = fn; return { dispose: async () => {} }; },
+    },
+    event: {
+      subscribe({ signal }) {
+        return {
+          async *[Symbol.asyncIterator]() {
+            while (!signal?.aborted) {
+              if (events.length) yield events.shift();
+              else await new Promise((r) => setTimeout(r, 5));
+            }
+          },
+        };
+      },
+    },
+  };
+}
+
+const ctx1 = makeCtx("/project", undefined);
+const cleanup1 = await plugin.setup(ctx1);
+assert.equal(typeof cleanup1, "function");
+
+// Duplicate copy for the same location is skipped while active.
+const ctxDup = makeCtx("/project", undefined);
+assert.equal(await copy.setup(ctxDup), undefined);
+assert.equal(ctxDup.toolHooks["execute.before"], undefined);
+
+// Different directory registers its own hooks.
+const ctxOther = makeCtx("/other", undefined);
+const cleanupOther = await copy.setup(ctxOther);
+assert.equal(typeof ctxOther.toolHooks["execute.before"], "function");
+await cleanupOther();
+
+// After cleanup, the same location can register again (e.g. plugin reload).
+await cleanup1();
+const ctxReload = makeCtx("/project", undefined);
+const cleanupReload = await plugin.setup(ctxReload);
+assert.equal(typeof ctxReload.toolHooks["execute.before"], "function");
+
+const before = ctxReload.toolHooks["execute.before"];
+const after = ctxReload.toolHooks["execute.after"];
+const prompt = ctxReload.sessionHooks["prompt"];
+
+for (const response of ["", "invalid", "null", "[]", '{"decision":"allow"}', '{"decision":"deny"}']) {
+  process.env.TEST_REPLY = response;
+  await before({ sessionID: "s", id: "c", tool: "shell", input: { command: "echo test" } });
+}
+process.env.TEST_REPLY = '{"decision":"deny","reason":"Test V2 denial"}';
+await assert.rejects(
+  before({ sessionID: "s", id: "c", tool: "shell", input: { command: "rm -rf /" } }),
+  /Test V2 denial/,
+);
+process.env.TEST_REPLY = "";
+await after({
+  sessionID: "s", id: "c", tool: "shell", input: { command: "echo test" },
+  status: "completed", result: { content: [{ type: "text", text: "ok" }] },
+});
+await after({
+  sessionID: "s", id: "c2", tool: "shell", input: { command: "false" },
+  status: "error", error: { message: "failed" },
+});
+await prompt({ sessionID: "s", messageID: "m1", prompt: { text: "v2 prompt" } });
+ctxReload.pushEvent({ type: "session.created", data: { sessionID: "s-v2" }, location: { directory: "/project" } });
+await new Promise((r) => setTimeout(r, 80));
+await cleanupReload();
+''')
+    result = subprocess.run([node, str(runner)], text=True, capture_output=True, timeout=15)
+    assert result.returncode == 0 and result.stdout == "" and result.stderr == "", result
+    records = [json.loads(line) for line in received.read_text().splitlines() if line.strip()]
+    assert any(r["hook_event_name"] == "PreToolUse" and r["tool_name"] == "shell" and r["tool_use_id"] == "c" for r in records)
+    assert any(r["hook_event_name"] == "PostToolUse" and r["tool_response"] == "ok" for r in records)
+    assert any(r["hook_event_name"] == "PostToolUse" and r["tool_response"] == "failed" for r in records)
+    assert any(r["hook_event_name"] == "UserPromptSubmit" and r["prompt"] == "v2 prompt" for r in records)
+    assert any(r["hook_event_name"] == "SessionStart" and r["session_id"] == "s-v2" for r in records)
+
+    # Timeout fails open in V2 as well.
+    config["timeout"] = 0.1
+    config["invocations"]["PreToolUse"] = [node, "-e", "setTimeout(()=>console.log('{\"decision\":\"deny\",\"reason\":\"late\"}'),1000)"]
+    plugin.write_text(hook_opencode.render(config))
+    result = subprocess.run(
+        [
+            node, "--input-type=module", "-e",
+            f"const {{default:p}}=await import({json.dumps(plugin.as_uri())});"
+            "let hook; const cleanup=await p.setup({location:{directory:'/project'},"
+            "tool:{async hook(n,fn){if(n==='execute.before')hook=fn;}},"
+            "session:{async hook(){}},event:{subscribe(){return {async *[Symbol.asyncIterator](){}};}}});"
+            "await hook({sessionID:'s',id:'c',tool:'shell',input:{}});"
+            "await cleanup();",
+        ],
+        capture_output=True, timeout=3,
+    )
     assert result.returncode == 0 and result.stdout == b"" and result.stderr == b"", result

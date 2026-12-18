@@ -276,10 +276,10 @@ APP_TOOLS = {
         "fetches": {"read_url_content": "Url"},
     },
     "opencode": {
-        "commands": {"bash": ("command", "workdir")},
-        "reads": {"read": ("filePath",), "glob": ("path",), "grep": ("path",), "list": ("path",)},
-        "writes": {"write": ("filePath",)},
-        "edits": {"edit": ("filePath",), "multiedit": ("filePath",)},
+        "commands": {name: ("command", "workdir") for name in ("bash", "shell")},
+        "reads": {"read": ("filePath", "path"), "glob": ("path",), "grep": ("path",), "list": ("path",)},
+        "writes": {"write": ("filePath", "path")},
+        "edits": {"edit": ("filePath", "path"), "multiedit": ("filePath", "path")},
         "fetches": {"webfetch": "url"},
     },
     "hermes-agent": {
