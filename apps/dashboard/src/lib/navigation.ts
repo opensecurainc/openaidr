@@ -64,7 +64,7 @@ export const navigation = [
         path: "/ai-inventory",
         title: "AI Apps",
         description:
-          "Review applications discovered on your endpoints.",
+          "AI tools found on your computers.",
         icon: Cpu,
       },
       {

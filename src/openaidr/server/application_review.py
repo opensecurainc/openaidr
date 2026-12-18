@@ -1,6 +1,7 @@
 """Application review uses installed software and distinct endpoint identities."""
 
 import hashlib
+from datetime import datetime
 import json
 import posixpath
 from collections import Counter
@@ -10,7 +11,9 @@ from psycopg.types.json import Jsonb
 
 from . import ai_inventory, ai_software, app_inventory
 from .httpx import require
-from .store import now
+from .store import new_id, now
+
+RISK_LEVELS = ("high", "moderate", "low")
 
 
 def _identity(row):
@@ -182,6 +185,7 @@ def overview(st, tenant, cfg):
     )}
     generated_at = now()
     approvals = ai_inventory.approval_records(st, tenant)
+    overrides = risk_overrides(st, tenant)
     items = []
     for product, item in products.items():
         classification = None if item["unidentified_cli"] else classifications.get(product)
@@ -231,6 +235,7 @@ def overview(st, tenant, cfg):
             "software_type": software_type, "is_builtin": item["is_builtin"],
             "review_required": review_required, "review_reason": review_reason,
             "users": _user_counts(item["devices"]),
+            "device_names": sorted({device["name"] for device in item["devices"]}),
             "needs_attention": attention is not False,
             "category": "ordinary" if item["general_purpose"] else classification["category"] if current else None,
             "assessment": assessment,
@@ -255,6 +260,9 @@ def overview(st, tenant, cfg):
             "approval_status": ("approved" if approval["approved"] else "unapproved")
                 if approval and approval["approved"] is not None else "monitoring",
             "approval_updated_at": approval["updated_at"] if approval else None,
+            # The organization's level supersedes the generated one for display;
+            # the generated assessment above is always returned unchanged.
+            "risk_override": overrides.get(product),
         })
     items.sort(key=lambda item: (-sum(bool(entry["user"]) for entry in item["users"]), item["name"].lower(), item["id"]))
     all_devices = {device["id"]: device for product in products.values() for device in product["devices"]}
@@ -264,6 +272,8 @@ def overview(st, tenant, cfg):
         configured = connection is not None and connection.tenant_id == str(tenant)
     return {
         "items": items, "generated_at": generated_at,
+        "approval_preconditions_supported": True,
+        "risk_override_supported": True,
         "device_count": len(all_devices), "users": _user_counts(all_devices.values()),
         "classifier_configured": configured,
     }
@@ -278,11 +288,76 @@ def devices(st, tenant, product):
 
 
 def save_approval(st, tenant, product, data, actor):
-    require(isinstance(data, dict) and set(data) == {"approved"}
+    require(isinstance(data, dict) and "approved" in data
+            and set(data) <= {"approved", "expected_updated_at"}
             and (data["approved"] is None or type(data["approved"]) is bool),
-            "approved must be a boolean or null and the only request field")
+            "approved must be a boolean or null; only expected_updated_at may accompany it")
+    condition = {}
+    if "expected_updated_at" in data:
+        value = data["expected_updated_at"]
+        if value is not None:
+            try:
+                value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                require(value.tzinfo is not None, "expected_updated_at must include a timezone")
+            except (ValueError, TypeError, AttributeError):
+                require(False, "expected_updated_at must be a timestamp or null")
+        condition["expected_updated_at"] = value
     requested = product
     product = ai_inventory.approval_product(st, tenant, product)
     item = observed(st, tenant).get(product)
     require(item is not None, "application not found", 404)
-    return ai_inventory.persist_approval(st, tenant, item, data["approved"], actor) | {"id": requested}
+    return ai_inventory.persist_approval(st, tenant, item, data["approved"], actor, **condition) | {"id": requested}
+
+
+def risk_overrides(st, tenant, *, conn=None):
+    return {row.pop("product_id"): row for row in st.many(
+        "SELECT product_id,level,reason,updated_at FROM application_risk_overrides WHERE tenant_id=$1",
+        tenant, conn=conn,
+    )}
+
+
+def save_risk_override(st, tenant, product, data, actor):
+    """Set or clear the organization's risk level. A null level restores the generated one."""
+    require(isinstance(data, dict) and "level" in data and set(data) <= {"level", "reason"}
+            and (data["level"] is None or data["level"] in RISK_LEVELS),
+            "level must be high, moderate, low, or null; only reason may accompany it")
+    reason = data.get("reason", "")
+    require(isinstance(reason, str) and len(reason.strip()) <= 500 and "\x00" not in reason,
+            "reason must be text of at most 500 characters")
+    reason = reason.strip()
+    require(data["level"] is not None or not reason, "reason requires a level")
+    requested = product
+    product = ai_inventory.approval_product(st, tenant, product)
+    item = observed(st, tenant).get(product)
+    require(item is not None, "application not found", 404)
+    with st.transaction() as conn:
+        # Serialize writes to one app so the audit records the actual prior level.
+        st.execute("SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+                   "application-risk-override:" + str(tenant) + ":" + product, conn=conn)
+        before = st.scalar(
+            """SELECT (SELECT jsonb_build_object('level',level,'reason',reason)
+                FROM application_risk_overrides WHERE tenant_id=$1 AND product_id=$2)""",
+            tenant, product, conn=conn,
+        )
+        if data["level"] is None:
+            st.execute("DELETE FROM application_risk_overrides WHERE tenant_id=$1 AND product_id=$2",
+                       tenant, product, conn=conn)
+            after = None
+        else:
+            after = st.one(
+                """INSERT INTO application_risk_overrides(tenant_id,product_id,level,reason)
+                VALUES($1,$2,$3,$4) ON CONFLICT(tenant_id,product_id) DO UPDATE SET
+                    level=EXCLUDED.level,reason=EXCLUDED.reason,updated_at=clock_timestamp()
+                RETURNING level,reason,updated_at""",
+                tenant, product, data["level"], reason, conn=conn,
+            )
+        st.execute(
+            """INSERT INTO audit_log
+            (id,tenant_id,actor_type,actor_id,actor_name,action,target_type,target_id,details)
+            VALUES($1,$2,$3,$4,$5,'ai-application.risk-override','ai-application',$6,$7)""",
+            new_id(), tenant, actor["type"], actor["id"], actor["name"], product,
+            Jsonb({"name": item["name"], "before": before,
+                   "after": {"level": after["level"], "reason": after["reason"]} if after else None}),
+            conn=conn,
+        )
+    return {"id": requested, "risk_override": after}
