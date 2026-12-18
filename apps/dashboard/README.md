@@ -62,61 +62,31 @@ to a provider-cost dashboard can expose historical private accounting and must
 not be used after the customer privacy cutover. No purchasing or automatic reload
 controls are offered until those operations are supported. Native AI Agent Costs
 and captured action evidence retain the customer's original model information.
-Risky Sessions/Users shows
-top observed sessions and reported users, including activity below the
-investigation threshold. Both activity and case lists compare scores with the
-current configured high-risk action threshold, so a setting of 70 displays
-`89 / 70` for a score of 89. Missing or inapplicable thresholds display `N/A`.
-Deploy the API's additive threshold metadata before or with this dashboard;
-older responses remain usable without inventing a threshold. The threshold metadata needs no migration, and rollback does not change detection settings or case history.
-The Cases view retains daily outcome charts, saved
-analyst verdicts, report previews, and HTML downloads. Top activity reads saved
-rankings refreshed every 15 minutes, with an update timestamp and explicit
-preparation and stale-result states. Search and paging use the saved population;
-Refresh reloads its latest version. Case outcomes remain current.
-Unused snapshots stop refreshing after 30 minutes and are removed after 24 hours.
-Each tenant has at most 16 time-zone snapshots; new zones reuse idle slots, or
-return a capacity error when all slots are active.
-Deploy migration 0124 and the API snapshot worker with this dashboard change.
-Activity rankings do not open cases. Session descriptions use the separate,
-bounded summary worker described below. Its collapsed Policy
-findings and user totals section preserves the complete finding totals used by
-Overview. Deploy backend risk-case support and migration 0099 before this UI,
-and the `view=activity` API extension before enabling Top activity.
-See the case API for lifecycle and rollback details.
 
-The running dashboard below uses illustrative browser-test data and a configured
-threshold of 70.
+## Security Cases
 
-![Risk lists use the configured detection threshold](../../docs/images/risk-configured-threshold.png)
+At `/security-cases`, security analysts can review flagged sessions,
+follow investigations, and record decisions. The queue separates cases
+that need a decision, ongoing investigations, expected tests, and closed
+cases. Open a case to see the brief, supporting evidence, activity, and
+analyst notes. Archiving an incomplete case keeps the evidence without
+recording a verdict.
 
-Session activity rows whose measured peak is at or above the current configured
-threshold show an amber score, a row accent, and **Threshold reached**. Below-threshold
-and unscored sessions, and sessions with an unavailable or legacy threshold, keep
-their neutral display. This comparison updates with the settings returned on
-refresh and is independent of case creation and analyst verdicts. Deploy or roll
-back the dashboard alone; no API or migration change is needed.
-[Threshold highlights with synthetic browser-test data](../../docs/images/risk-threshold-highlight.png).
-
-Session rows also show a short **AI summary** of captured work below the agent
-title, with the session ID retained as secondary metadata. The summary describes
-the activity, independently of scores and investigation reports. It is based on
-a bounded sample of retained prompts and actions, so it does not establish complete
-coverage or successful execution. Its tooltip gives the evidence cutoff.
-The existing 15-second activity poll loads completed summaries; pending work shows
-**Summarizing captured activity…**, and missing evidence, missing model configuration,
-or failed generation shows **Summary unavailable**. Older APIs also show this fallback.
-Deploy migration 0126 and the API summary worker before or with the dashboard.
-Revert the dashboard and worker to roll back; the additive cache table can remain.
-See summary generation and limits.
-[Session summaries with synthetic browser-test data](../../docs/images/session-activity-summary.png).
+Choose **Findings by user** to review totals for each reported account
+or device user. Select a severity count to open the matching findings.
+The bookmark `/user-risk?view=findings` still opens the totals. Use
+`/security-cases/findings` to review all findings. Previous links under
+`/user-risk` and `/security-alerts` redirect to the new pages. The old
+`/detections` queue redirects to Security Cases. Investigation report links
+still open the retained report. Deploy the matching API and apply the
+database migrations before deploying this dashboard.
 
 Security Posture is temporarily hidden from desktop and mobile navigation until
 it can show effective enforcement mode and verified coverage. Existing
 `/security-posture` links still show prevention policy with explicit coverage
 limitations; policy configuration remains under Company Policy and Knowledge.
-Detection Rules, after Evidence Search under Detection and
-Response, lists configured rules and 30-day finding counts with a notice that
+Detection Rules is available directly at `/detection-rules`. It lists
+configured rules and 30-day finding counts with a notice that
 configuration does not establish coverage. Integrations documents supported
 sources without claiming they are connected.
 

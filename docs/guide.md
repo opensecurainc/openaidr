@@ -205,9 +205,18 @@ coding-agent integrations; agent versions and configuration affect availability.
 The [hook protocol](hook-protocol.md) documents the events, payloads, backend
 check, and native responses behind this table.
 
-Inventorying an app does not establish usage or guardrail coverage. Hook-text
-estimates are partial, and estimated costs are not subscription bills. The
-following limits apply to the local coding-agent integrations:
+Inventory shows installed apps. It does not establish usage or guardrail
+coverage.
+The Usage header shows agents detected on this device. A dim icon means
+OpenAIDR found local agent data without an active installation. Older activity
+can remain in the chart after you remove an agent.
+
+Usage estimates API costs. Your subscription bill can differ. When the
+desktop first downloads a price catalog without historical rates, it can use
+the first cached rates to estimate earlier calls. The app shows how many
+estimates use those rates. Calls without a matching model, tier, or sufficient
+token data can still appear in token totals without a cost. Hook-text estimates
+are partial. These limits apply to the local coding-agent integrations.
 
 - **Codex and Claude Code:** setup configures hooks and native OpenTelemetry.
   Tool-result controls require a capable installation; native telemetry and
@@ -516,6 +525,48 @@ The two workflows can run together; Compose also builds the backend and
 dashboard images concurrently. Times vary with runner capacity and downloads.
 
 ## Guardrails, posture, and overview
+
+### Agent history and recovery
+
+On a self-hosted server, an IT admin can manage three separate settings
+under **Administration > Settings**. All three start off.
+
+- **Agent history import** uploads supported transcript activity from before live
+  capture. The lookback cannot exceed your telemetry retention period or
+  365 days. When enabled, sensors report home paths and progress. Pause
+  import to stop new uploads while keeping progress.
+- **Activity while the sensor was stopped** lets enrolled sensors recover
+  up to seven days of missed transcript activity after a restart. A sensor
+  needs a coverage record from a previous enabled run and a current reply
+  allowing recovery. Recovery uses the same capture controls as live activity.
+  Turning it off stops recovery and skips pending gaps.
+- **Guardrail scoring of history** sends imported actions and context to
+  the configured Guardrail service. An IT admin must confirm a positive
+  seven-day credit cap. A request with an unconfirmed receipt
+  holds up to its spending limit for seven days. The first request can
+  reserve the full remaining cap if the price is unknown. Later requests
+  can use a confirmed action price. Turning scoring off keeps existing
+  assessments.
+
+These controls do not enable transcript uploads from personal or API key
+connections. Switching them off does not delete records already received.
+
+### Review and deletion
+
+Security analysts can open **Security Cases** to review flagged sessions
+or report a missed incident. Select **Findings by user** to see findings
+by account or device user. You can also request an investigation from
+session details.
+Previous bookmarks for `/user-risk`, `/security-alerts`, and `/detections`
+redirect to Security Cases. Detection Rules remains at `/detection-rules`.
+
+To remove a finding or investigation result, configure the
+[independent deletion register](customer-data-lifecycle.md#independent-authority)
+first. An IT admin can then preview the affected records from the detail
+panel. Review the entire list before confirming. Deleting a finding can
+also remove linked results, findings, cases, and notes.
+
+### Guardrail checks
 
 Guardrails start in **Shadow** mode: matched decisions are recorded and actions
 are allowed. Switch to **Enforce** in **Guardrail Configuration** to apply timely
