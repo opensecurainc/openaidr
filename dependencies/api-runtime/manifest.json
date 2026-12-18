@@ -15,14 +15,14 @@
     },
     "common": {
       "distribution": "openaidr-common",
-      "name": "openaidr_common-2026.12.18+6a4215e-py3-none-any.whl",
-      "size": 13178,
-      "sha256": "7ee11060749eb1df00f6eaf25a3e9128211db04af7250d60cfdd871138826419",
+      "name": "openaidr_common-2026.12.18+63ea89a-py3-none-any.whl",
+      "size": 13198,
+      "sha256": "b0fd283780ff0a3d9a34d7465313e98c887d4d537f561ff74971972e15fec2ec",
       "source": {
-        "version": "2026.12.18+6a4215e",
-        "source_commit": "6a4215e9523eb3ea5cb526b7efc79ab00700e6de",
-        "source_timestamp": 1797589629,
-        "built_at": "2026-12-18T10:27:10+00:00"
+        "version": "2026.12.18+63ea89a",
+        "source_commit": "63ea89a717bbce781e368c600a41b09362aef7c3",
+        "source_timestamp": 1797621900,
+        "built_at": "2026-12-18T19:25:02+00:00"
       }
     }
   }
