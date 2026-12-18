@@ -17,6 +17,7 @@ from test_store import db as db, tenant, sensor
 
 
 from lifecycle_fixtures import finding, investigation
+from retention_fixtures import seed
 
 
 def test_default_only_new_tenants(db):
@@ -25,6 +26,52 @@ def test_default_only_new_tenants(db):
     db.execute('DELETE FROM tenant_telemetry_retention WHERE tenant_id=$1', tid)
     db.migrate()
     assert telemetry_retention.get_settings(db, tid, Config())['mode'] is None
+
+
+def test_retention_can_pass_a_busy_day_and_revisit_it(db):
+    tid = tenant(db)['id']
+    device = sensor(db, tid)[0]
+    cfg = Config(tenant_id=tid)
+    locked, day = seed(db, device, 35)
+    protected, _ = seed(db, device, 34, pending=True)
+    eligible, _ = seed(db, device, 33)
+    leaf = 'events_' + tid.replace('-', '') + '_' + day.strftime('%Y%m%d')
+    with db.transaction() as reader:
+        reader.execute(sql.SQL('LOCK TABLE {} IN ACCESS SHARE MODE').format(sql.Identifier(leaf)))
+        telemetry_retention.tick(db, cfg)
+        assert telemetry_retention.get_settings(db, tid, cfg)['status'] == 'busy'
+        telemetry_retention.tick(db, cfg)
+        assert not db.scalar('SELECT EXISTS(SELECT 1 FROM events WHERE id=$1)', eligible)
+        assert db.scalar('SELECT count(*) FROM events WHERE id=ANY($1::uuid[])', [locked, protected]) == 2
+    telemetry_retention.tick(db, cfg)
+    assert not db.scalar('SELECT EXISTS(SELECT 1 FROM events WHERE id=$1)', locked)
+    assert db.scalar('SELECT EXISTS(SELECT 1 FROM events WHERE id=$1)', protected)
+
+
+def test_pending_risk_preserves_context_from_an_earlier_day(db):
+    tid = tenant(db)['id']
+    device = sensor(db, tid)[0]
+    today = new_id()
+    db.ingest_batch(device, [{'id': today, 'kind': 'command', 'time': now().isoformat(),
+                            'agent': {'product': 'claude-code'}, 'session': {'id': 'risk-context'},
+                            'command': {'text': 'echo hello'}}])
+    session = db.scalar('SELECT session_id FROM events WHERE id=$1', today)
+    old, _ = seed(db, device, 35)
+    earlier, _ = seed(db, device, 3, pending=True)
+    db.execute('UPDATE events SET session_id=$1 WHERE id=ANY($2::uuid[])', session, [old, earlier])
+    cfg = Config(tenant_id=tid)
+    db.execute("UPDATE events SET risk='{}' WHERE id=$1", today)
+    telemetry_retention.tick(db, cfg)
+    assert db.scalar('SELECT EXISTS(SELECT 1 FROM events WHERE id=$1)', old)
+    db.execute('UPDATE events SET risk=$1 WHERE id=$2', Jsonb({'status': 'error'}), earlier)
+    for risk in (None, Jsonb({'status': 'error'})):
+        db.execute('UPDATE events SET risk=$1 WHERE id=$2', risk, today)
+        telemetry_retention.tick(db, cfg)
+        assert db.scalar('SELECT EXISTS(SELECT 1 FROM events WHERE id=$1)', old)
+    db.execute("UPDATE events SET risk='{}' WHERE id=$1", today)
+    telemetry_retention.tick(db, cfg)
+    assert not db.scalar('SELECT EXISTS(SELECT 1 FROM events WHERE id=$1)', old)
+    assert db.scalar('SELECT count(*) FROM events WHERE id=ANY($1::uuid[])', [earlier, today]) == 2
 
 
 def test_raw_expiry_preserves_knowledge_and_new_data(db):
