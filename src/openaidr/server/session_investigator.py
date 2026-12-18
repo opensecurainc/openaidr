@@ -214,13 +214,14 @@ def _snapshot_rows(st, context, after=0):
     keys = next(aggregation._page_groups(metadata), [])
     if not keys:
         return []
-    return st.many(
+    rows = st.many(
         """SELECT ordinal,kind,source_id,body FROM session_snapshot_items
                    WHERE snapshot_id=$1 AND ordinal=ANY($2::bigint[]) ORDER BY ordinal""",
         job["snapshot_id"],
         keys,
         conn=conn,
     )
+    return [aggregation._outgoing(row) for row in rows]
 
 
 def _fragment(data, start, bound):
@@ -252,7 +253,7 @@ def _step_input(st, context, manifest):
                 ordinal,
                 conn=conn,
             )
-            cached[ordinal] = canonical_json(row)
+            cached[ordinal] = canonical_json(aggregation._outgoing(row) if row else row)
         data = cached[ordinal]
         _need(
             len(data) == part["total_bytes"]
@@ -950,7 +951,7 @@ def _read_page(st, c, source, arguments, position):
             c["job"]["owner_user_id"],
             conn=c["conn"],
         )
-        item = rows[0] if rows else None
+        item = aggregation._outgoing(rows[0]) if rows else None
         following = (
             {"ordinal": ordinal + 1}
             if item and ordinal < snapshot["item_count"]

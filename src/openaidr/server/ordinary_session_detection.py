@@ -12,6 +12,24 @@ from . import detection_history, detection_selection, session_aggregation as agg
 from .httpx import APIError
 from .store import NotFound, new_id
 
+_COPY_ROWS = 250
+# Snapshot items in evidence order: $1 is the tenant and $2 the session.
+SNAPSHOT_ITEMS = """SELECT row_number() OVER(ORDER BY evidence_stream COLLATE "C",evidence_sequence,
+                         evidence_part,time,id,item_kind) AS ordinal,item_kind AS kind,id AS source_id,
+                      captured AS body
+           FROM (
+             SELECT e.*, 'observation' AS item_kind,body AS captured
+             FROM events e WHERE tenant_id=$1 AND session_id=$2 AND kind<>'sensor'
+             UNION ALL
+             SELECT e.*, 'event_assessment',jsonb_build_object('event_id',id,'risk',risk,
+               'company_policy',(SELECT h.risk_settings->'company_policy' FROM ordinary_hook_checks h
+                 WHERE h.tenant_id=e.tenant_id AND h.sensor_id=e.sensor_id
+                   AND h.id=CASE WHEN e.risk->>'hook_check_id'
+                     ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                     THEN (e.risk->>'hook_check_id')::uuid END))
+             FROM events e WHERE tenant_id=$1 AND session_id=$2 AND kind<>'sensor' AND risk IS NOT NULL
+           ) evidence ORDER BY ordinal"""
+
 
 def authorize(st, job, conn):
     bound_owner = job.get("configuration", {}).get("history_owner_user_id")
@@ -88,26 +106,23 @@ def _snapshot(st, session, state, version, revision, conn):
         ident, session["tenant_id"], session["sensor_id"], session["id"], revision, version,
         Jsonb(state["coverage"]), Jsonb(state["counts"]), state["risk_total"], state["risk_max"], session.get("owner_user_id"), state["selection_signature"], conn=conn,
     )
-    # Copy in the same repeatable-read transaction as scoring. The SQL copy
-    # retains full captured bodies without loading a session into Python memory.
-    count = st.execute(
-        """INSERT INTO session_snapshot_items(snapshot_id,ordinal,kind,source_id,body)
-           SELECT $1,row_number() OVER(ORDER BY evidence_stream COLLATE "C",evidence_sequence,
-                         evidence_part,time,id,item_kind),item_kind,id,captured
-           FROM (
-             SELECT e.*, 'observation' AS item_kind,body AS captured
-             FROM events e WHERE tenant_id=$2 AND session_id=$3 AND kind<>'sensor'
-             UNION ALL
-             SELECT e.*, 'event_assessment',jsonb_build_object('event_id',id,'risk',risk,
-               'company_policy',(SELECT h.risk_settings->'company_policy' FROM ordinary_hook_checks h
-                 WHERE h.tenant_id=e.tenant_id AND h.sensor_id=e.sensor_id
-                   AND h.id=CASE WHEN e.risk->>'hook_check_id'
-                     ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-                     THEN (e.risk->>'hook_check_id')::uuid END))
-             FROM events e WHERE tenant_id=$2 AND session_id=$3 AND kind<>'sensor' AND risk IS NOT NULL
-           ) evidence""",
-        ident, session["tenant_id"], session["id"], conn=conn,
-    )
+    # Copy in the same repeatable-read transaction as scoring. Stream the rows
+    # through a server-side cursor so a large session is never loaded at once.
+    # Stored events can predate the server's masking, so observations receive
+    # the same credential masking as managed snapshots before they are retained.
+    count = 0
+    with conn.cursor(name="ordinary_snapshot_" + str(ident).replace("-", "")) as cursor:
+        cursor.execute(SNAPSHOT_ITEMS.replace("$1", "%(tenant)s").replace("$2", "%(session)s"),
+                       {"tenant": session["tenant_id"], "session": session["id"]})
+        while rows := cursor.fetchmany(_COPY_ROWS):
+            batch = [{"ordinal": row["ordinal"], "kind": row["kind"], "source_id": str(row["source_id"]),
+                      "body": aggregation._outgoing(row)["body"]} for row in rows]
+            count += st.execute(
+                """INSERT INTO session_snapshot_items(snapshot_id,ordinal,kind,source_id,body)
+                   SELECT $1,(item->>'ordinal')::bigint,item->>'kind',(item->>'source_id')::uuid,item->'body'
+                   FROM jsonb_array_elements($2::jsonb) AS input(item)""",
+                ident, Jsonb(batch, dumps=aggregation._json), conn=conn,
+            )
     st.execute(
         "UPDATE session_snapshots SET item_count=$2,sealed_at=clock_timestamp() WHERE id=$1",
         ident, count, conn=conn,

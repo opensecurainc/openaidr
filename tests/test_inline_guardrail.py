@@ -478,8 +478,16 @@ def test_ingest_and_inline_checks_share_normalized_identity_in_either_order(syst
     assert alias["assessment"] == result["assessment"]
     changed = copy.deepcopy(value)
     changed["request_id"] = new_id()
-    changed["target"]["command"]["text"] = "git status password=changed-secret"
+    changed["target"]["command"]["text"] = "git log password=normalization-secret"
     assert check(system, changed, expected=409)["error"]["code"] == "payload_changed"
+    stored_event = system.db.scalar("SELECT body::text FROM events WHERE id=$1", target["id"])
+    assert "normalization-secret" not in stored_event and "[REDACTED" in stored_event
+    # The inline record still binds the exact submission, so a different
+    # credential is rejected even though the stored event is masked.
+    secret_only = copy.deepcopy(value)
+    secret_only["request_id"] = new_id()
+    secret_only["target"]["command"]["text"] = "git status password=other-secret"
+    assert check(system, secret_only, expected=409)["error"]["code"] == "payload_changed"
     other = managed(system, device="peer_sensor")
     foreign = payload(system, other)
     foreign["target"]["id"] = target["id"]

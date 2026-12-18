@@ -1,6 +1,7 @@
 """Ordinary risk escalation through PostgreSQL and the authenticated report API."""
 
 from copy import deepcopy
+import json
 from importlib.resources import files
 from types import SimpleNamespace
 
@@ -8,12 +9,12 @@ from psycopg.types.json import Jsonb
 import pytest
 
 from openaidr.core.event import new_id
-from openaidr.server import detection_history, detection_selection, ordinary_session_detection as ordinary
+from openaidr.server import detection_history, detection_selection, evidence_masking, ordinary_session_detection as ordinary
 from openaidr.server import session_aggregation as aggregation, session_investigator as investigator, session_ownership
 from test_detection_pipeline import pipeline
 from test_inline_guardrail import browser, system as system
 from test_session_aggregation import detection_settings, registered
-from test_session_investigator import RUNTIME, TOOLS, finding_result, finish_steps
+from test_session_investigator import RUNTIME, TOOLS, finding_result, finish_steps, no_finding
 from test_session_ownership import event
 from test_store import db as db
 
@@ -26,9 +27,11 @@ def configure(system, **changes):
     })
 
 
-def captured(system, scores=(80, 40), *, closed=True, device="sensor"):
+def captured(system, scores=(80, 40), *, closed=True, device="sensor", change=None):
     native = new_id()
     events = [event(native) for _ in scores]
+    if change:
+        change(events[0])
     if closed:
         events.append(event(native, kind="session.end"))
     sensor = system.sensors[device][0]
@@ -114,6 +117,39 @@ def test_ordinary_report_keeps_evidence_gaps_and_is_tenant_scoped(system):
     assert aggregation.claim_job(system.db, "repeat-test", system.tenant["id"], worker_ready=True) is None
 
 
+@pytest.mark.parametrize("legacy_snapshot", [False, True])
+def test_investigator_never_receives_credentials_from_stored_events(system, monkeypatch, legacy_snapshot):
+    configure(system)
+    secret = "synthetic-snapshot-secret-7f3a"
+    with monkeypatch.context() as patch:
+        # Events stored before arrival masking keep the content as received.
+        patch.setattr(evidence_masking, "mask_event", lambda body: body)
+        value = captured(system, change=lambda body: body.update(
+            text="export DB_PASSWORD=" + secret, tool={"name": "Bash", "input": {"api_key": secret, "sessionId": "kept-id"}}))
+    stored = system.db.scalar("SELECT body::text FROM events WHERE id=$1", value.events[0]["id"])
+    assert secret in stored
+    if legacy_snapshot:
+        # A snapshot sealed before masking retains the received bodies.
+        with monkeypatch.context() as patch:
+            patch.setattr(aggregation, "_outgoing", lambda item: item)
+            state = finalize(system, value)
+    else:
+        state = finalize(system, value)
+    items = system.db.many("SELECT kind,source_id,body FROM session_snapshot_items WHERE snapshot_id=$1",
+                           state["snapshot_id"])
+    observation = next(item["body"] for item in items if item["source_id"] == value.events[0]["id"]
+                       and item["kind"] == "observation")
+    assert (secret in json.dumps(items)) is legacy_snapshot
+    if not legacy_snapshot:
+        assert observation["tool"]["input"] == {"api_key": "[REDACTED]", "sessionId": "kept-id"}
+        assert observation["id"] == value.events[0]["id"] and "content_redacted" in observation["evidence"]["gaps"]
+    claim = aggregation.claim_job(system.db, "masking-test", system.tenant["id"], worker_ready=True)
+    investigator.prepare_attempt(system.db, claim, RUNTIME)
+    contexts = []
+    finish_steps(system, SimpleNamespace(claim=claim), lambda step: contexts.append(step["context"]) or no_finding())
+    assert contexts and "kept-id" in json.dumps(contexts) and secret not in json.dumps(contexts)
+
+
 @pytest.mark.parametrize("verified", [False, True])
 def test_history_tool_admission_requires_verified_session_ownership(system, verified):
     from test_session_investigator import proposal
@@ -161,7 +197,7 @@ def test_late_evidence_supersedes_unstarted_work_and_pending_scores_delay_routin
     assert after["routing"]["job_id"] != before["routing"]["job_id"]
 
 
-def test_snapshot_policy_lookup_is_bounded_and_preserves_reference_scope(system, monkeypatch):
+def test_snapshot_policy_lookup_is_bounded_and_preserves_reference_scope(system):
     configure(system, risk_threshold="0")
     policy = {"revision": 3, "prompt": "Retained company policy"}
     checks = {}
@@ -183,14 +219,6 @@ def test_snapshot_policy_lookup_is_bounded_and_preserves_reference_scope(system,
     for target, reference in zip(value.events, references):
         system.db.execute("UPDATE events SET risk=$2 WHERE id=$1", target["id"],
                           Jsonb({"status": "scored", "score": 80, "hook_check_id": reference}))
-    queries, execute = [], system.db.execute
-
-    def capture_copy(query, *args, **kwargs):
-        if query.startswith("INSERT INTO session_snapshot_items"):
-            queries.append((query, args))
-        return execute(query, *args, **kwargs)
-
-    monkeypatch.setattr(system.db, "execute", capture_copy)
     state = finalize(system, value)
     items = system.db.many(
         "SELECT kind,source_id,body FROM session_snapshot_items WHERE snapshot_id=$1 ORDER BY ordinal",
@@ -203,10 +231,9 @@ def test_snapshot_policy_lookup_is_bounded_and_preserves_reference_scope(system,
         assert assessments[target["id"]]["risk"]["hook_check_id"] == references[index]
     assert system.db.scalar("SELECT count(*) FROM ordinary_session_input_dirty WHERE session_id=$1", value.id) == 0
 
-    query, args = queries[0]
     # Inspect the actual evidence read without inserting into the sealed snapshot again.
-    query = query[query.index("SELECT "):]
-    plan = system.db.scalar("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) " + query, *args)[0]["Plan"]
+    plan = system.db.scalar("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) " + ordinary.SNAPSHOT_ITEMS,
+                            value.sensor["tenant_id"], value.id)[0]["Plan"]
     scans, pending = [], [plan]
     while pending:
         node = pending.pop()

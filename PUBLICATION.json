@@ -312,6 +312,30 @@
         "tests/test_credential_field_rules.py",
         "tests/test_redaction.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "e58b4dceea14538e9f5bb41417099b5157954570",
+      "source_base_commit": "7a2b33ad47e12c0221849d45e1765883fe5b4dfc",
+      "target_base_commit": "5b442f99c49021a198bc939f49753ac134bd5e1b",
+      "paths": [
+        "docs/data-handling.md",
+        "src/openaidr/server/activity_ingestion.py",
+        "src/openaidr/server/credential_cleanup.py",
+        "src/openaidr/server/evidence_masking.py",
+        "src/openaidr/server/guardrail/inline.py",
+        "src/openaidr/server/investigation_evidence.py",
+        "src/openaidr/server/ordinary_session_detection.py",
+        "src/openaidr/server/session_aggregation.py",
+        "src/openaidr/server/session_investigator.py",
+        "src/openaidr/server/store.py",
+        "tests/test_activity_ingestion.py",
+        "tests/test_credential_cleanup.py",
+        "tests/test_inline_guardrail.py",
+        "tests/test_ordinary_session_detection.py",
+        "tests/test_store.py",
+        "tests/test_telemetry_server.py"
+      ]
     }
   ]
 }

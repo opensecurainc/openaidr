@@ -10,7 +10,7 @@ import psycopg
 
 from openaidr.core.event import validate_event
 from openaidr.core.protocol import default_sensor_config
-from . import ingest_evidence
+from . import evidence_masking, ingest_evidence
 from .event_normalization import normalize_host
 from .httpx import parse_time, require
 
@@ -52,6 +52,10 @@ def _validation(event):
 
 
 def _retain(st, sensor, event, reason, index, conn):
+    # Key on the masked content, so a retry after this masking was introduced
+    # adds a record rather than conflicting with an unmasked one.
+    if reason != "invalid_json":
+        event = evidence_masking.mask_rejected_event(event)
     digest = hashlib.sha256(ingest_evidence.encode(event)).hexdigest()
     code = reason if re.fullmatch(r"[a-z_]{1,64}", reason) else "invalid_event"
     retained = ingest_evidence.retain(st, sensor, "events", "sha256:" + digest, event, code, conn=conn)

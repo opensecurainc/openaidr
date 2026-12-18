@@ -358,6 +358,17 @@ def _capture(body):
     return result
 
 
+def _outgoing(item):
+    """Mask captured content in a snapshot item before it leaves for an investigator.
+
+    Ordinary snapshots copy stored event bodies as received. Assessment and
+    policy items keep their exact values, which include literal match rules.
+    """
+    if item.get("kind") != "observation" or not isinstance(item.get("body"), dict):
+        return item
+    return {**item, "body": _capture(item["body"])}
+
+
 def _record(st, sensor, registration, item, conn):
     _body(
         item,

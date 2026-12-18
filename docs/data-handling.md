@@ -48,6 +48,28 @@ before the event enters the delivery queue; the native receiver always applies
 it and removes raw API bodies. Transcript collectors are opt-in. Fields that
 capture disables are sent as metadata-only records, never as altered content.
 
+The dashboard server repeats credential masking on incoming events and telemetry
+exports. This protects records sent by older sensors. It also checks readable
+rejected events and masks session evidence before investigation. Pattern matching
+can miss secrets. Invalid wire bytes are retained as received.
+
+### Masking older records
+
+Back up the database first. In the server environment, set the database and
+tenant configuration for the workspace you intend to update. Run
+`python -m openaidr.server.credential_cleanup preview` to see the tenant, rule
+version, affected row counts and plan digest. Check them before proceeding.
+
+To apply the plan, run
+`python -m openaidr.server.credential_cleanup execute --sha256 DIGEST --request-id UUID`
+with the preview digest and a new UUID. The command commits in batches and
+records counts in the audit log. Changes are irreversible. After a restore,
+preview and apply again if necessary.
+
+The command covers event bodies and search fields, telemetry exports, readable
+rejected events and exports, and rule finding titles and summaries. It leaves
+sealed snapshots, hook checks, review evidence and investigation records intact.
+
 ## Where the sensor gets model prices
 
 When telemetry is enabled, the sensor downloads a public JSON pricing table

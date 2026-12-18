@@ -21,6 +21,7 @@ from . import approvals
 from .storage import get_settings as get_settings, _bounded_transaction as _bounded_transaction
 from .. import company_policy, session_ownership
 from ..event_normalization import normalize_host
+from ..evidence_masking import mask_event
 from ..httpx import APIError, parse_time, require
 from ..knowledge import COVERAGE
 from openaidr.core.redact import redact_value
@@ -855,15 +856,17 @@ class InlineGuardrail:
                     )
                 if existing:
                     # Ordinary delivery may precede this check and fill host
-                    # defaults that later changed on the sensor. Compare the
-                    # exact permitted content before defense redaction, so two
-                    # different credentials cannot collapse to the same marker.
+                    # defaults that later changed on the sensor. The server masks
+                    # credentials when it stores an event, so compare with the
+                    # masked submission too. Events stored before that masking
+                    # still compare exactly. The inline record keeps binding the
+                    # exact submission, so a different credential is still refused.
                     stored_host = existing[0]["body"].get("host")
                     defaults = stored_host if isinstance(stored_host, dict) else None
                     submitted = normalize_host(
                         copy.deepcopy(data["target"]), sensor, defaults=defaults
                     )
-                    if existing[0]["body"] != submitted:
+                    if existing[0]["body"] not in (submitted, mask_event(submitted)):
                         raise APIError(
                             409,
                             "event id already binds different evidence",
