@@ -969,6 +969,7 @@
         "src/openaidr/server/data_lifecycle.py",
         "src/openaidr/server/migrations/0172_skill_bundle_size.sql",
         "src/openaidr/server/service_skills.py",
+        "src/openaidr/server/skill_scanning.py",
         "tests/test_posture_skills.py",
         "tests/test_uploads.py"
       ]
