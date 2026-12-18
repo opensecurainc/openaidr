@@ -11,6 +11,7 @@ export function TimeAxisTick({
   end,
   daily = false,
   stacked = false,
+  format,
 }: {
   x?: number;
   y?: number;
@@ -19,6 +20,7 @@ export function TimeAxisTick({
   end: number;
   daily?: boolean;
   stacked?: boolean;
+  format?: (value: number) => string;
 }) {
   const { chartTimeTick, timeZone } = useTimeZone();
   if (!payload) return null;
@@ -36,7 +38,7 @@ export function TimeAxisTick({
       }
       className="recharts-cartesian-axis-tick-value number"
     >
-      {stacked && !daily ? (
+      {format ? format(payload.value) : stacked && !daily ? (
         <>
           <tspan x={x}>
             {date.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone })}

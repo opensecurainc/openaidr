@@ -132,6 +132,14 @@ allowance and reset period. If credits run out or the service is unavailable,
 OpenAIDR allows actions and the app shows that cloud guardrails are inactive.
 Native agent behavior still applies; see [guardrail exceptions](#guardrails-posture-and-overview).
 
+### Review costs by device
+
+On the **AI Agent Costs** page, choose an enrolled device to see the usage
+it reported to this workspace. The report shows priced and unpriced calls,
+costs by model and reasoning effort, and the time window. Choose **All devices**
+to return to your workspace filters. Locally recovered history can make the
+desktop totals different from the workspace report.
+
 ## Install downloaded Windows and Linux apps
 
 Download the installer from the [downloads page](https://releases.opensecura.ai/openaidr-oss/).

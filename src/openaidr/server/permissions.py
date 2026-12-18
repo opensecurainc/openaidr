@@ -81,7 +81,7 @@ ACCESS = (
     (("it_admin",), "PUT", r"inventory/skills/llm"),
     (("it_admin", "security_analyst"), "PUT", r"inventory/(?:ai-applications|application-review)/[^/]+/approval"),
     (ROLES, "GET", r"inventory/application-review(?:/[^/]+/devices)?"),
-    (("it_admin", "security_leadership"), "GET", r"costs/(?:detections|agent-sessions|billing|cursor-estimates|hook-estimates|agents(?:/summary|/filters)?)"),
+    (("it_admin", "security_leadership"), "GET", r"costs/(?:detections|agent-sessions|billing|cursor-estimates|hook-estimates|agents(?:/summary|/filters|/device-report|/devices)?)"),
     (("it_admin", "security_leadership"), "GET", r"credits"),
     (("it_admin",), "GET", r"users(?:/invites)?|audit|system/(?:status|metrics|diagnostics|database)"),
     (("it_admin",), "POST", r"users/invites|sensors/enrollment-(?:tokens|links)|sensors/[^/]+/(?:commands|recovery-tokens|credentials/revoke)"),

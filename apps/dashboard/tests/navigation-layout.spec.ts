@@ -7,7 +7,7 @@ test("cost pages align their headings and stack descriptions below titles", asyn
     await page.setViewportSize({ width, height: 900 });
     const headings = [];
     for (const [path, title, description] of [
-      ["/costs/agents", "AI Agent Costs", "Track AI spend over time and by user, model, project, activity, and reasoning effort."],
+      ["/costs/agents", "AI Agent Costs", "Rolling cost estimates for agent requests reported to this workspace. Select a device to see its reported usage."],
       ["/costs/openaidr", "Credits & Usage", "Track your credit balance and usage by feature."],
     ]) {
       await page.goto(path);

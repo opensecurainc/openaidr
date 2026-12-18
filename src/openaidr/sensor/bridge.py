@@ -30,6 +30,7 @@ ACTIONS = {
     "simulation.status",
     "status",
     "usage.summary",
+    "usage.workspace",
     "posture.summary",
     "posture.configure",
     "guardrails.summary",
@@ -385,9 +386,12 @@ def status(config, *, deadline=None, private=False):
             and hooks.current(config.path, agent, hooks.settings_path(agent, config))
         )
     hook_state["codex"]["profiles"] = hooks.codex_profiles(config)
+    from .workspace_usage import connection_scope
+
     hook_state["codex"]["profiles"][0]["available"] |= hook_state["codex"]["available"]
     return {
         "enrolled": config.enrolled(),
+        "workspace_usage_scope": connection_scope(config),
         "enterprise_enrollment_required": desktop_edition.needs_organization(config),
         "connection_mode": config.get("connection_mode", "organization"),
         **({"google_account": {"email": config['google_account']['email']}}
@@ -991,6 +995,7 @@ def handle(request):
     allowed = {
         "posture.configure": {"automatic", "scope"},
         "usage.summary": {"days"},
+        "usage.workspace": {"days", "time_zone", "scope"},
         "guardrails.summary": {"days"},
         "guardrails.denials": {"days", "until", "cursor", "review_version", "decision"},
         "guardrails.check": {"id", "scope", "review_version", "decision"},
@@ -1066,6 +1071,10 @@ def handle(request):
         if not isinstance(scope, str) or not re.fullmatch(r"[0-9a-f]{64}", scope):
             raise ValueError("Invalid Posture connection scope.")
         return configure(config, params.get("automatic"), scope)
+    if action == "usage.workspace":
+        from .workspace_usage import read
+
+        return read(config, params)
     if action == "usage.summary":
         days = params.get("days", 30)
         if type(days) is not int or days not in (1, 7, 14, 30):

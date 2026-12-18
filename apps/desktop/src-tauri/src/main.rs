@@ -103,6 +103,8 @@ enum Request {
     FreeUsage {},
     #[serde(rename = "usage.summary")]
     UsageSummary { days: u8 },
+    #[serde(rename = "usage.workspace")]
+    WorkspaceUsage { days: u8, time_zone: String, scope: String },
     #[serde(rename = "posture.summary")]
     PostureSummary {},
     #[serde(rename = "posture.configure")]
@@ -273,6 +275,12 @@ impl Request {
                 json!({"action":"alerts.acknowledge","params":{"id":id,"scope":scope}})
             }
             Self::AlertsFocus {} => return Err("Alert focus must be handled by the desktop app.".into()),
+            Self::WorkspaceUsage { days, time_zone, scope } => {
+                if !matches!(days, 1 | 30) || time_zone.is_empty() || time_zone.len() > 128 || !valid_alert_scope(&scope) {
+                    return Err("Invalid workspace usage request.".into());
+                }
+                json!({"action":"usage.workspace","params":{"days":days,"time_zone":time_zone,"scope":scope}})
+            }
             Self::UsageSummary { days } => {
                 if !matches!(days, 1 | 7 | 14 | 30) {
                     return Err("Choose 1, 7, 14, or 30 days.".into());
@@ -1036,7 +1044,7 @@ async fn sensor_request(
         if payload["action"] == "usage.summary" {
             return usage::request(&app, &payload);
         }
-        if !is_status && payload["action"] != "usage.summary" {
+        if !is_status && payload["action"] != "usage.summary" && payload["action"] != "usage.workspace" {
             if let Ok(mut snapshot) = app.state::<SensorSnapshot>().0.lock() {
                 *snapshot = None;
             }
@@ -1355,6 +1363,18 @@ mod tests {
             assert!(Request::UsageSummary { days }.payload().is_err());
         }
         assert!(serde_json::from_value::<Request>(json!({"action":"usage.summary","days":14,"sensor_id":"other"})).is_err());
+    }
+
+    #[test]
+    fn workspace_usage_binds_the_period_and_enrollment() {
+        let request = json!({"action":"usage.workspace","days":30,"scope":"f".repeat(64),"time_zone":"UTC"});
+        assert_eq!(serde_json::from_value::<Request>(request.clone()).unwrap().payload().unwrap()["params"]["days"], 30);
+        let mut invalid = request.clone();
+        invalid["days"] = json!(14);
+        assert!(serde_json::from_value::<Request>(invalid).unwrap().payload().is_err());
+        let mut foreign = request;
+        foreign["sensor_id"] = json!("other");
+        assert!(serde_json::from_value::<Request>(foreign).is_err());
     }
 
     #[test]

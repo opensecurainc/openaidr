@@ -3,11 +3,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from threading import Barrier, Event, Lock
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from openaidr.server.agent_cost_summaries import (
     CostCache,
+    calendar_buckets,
     mark_dirty,
     overview,
     queue_rebuild,
@@ -37,6 +39,77 @@ def assert_user_series(data):
                 assert all(part[metric] is None for part in parts)
             else:
                 assert sum(part[metric] or 0 for part in parts) == pytest.approx(total[metric])
+
+
+@pytest.mark.parametrize("day,hours", [("2026-03-08", 23), ("2026-11-01", 25)])
+def test_local_calendar_buckets_follow_midnight_and_dst(day, hours):
+    zone = ZoneInfo("America/Los_Angeles")
+    midnight = datetime.fromisoformat(day).replace(tzinfo=zone).astimezone(timezone.utc)
+    since, until = midnight - timedelta(hours=1), midnight + timedelta(hours=27)
+    name, stamps, periods, boundaries = calendar_buckets(since, until, 86400, zone.key)
+    assert name == zone.key
+    assert all(stamp.minute == 0 and stamp.tzinfo == timezone.utc for stamp in stamps)
+    assert periods[0] != int(midnight.timestamp())
+    assert periods[1:hours + 1] == [int(midnight.timestamp())] * hours
+    assert periods[hours + 1] != int(midnight.timestamp())
+    assert (datetime.fromisoformat(boundaries[int(midnight.timestamp())]) - midnight).total_seconds() == hours * 3600
+
+
+@pytest.mark.parametrize("zone", ["Asia/Kolkata", "Asia/Kathmandu", "Australia/Lord_Howe"])
+def test_fractional_offset_calendar_buckets_keep_utc(zone):
+    since = datetime(2026, 9, 1, 12, tzinfo=timezone.utc)
+    until = datetime(2026, 11, 12, 12, tzinfo=timezone.utc)
+    assert calendar_buckets(since, until, 86400, zone) == calendar_buckets(since, until, 86400, "UTC")
+
+
+def test_local_daily_costs_preserve_totals_filters_cache_and_tenant_scope(dashboard):
+    st, _, client, sensor, _, remote = dashboard
+    zone = ZoneInfo("America/Los_Angeles")
+    local = (st.scalar("SELECT now()").astimezone(zone) - timedelta(days=3)).replace(
+        hour=0, minute=0, second=0, microsecond=0, fold=0,
+    )
+    midnight = local.astimezone(timezone.utc)
+    for device, seconds, cost, user in [
+        (sensor, -1, "1.25", "Alice"), (sensor, 0, "2.50", "Alice"),
+        (sensor, 3600, "4.00", "Bob"), (remote, 0, "999", "Other tenant"),
+    ]:
+        st.ingest_telemetry(device, "logs", new_id(), cost_payload("claude-code",
+            midnight + timedelta(seconds=seconds), [("claude_code.api_request", {
+                "cost_usd": cost, "os.user": user, "project.name": "Console",
+            })]), 1)
+    process_pending(st)
+    # Keep requests cached so switching time zones must use distinct cache keys.
+    cache_time = [0]
+    client.app.state.service.cost_cache.clock = lambda: cache_time[0]
+    for rebuilt in (False, True):
+        if rebuilt:
+            rebuild_pending(st)
+            cache_time[0] += 30
+        utc = client.get("/api/v1/costs/agents/summary?range=30d").json()
+        data = client.get("/api/v1/costs/agents/summary?range=30d&time_zone=America/Los_Angeles").json()
+        assert data["time_zone"] == zone.key and utc["time_zone"] == "UTC"
+        assert data["summary"] == utc["summary"]
+        assert data["summary"]["cost_usd"] == 7.75
+        assert data["by_user"] == utc["by_user"]
+        assert_user_series(data)
+        used = [point for point in data["series"] if point["calls"]]
+        assert [point["cost_usd"] for point in used] == [1.25, 6.5]
+        assert used[1]["time"] == midnight.isoformat()
+        assert used[0]["end_time"] == used[1]["time"]
+        assert [point["calls"] for point in utc["series"] if point["calls"]] == [3]
+        filtered = client.get("/api/v1/costs/agents/summary?range=90d&time_zone=Asia/Tokyo&user=Alice").json()
+        assert filtered["time_zone"] == "Asia/Tokyo"
+        assert filtered["summary"]["cost_usd"] == 3.75
+        assert_user_series(filtered)
+        assert all(datetime.fromisoformat(point["time"]).astimezone(ZoneInfo("Asia/Tokyo")).hour == 0
+                   for point in filtered["series"])
+        fallback = client.get("/api/v1/costs/agents/summary?range=30d&time_zone=Asia/Kolkata").json()
+        assert fallback["time_zone"] == "UTC"
+        assert fallback["series"] == utc["series"]
+    for invalid in ("", "Invalid/Zone", "../UTC", "x" * 129):
+        assert client.get("/api/v1/costs/agents/summary", params={"time_zone": invalid}).status_code == 400
+    assert client.post("/api/v1/auth/logout", json={}).status_code == 204
+    assert client.get("/api/v1/costs/agents/summary?time_zone=America/Los_Angeles").status_code == 401
 
 
 def test_ninety_day_range_preserves_history_filters_and_tenant_scope(dashboard):

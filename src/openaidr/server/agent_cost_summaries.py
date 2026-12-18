@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from threading import Lock
 import time
+from zoneinfo import ZoneInfo
 
 from psycopg.errors import DeadlockDetected, LockNotAvailable, QueryCanceled
 
@@ -214,7 +215,37 @@ def values(row):
     }
 
 
-def overview(st, tenant, range_name="24h", filters=None, pages=None):
+def calendar_buckets(since, until, interval, time_zone):
+    """Map UTC hours to calendar days without splitting hourly summaries."""
+    zone = ZoneInfo(time_zone)
+    hours = []
+    periods = []
+    if interval == 86400 and time_zone != "UTC":
+        for stamp in range(int(since.timestamp()) // 3600 * 3600,
+                           int(until.timestamp()) + 1, 3600):
+            local = datetime.fromtimestamp(stamp, zone)
+            # Fractional offsets split hourly summaries. Keep these charts in UTC.
+            if local.utcoffset().total_seconds() % 3600:
+                zone = ZoneInfo("UTC")
+                hours, periods = [], []
+                break
+            hours.append(datetime.fromtimestamp(stamp, timezone.utc))
+            periods.append(int(local.replace(hour=0, minute=0, second=0,
+                                             microsecond=0, fold=0).timestamp()))
+    starts = sorted(set(periods)) if periods else range(
+        int(since.timestamp()) // interval * interval,
+        int(until.timestamp()) + 1, interval,
+    )
+    boundaries = {}
+    for stamp in starts:
+        start = datetime.fromtimestamp(stamp, zone)
+        end = (datetime.combine(start.date() + timedelta(days=1), datetime.min.time(), zone)
+               if interval == 86400 else start.astimezone(timezone.utc) + timedelta(hours=1))
+        boundaries[stamp] = end.astimezone(timezone.utc).isoformat()
+    return zone.key, hours, periods, boundaries
+
+
+def overview(st, tenant, range_name="24h", filters=None, pages=None, time_zone="UTC"):
     from .agent_projects import pending_count
 
     filters, pages = filters or {}, pages or {}
@@ -230,6 +261,7 @@ def overview(st, tenant, range_name="24h", filters=None, pages=None):
             .astimezone(timezone.utc)
         )
         since = until - timedelta(days=days)
+        bucket_zone, hours, periods, boundaries = calendar_buckets(since, until, interval, time_zone)
         pending_projects = pending_count(conn, tenant)
         cte, args = source(tenant, since, until, marginal=True, options_only=True)
         pending = conn.execute(
@@ -282,10 +314,16 @@ def overview(st, tenant, range_name="24h", filters=None, pages=None):
             if pages.get(dim, {}).get("order", "desc") == "desc"
         ]
         bounds = " OR ".join("(kind=%s AND rank>%s AND rank<=%s)" for _ in DIMENSIONS)
+        period_source = (
+            "SELECT usage.*,period FROM usage JOIN "
+            "unnest(%s::timestamptz[],%s::bigint[]) AS calendar(bucket,period) USING (bucket)"
+            if hours else
+            "SELECT *,floor(extract(epoch FROM bucket)/%s)::bigint*%s AS period FROM usage"
+        )
         rows = conn.execute(
             cte
             + f""", selected AS (
-            SELECT *,floor(extract(epoch FROM bucket)/%s)::bigint*%s AS period FROM usage
+            {period_source}
         ), grouped AS (
             {grouped}
         ), chart_users AS (
@@ -311,8 +349,7 @@ def overview(st, tenant, range_name="24h", filters=None, pages=None):
             'user_series',NULL,NULL,NULL FROM chart_series""",
             (
                 *args,
-                interval,
-                interval,
+                *((hours, periods) if hours else (interval, interval)),
                 descending,
                 descending,
                 *(
@@ -326,14 +363,7 @@ def overview(st, tenant, range_name="24h", filters=None, pages=None):
                 ),
             ),
         ).fetchall()
-    series = {
-        stamp: finish(totals())
-        for stamp in range(
-            int(since.timestamp()) // interval * interval,
-            int(until.timestamp()) + 1,
-            interval,
-        )
-    }
+    series = {stamp: finish(totals()) for stamp in boundaries}
     result = dict(
         range=range_name,
         since=since.isoformat(),
@@ -342,6 +372,7 @@ def overview(st, tenant, range_name="24h", filters=None, pages=None):
         price_date=PRICE_DATE,
         price_dates=[str(value) for value in options["price_dates"]],
         bucket_seconds=interval,
+        time_zone=bucket_zone,
         summary=finish(totals()),
         available_filters={dim: options[dim][:100] for dim in DIMENSIONS},
         filters_truncated={dim: len(options[dim]) > 100 for dim in DIMENSIONS},
@@ -395,7 +426,8 @@ def overview(st, tenant, range_name="24h", filters=None, pages=None):
     for dim in DIMENSIONS:
         result["by_" + dim].sort(key=lambda row: row.pop("rank"))
     result["series"] = [
-        {"time": datetime.fromtimestamp(stamp, timezone.utc).isoformat(), **v}
+        {"time": datetime.fromtimestamp(stamp, timezone.utc).isoformat(),
+         "end_time": boundaries[stamp], **v}
         for stamp, v in sorted(series.items())
     ]
     result["user_series"] = [

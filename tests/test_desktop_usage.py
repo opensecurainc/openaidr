@@ -214,3 +214,168 @@ def test_codex_native_event_names_reach_local_and_server_usage(dashboard, tmp_pa
         assert result["summary"]["unpriced_calls"] == 2
         assert result["summary"]["cost_usd"] == 0
         assert result["summary"]["tokens"] == 3600
+
+
+def test_workspace_report_matches_dashboard_at_the_same_device_window_and_revision(dashboard):
+    st, _, client, sensor, token, remote = dashboard
+    tenant, sensor_id = sensor["tenant_id"], sensor["id"]
+    until = st.scalar("SELECT now()").astimezone(timezone.utc).replace(second=0, microsecond=0)
+    enrolled = until - timedelta(days=2)
+    st.execute("UPDATE sensors SET enrolled_at=$2 WHERE id=$1", sensor_id, enrolled)
+    report(st, sensor, "low", calls=1, when=enrolled - timedelta(seconds=1))
+    report(st, remote, "low", calls=3, when=until - timedelta(hours=1))
+    report(st, sensor, "high", calls=2, when=enrolled)
+    report(st, sensor, "medium", calls=1, when=until)
+    at = until - timedelta(minutes=10)
+    st.ingest_telemetry(sensor, "logs", new_id(), cost_payload("claude-code", at, [
+        ("claude_code.api_request", {"model": "zero", "request_id": new_id(),
+                                     "input_tokens": 1, "output_tokens": 2, "cost_usd": 0}),
+        ("claude_code.api_request", {"model": "missing", "request_id": new_id(),
+                                     "input_tokens": 1, "output_tokens": 2}),
+    ]), 2)
+    assert process_pending(st)["failed"] == 0
+    app = "/ingest/v1/usage/device-report"
+    ui = "/api/v1/costs/agents/device-report"
+    headers = {"Authorization": "Bearer " + token}
+    params = dict(range="30d", until=until.isoformat(), time_zone="Asia/Kathmandu")
+
+    def both():
+        desktop = client.post(app, headers=headers, json=params)
+        dashboard_result = client.get(ui, params={**params, "sensor_id": sensor_id})
+        for result in (desktop, dashboard_result):
+            assert result.status_code == 200, result.text
+            assert result.headers["cache-control"] == "no-store"
+        assert desktop.json() == dashboard_result.json()
+        return desktop.json()
+
+    for period in ("30d", "24h"):
+        params["range"] = period
+        result = both()
+        assert result["enrolled_at"] == enrolled.isoformat()
+        outside_day = 2 if period == "30d" else 0
+        assert result["summary"] == dict(calls=2 + outside_day, priced_calls=1 + outside_day,
+            unpriced_calls=1, tokens=6 + 150 * outside_day, cached_input_tokens=0,
+            uncached_input_tokens=2 + 100 * outside_day, output_tokens=4 + 50 * outside_day,
+            cost_usd=.25 * outside_day)
+        models = {r["name"]: r for r in result["by_model"]}
+        assert models["zero"]["cost_usd"] == 0 and models["missing"]["cost_usd"] is None
+        assert sum(r["calls"] for r in result["series"]) == result["summary"]["calls"]
+        assert sum(r["tokens"] for r in result["by_reasoning_effort"]) == result["summary"]["tokens"]
+        for bucket in result["series"]:
+            assert (bucket["time"].endswith("18:15:00+00:00") if period == "30d"
+                    else bucket["time"] == bucket["date"])
+    # The same window changes only when this device's snapshot changes.
+    original = both()
+    report(st, remote, "high", calls=1, when=at)
+    assert process_pending(st)["failed"] == 0
+    assert both() == original
+    report(st, sensor, "high", calls=1, when=at)
+    waiting = both()
+    assert waiting["pending_exports"] == 1 and waiting["summary"] == original["summary"]
+    assert process_pending(st)["failed"] == 0
+    updated = both()
+    assert updated["pending_exports"] == 0
+    assert updated["revision"] != original["revision"]
+    assert updated["summary"]["calls"] == original["summary"]["calls"] + 1
+    assert updated["summary"]["cost_usd"] == original["summary"]["cost_usd"] + .25
+    # The reports use the newly committed quote for the same request and fixed window.
+    st.execute("""UPDATE agent_cost_records SET cost_usd=.01234,price_source='calculated'
+                  WHERE tenant_id=$1 AND sensor_id=$2 AND is_usage AND model='missing'""", tenant, sensor_id)
+    repriced = both()
+    assert repriced["revision"] != updated["revision"]
+    assert repriced["summary"]["calls"] == updated["summary"]["calls"]
+    assert repriced["summary"]["unpriced_calls"] == 0
+    assert repriced["summary"]["cost_usd"] == .26234
+
+    assert client.post(app, json=params).status_code == 401
+    for extra in ({"sensor_id": remote["id"]}, {"tenant_id": tenant}, {"range": []},
+                  {"time_zone": "../outside"}, {"until": "2026-01-01"}, {"until": "9999-01-01T00:00:00Z"}):
+        assert client.post(app, headers=headers, json={**params, **extra}).status_code == 400
+    assert client.get(ui, params={"sensor_id": remote["id"]}).status_code == 404
+    options = "/api/v1/costs/agents/devices"
+    first = client.get(options, params={"limit": 2}).json()
+    last = client.get(options, params={"limit": 2, "cursor": first["next_cursor"]}).json()
+    assert first["next_cursor"] and not last["next_cursor"]
+    assert {row["hostname"] for row in first["items"] + last["items"]} == {
+        "linux-demo", "old-device", "disabled-device"}
+    st.execute("UPDATE tenant_users SET roles=ARRAY['security_analyst'] WHERE tenant_id=$1", tenant)
+    assert client.get(ui, params={"sensor_id": sensor_id}).status_code == 403
+    assert client.get(options).status_code == 403
+    st.update_sensor(tenant, sensor_id, disabled=True)
+    assert client.post(app, headers=headers, json=params).status_code == 403
+
+
+def test_workspace_bridge_cache_tracks_enrollment_and_discards_denied_reports(tmp_path, monkeypatch):
+    import httpx
+    from openaidr.sensor.workspace_usage import connection_scope
+    from test_hooks_setup import sensor_config as enrolled_config
+
+    cfg = enrolled_config(tmp_path)
+    cfg.update(tenant_id="first", connection_mode="organization")
+    cfg.save()
+    scope = connection_scope(cfg)
+    state = {"code": 200}
+    body = {"version": 1, "source": "workspace", "sensor_id": cfg["sensor_id"], "tenant_id": "first",
+            "range": "30d", "days": 30, "timezone": "UTC", "revision": "abc",
+            "since": "2026-10-01T00:00:00Z", "until": "2026-10-31T00:00:00Z",
+            "summary": {"calls": 1, "cost_usd": 23.82}, "series": [{"date": "2026-10-15"}]}
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if state["code"] == "offline":
+            raise httpx.ConnectError("offline", request=request)
+        return httpx.Response(state["code"], json=body)
+
+    original = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: original(**kw, transport=httpx.MockTransport(handle)))
+
+    def read(scope):
+        return bridge.handle({"action": "usage.workspace", "config_path": str(cfg.path),
+                              "params": {"days": 30, "time_zone": "UTC", "scope": scope}})
+
+    assert read(scope)["offline"] is False
+    assert json.loads(requests[-1].content) == {"range": "30d", "time_zone": "UTC"}
+    state["code"] = "offline"
+    assert read(scope) == {**body, "scope": scope, "offline": True}
+    cfg["tenant_id"] = "second"
+    cfg.save()
+    with pytest.raises(ValueError, match="connection changed"):
+        read(scope)
+    assert len(requests) == 2
+    with pytest.raises(ValueError, match="Could not read"):
+        read(connection_scope(cfg))
+    cfg["tenant_id"] = "first"
+    cfg.save()
+    state["code"] = 403
+    with pytest.raises(ValueError, match="unavailable"):
+        read(scope)
+    state["code"] = "offline"
+    with pytest.raises(ValueError, match="Could not read"):
+        read(scope)
+    before = len(requests)
+    cfg["connection_mode"] = "free"
+    cfg.save()
+    assert connection_scope(cfg) is None
+    with pytest.raises(ValueError, match="connection changed"):
+        read(scope)
+    assert len(requests) == before
+
+
+def test_many_device_models_fit_native_report_and_preserve_totals(dashboard):
+    st, _, client, device, token, _ = dashboard
+    when = st.scalar("SELECT now()") - timedelta(hours=2)
+    st.execute("UPDATE sensors SET enrolled_at=$2 WHERE id=$1", device["id"], when - timedelta(seconds=1))
+    payload = cost_payload("claude-code", when, [
+        ("claude_code.api_request", {"model": f"{i}-" + "a" * 240, "request_id": new_id(),
+                                     "input_tokens": 1, "cost_usd": str(i)})
+        for i in range(3000)
+    ])
+    st.ingest_telemetry(device, "logs", new_id(), payload, 3000)
+    assert process_pending(st)["failed"] == 0
+    result = client.post("/ingest/v1/usage/device-report", json={"range": "30d"},
+                         headers={"Authorization": "Bearer " + token}).json()
+    assert result["summary"]["cost_usd"] == sum(range(3000))
+    assert result["summary"]["calls"] == result["model_count"] == 3000
+    assert [row["cost_usd"] for row in result["by_model"]] == list(range(2999, 2974, -1))
+    assert len(json.dumps(result).encode()) < 1024 * 1024

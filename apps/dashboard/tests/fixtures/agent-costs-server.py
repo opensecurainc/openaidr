@@ -48,6 +48,7 @@ def main():
             hash_password("cost-test-password"),
         )
         now = datetime.now(timezone.utc)
+        st.execute("UPDATE sensors SET enrolled_at=$1 WHERE id=$2", now - timedelta(days=120), sensor["id"])
         hook_items = []
         for product, model, kind in (("github-copilot", "", "prompt"), ("cursor", "auto", "response"),
                                      ("cursor", "jev-test", "response")):
