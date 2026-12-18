@@ -7,4 +7,5 @@ Notes for published versions are attached to each
 
 ## Unreleased
 
+- The bundled OpenCode plugin now tracks usage and checks tool calls on both OpenCode 1.x and 2.x.
 - OpenAIDR masks passwords, session keys, and app keys in tool inputs and raw records while keeping the surrounding evidence.

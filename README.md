@@ -117,7 +117,7 @@ behind the dashboard. Guardrail rules are evaluated at agent hooks, and
 model-backed checks call the Intelligence service.
 
 **Which agents are supported?** Codex, Claude Code, GitHub Copilot, Cursor,
-Antigravity, OpenCode 1.x, Hermes Agent, and WorkBuddy. Usage tracking and
+Antigravity, OpenCode 1.x and 2.x, Hermes Agent, and WorkBuddy. Usage tracking and
 guardrail coverage differ by agent, and agent versions and configuration affect
 availability. See the [supported agents table](docs/guide.md#supported-agents).
 
