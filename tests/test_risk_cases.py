@@ -132,6 +132,27 @@ def test_missed_incident_is_visible_without_investigation_and_records_audit(syst
     assert cases(system, "/" + row["id"])["case"]["outcome"] == "fp"
 
 
+@pytest.mark.parametrize("archived_first", [False, True])
+def test_missed_incident_keeps_an_incomplete_case_in_the_queue(system, archived_first):
+    configure(system)
+    value, job = investigate(system)
+    system.db.execute("UPDATE session_investigation_jobs SET state='inconclusive',completed_at=now() WHERE id=$1", job)
+    case = cases(system)["groups"]["sessions"]["items"][0]
+    assert case["archive_eligible"]
+    if archived_first:
+        response = browser(system, "PATCH", "risk-cases/" + case["id"], {"version": case["version"], "archived": True})
+        assert response.status_code == 200, response.text
+        assert cases(system, "/queue")["total"] == 0
+    updated = missed(system, value.id)["case"]
+    assert updated["id"] == case["id"] and updated["archived_at"] is None
+    assert not updated["archive_eligible"]
+    assert cases(system, "/queue")["items"][0]["id"] == case["id"]
+    refused = browser(system, "PATCH", "risk-cases/" + case["id"], {"version": updated["version"], "archived": True})
+    assert refused.status_code == 409
+    bulk = browser(system, "POST", "risk-cases/archive-incomplete", {})
+    assert bulk.status_code == 200 and bulk.json() == {"archived": 0}
+
+
 def test_missed_incident_reuses_open_case_and_preserves_routing_and_verdict_history(system):
     configure(system)
     value, job = investigate(system)
@@ -145,7 +166,7 @@ def test_missed_incident_reuses_open_case_and_preserves_routing_and_verdict_hist
             kind="expected_test", run="Retained exercise", scenario="Reported scenario",
             rationale="Captured dispatch establishes the exercise scope.", source_event_ids=[value.events[0]["id"]])))
     assert routed.status_code == 200, routed.text
-    # Even an existing archive and routing binding must remain exact.
+    # A new incident restores the case without changing routing or review history.
     system.db.execute("UPDATE risk_cases SET archived_at=now() WHERE id=$1", row["id"])
     stored = system.db.one("SELECT * FROM risk_cases WHERE id=$1", row["id"])
     revisions = system.db.many("SELECT * FROM risk_case_review_revisions WHERE case_id=$1 ORDER BY revision", row["id"])
@@ -155,7 +176,10 @@ def test_missed_incident_reuses_open_case_and_preserves_routing_and_verdict_hist
     assert first["case"]["id"] == second["case"]["id"] == row["id"]
     assert first["report_id"] != second["report_id"]
     assert system.db.scalar("SELECT count(*) FROM risk_case_missed_reports WHERE case_id=$1", row["id"]) == 2
-    assert system.db.one("SELECT * FROM risk_cases WHERE id=$1", row["id"]) == stored
+    current = system.db.one("SELECT * FROM risk_cases WHERE id=$1", row["id"])
+    assert current == {**stored, "archived_at": None, "version": stored["version"] + 1, "updated_at": current["updated_at"]}
+    assert system.db.scalar("SELECT details FROM audit_log WHERE action='risk-case.archive' AND target_id=$1",
+                            row["id"]) == {"archived": False, "version": current["version"]}
     assert system.db.many("SELECT * FROM risk_case_review_revisions WHERE case_id=$1 ORDER BY revision", row["id"]) == revisions
     assert system.db.scalar("SELECT count(*) FROM risk_case_jobs WHERE case_id=$1", row["id"]) == 1
     assert second["case"]["analyst_report"]["description"] == "Second analyst report"

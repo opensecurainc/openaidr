@@ -21,8 +21,10 @@ from .store import Conflict, new_id
 
 OUTCOMES = {"review": "Under review", "tp": "True positive", "fp": "False positive"}
 PAGE_SIZE = 5
-ARCHIVE_ELIGIBLE = """EXISTS (SELECT 1 FROM risk_case_jobs cj
-    WHERE cj.case_id=c.id AND cj.tenant_id=c.tenant_id)
+ARCHIVE_ELIGIBLE = """NOT EXISTS (SELECT 1 FROM risk_case_missed_reports m
+    WHERE m.case_id=c.id AND m.tenant_id=c.tenant_id)
+    AND EXISTS (SELECT 1 FROM risk_case_jobs cj
+        WHERE cj.case_id=c.id AND cj.tenant_id=c.tenant_id)
     AND NOT EXISTS (SELECT 1 FROM risk_case_jobs cj
         JOIN session_investigation_jobs j ON j.id=cj.job_id AND j.tenant_id=cj.tenant_id
         WHERE cj.case_id=c.id AND cj.tenant_id=c.tenant_id AND j.state NOT IN ('inconclusive','superseded'))
@@ -477,7 +479,7 @@ def _archive(st, tenant_id, row, archived, actor, conn):
         require(row["outcome"] == "review" and st.scalar(
             f"SELECT {ARCHIVE_ELIGIBLE} FROM risk_cases c WHERE c.tenant_id=$1 AND c.id=$2",
             tenant_id, row["id"], conn=conn,
-        ), "Only terminal incomplete cases without findings can be archived.", 409)
+        ), "Only incomplete cases without active jobs, findings or analyst reports can be archived.", 409)
     st.execute("""UPDATE risk_cases SET archived_at=CASE WHEN $3 THEN clock_timestamp() ELSE NULL END,
         version=version+1,updated_at=clock_timestamp() WHERE tenant_id=$1 AND id=$2""",
         tenant_id, row["id"], archived, conn=conn)

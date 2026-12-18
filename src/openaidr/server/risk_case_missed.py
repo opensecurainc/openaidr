@@ -17,6 +17,8 @@ JOIN = """LEFT JOIN LATERAL (
 
 
 def report(st, tenant, data, actor):
+    from .risk_cases import _archive, detail
+
     require(set(data) == {"session_id", "description"}, "provide session_id and description")
     session_id = uuid_param(data["session_id"], "session id")
     description = data["description"]
@@ -34,9 +36,11 @@ def report(st, tenant, data, actor):
         case = st.one("""INSERT INTO risk_cases(id,tenant_id,kind,subject_key,identity_kind,product,opened_at)
             VALUES($1,$2,'sessions',$3,'unknown',$4,clock_timestamp())
             ON CONFLICT(tenant_id,kind,subject_key) WHERE outcome='review'
-            DO UPDATE SET updated_at=risk_cases.updated_at RETURNING id""",
+            DO UPDATE SET updated_at=risk_cases.updated_at RETURNING id,archived_at,version""",
             candidate, tenant, session["registration_id"] or session_id, session["product"], conn=conn)
         created = case["id"] == candidate
+        if case["archived_at"] is not None:
+            _archive(st, tenant, case, False, actor, conn)
         report_id = new_id()
         st.execute("""INSERT INTO risk_case_missed_reports(
             id,tenant_id,case_id,session_id,description,reporter_id,reporter_name)
@@ -47,6 +51,5 @@ def report(st, tenant, data, actor):
             new_id(), tenant, actor["id"], actor.get("name", ""), case["id"],
             Jsonb(dict(report_id=report_id, session_id=session_id, description=description,
                        source="analyst_report", created=created)), conn=conn)
-    from .risk_cases import detail
 
     return {**detail(st, tenant, case["id"]), "created": created, "report_id": report_id}
