@@ -5,7 +5,6 @@ from urllib.parse import urlencode
 from psycopg.types.json import Jsonb
 
 from openaidr.server import detection_history, ordinary_session_detection as ordinary
-from openaidr.server.session_aggregation import SETTINGS
 from test_detection_pipeline import pipeline
 from test_inline_guardrail import browser, system as system
 from test_ordinary_session_detection import captured, configure
@@ -25,7 +24,7 @@ def test_availability_distinguishes_disabled_unknown_and_compatible_workers(syst
     configure(system, enabled=False)
     status = pipeline(system)["availability"]
     assert status["reason"] == "tenant_disabled" and status["scheduling_enabled"] is None
-    settings = configure(system)
+    configure(system)
     assert pipeline(system)["availability"]["reason"] == "worker_unavailable"
     system.db.service_heartbeat("detect", "fixture", {"session_investigator": {"ready": True, "supported_models": ["gpt-6.1-sol"]}})
     assert pipeline(system)["availability"]["reason"] == "readiness_unknown"
@@ -43,7 +42,7 @@ def test_availability_distinguishes_disabled_unknown_and_compatible_workers(syst
     assert pipeline(system)["availability"]["reason"] == "ready"
     # The bound worker cannot serve another enabled tenant in the same database.
     assert pipeline(system, user="foreign")["availability"]["tenant_enabled"] is True
-    reply = browser(system, "PUT", "response/session-detection", {key: settings[key] for key in SETTINGS}, user="foreign")
+    reply = browser(system, "PUT", "response/session-detection", {"enabled": True}, user="foreign")
     assert reply.status_code == 200, reply.text
     foreign_status = pipeline(system, user="foreign")["availability"]
     assert foreign_status["scheduling_enabled"] is True and foreign_status["worker_ready"] is False

@@ -63,6 +63,25 @@ def claim(db, account):
         return admission.claim(db, job, connection, "test", expected_rate_version="test-rate", conn=conn)
 
 
+@pytest.mark.parametrize("large,seconds", [(False, 120), (True, 3600)])
+def test_large_targets_get_time_without_raising_the_reservation(db, account, monkeypatch, large, seconds):
+    wire = submissions._contracts()
+    if large:
+        # Simulate many small batches with the real serializer and SQL size estimate.
+        monkeypatch.setattr(wire, "MAX_INPUT", 2)
+        monkeypatch.setattr(wire, "BATCH_BYTES", 1)
+    tenant_id = account[0].tenant_id
+    assert admission.credit_status(db, tenant_id)["status"] == "available"
+    start = db.scalar("SELECT clock_timestamp()")
+    work = claim(db, account)
+    assert start + timedelta(seconds=seconds) <= work["deadline_at"] <= db.scalar(
+        "SELECT clock_timestamp()") + timedelta(seconds=seconds)
+    assert db.scalar("SELECT reserved_credits_microcredits FROM session_investigation_attempts WHERE id=$1",
+                     work["attempt_id"]) == 2500000
+    assert admission.credit_status(db, tenant_id) == {
+        "status": "blocked", "reason": "weekly_credits", "available_at": None}
+
+
 @pytest.mark.parametrize("revoke", [False, True])
 def test_sensor_updates_while_paging_and_authority_is_rechecked(db, account, monkeypatch, revoke):
     connection, sid, _, _ = account
@@ -132,4 +151,6 @@ def test_admission_after_closed_submission_expires(db, account, monkeypatch, sen
     monkeypatch.setattr(raw_retention, "cutoff", lambda *args: cutoff)
     assert raw_retention.cleanup(db, connection.tenant_id) > 0
     assert not db.scalar("SELECT count(*) FROM session_investigation_submissions")
+    status = admission.credit_status(db, connection.tenant_id)
+    assert status["status"] == ("blocked" if sent else "available")
     assert bool(claim(db, account)) is (not sent)

@@ -26,10 +26,8 @@ const executionFields = [
   ["idle_seconds", "Session idle time (seconds)", 1, undefined, "1"],
   ["delivery_grace_seconds", "Delivery grace (seconds)", 0, undefined, "1"],
   ["gap_wait_seconds", "Wait for missing evidence (seconds)", 0, undefined, "1"],
-  ["max_runtime_seconds", "Runtime per attempt (seconds)", 1, undefined, "1"],
+  ["max_runtime_seconds", "Base runtime per attempt (seconds)", 1, undefined, "1"],
   ["max_attempts", "Maximum attempts per investigation", 1, undefined, "1"],
-  ["max_concurrent", "Maximum concurrent investigations", 1, undefined, "1"],
-  ["hourly_attempts", "Maximum attempts per hour", 1, undefined, "1"],
   ["retry_delay_seconds", "Retry delay (seconds)", 0, undefined, "1"],
 ] as const;
 
@@ -125,6 +123,7 @@ export function DetectionSettings() {
           <details><summary className="w-fit cursor-pointer py-2 text-sm font-medium">Runtime and evidence limits</summary>
             <div className="space-y-4 pt-3">
               <p className="text-xs text-muted-foreground">Execution limits must be set before enabling investigations. Service allowance is managed separately.</p>
+              <p className="text-xs text-muted-foreground">Large evidence snapshots receive more time, up to one hour. The credit ceiling stays unchanged. Upload retries do not extend the deadline.</p>
               <div className="grid gap-4 sm:grid-cols-2">
                 <label className="space-y-1 text-sm"><span>Missing evidence policy</span><NativeSelect name="gap_policy" aria-label="Missing evidence policy" defaultValue={String(data.gap_policy ?? "")} variant="form" className="w-full">
                   <option value="">Select a policy</option><option value="retain">Retain without investigation</option><option value="investigate">Investigate with explicit gaps</option>

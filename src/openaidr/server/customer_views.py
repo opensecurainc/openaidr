@@ -25,7 +25,7 @@ def detection_settings(value):
     return _fields(value, """
         enabled risk_threshold investigation_percent sample_percent idle_seconds
         delivery_grace_seconds gap_wait_seconds max_runtime_seconds max_attempts
-        max_concurrent hourly_attempts retry_delay_seconds history_days
+        retry_delay_seconds history_days
         action_risk_threshold urgent_risk_threshold session_high_risk_actions
         user_high_risk_actions gap_policy selection_policy version
         detector_config_version updated_at availability

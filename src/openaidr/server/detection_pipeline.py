@@ -81,8 +81,7 @@ def overview(st, tenant_id, range_name="30d", *, customer=False):
         criteria = {key: settings[key] for key in (
             "action_risk_threshold", "urgent_risk_threshold", "session_high_risk_actions",
             "user_high_risk_actions", "idle_seconds", "delivery_grace_seconds",
-            "risk_threshold", "gap_policy", "gap_wait_seconds", "max_concurrent",
-            "hourly_attempts",
+            "risk_threshold", "gap_policy", "gap_wait_seconds",
         )}
     return {"range": range_name, "since": since, "until": until, **counts,
             "selection_policy": settings["selection_policy"],
