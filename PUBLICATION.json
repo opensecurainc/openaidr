@@ -617,6 +617,23 @@
         "apps/dashboard/src/components/application-review.tsx",
         "apps/dashboard/tests/app-inventory.spec.ts"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "dbaf81b97da0e5abc3772455ce7ab1852e37f03a",
+      "source_base_commit": "408573e14d872484f08d3d25b01d0f08ffef449b",
+      "target_base_commit": "a0f97fe0f17e427780baa29afcda7167b975362d",
+      "paths": [
+        "src/openaidr/server/app.py",
+        "src/openaidr/server/migrations/0160_supply_chain_decisions.sql",
+        "src/openaidr/server/permissions.py",
+        "src/openaidr/server/supply_chain.py",
+        "src/openaidr/server/supply_chain_capability.py",
+        "src/openaidr/server/supply_chain_decisions.py",
+        "tests/test_supply_chain.py",
+        "tests/test_supply_chain_capability.py",
+        "tests/test_supply_chain_decisions.py"
+      ]
     }
   ]
 }
