@@ -408,6 +408,16 @@
         "tests/test_local_usage.py",
         "tests/test_usage_recovery_import.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "c92a91fe5010f8f288673387fc358c0bc32baf84",
+      "source_base_commit": "f6039e3c39dc18fb76dab388969123e8f7b4e1af",
+      "target_base_commit": "d9cce6b8344a1449eef0dae97bc7cbacaeab63cd",
+      "paths": [
+        "apps/dashboard/package.json",
+        "pnpm-lock.yaml"
+      ]
     }
   ]
 }
