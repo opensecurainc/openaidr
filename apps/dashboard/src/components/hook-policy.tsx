@@ -22,7 +22,7 @@ import { displayModel, displayText } from "@/lib/display";
 import { useResource } from "@/lib/use-resource";
 
 type HookMode = "shadow" | "enforce";
-type HookSettings = { mode: HookMode; version: number; updated_at: string | null };
+export type HookSettings = { mode: HookMode; version: number; updated_at: string | null };
 const DECISIONS: Record<Decision, string> = { allow: "Allow", warn: "Warn", ask: "Ask", deny: "Deny" };
 const BOUNDARIES: Record<string, string> = {
   GatewayRequest: "Gateway request", UserPromptSubmit: "Prompt", PreToolUse: "Tool call",
@@ -155,7 +155,7 @@ export function ClassifiedActions({ history, page, cursor, onPage, decision, onD
   );
 }
 
-function validSettings(value: HookSettings | null): value is HookSettings {
+export function validSettings(value: HookSettings | null): value is HookSettings {
   return !!value && ["shadow", "enforce"].includes(value.mode) &&
     Number.isSafeInteger(value.version) && value.version >= 0;
 }

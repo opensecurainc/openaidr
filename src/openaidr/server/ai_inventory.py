@@ -243,7 +243,7 @@ def save_approval(st, tenant, product, data, actor):
     return persist_approval(st, tenant, item, data["approved"], actor) | {"id": requested}
 
 
-def persist_approval(st, tenant, item, approved, actor):
+def persist_approval(st, tenant, item, approved, actor, *, expected_updated_at=...):
     product = item["id"]
     with st.transaction() as conn:
         # Serialize writes to one app so the audit records the actual prior choice.
@@ -260,6 +260,12 @@ def persist_approval(st, tenant, item, approved, actor):
             product,
             conn=conn,
         )
+        if expected_updated_at is not ...:
+            # Read the effective product revision under the same lock as the write.
+            # Codex may include a newer decision from a legacy installation alias.
+            current = approval_records(st, tenant, conn=conn).get(product)
+            require((current["updated_at"] if current else None) == expected_updated_at,
+                    "The decision changed. Refresh before trying again.", 409)
         row = st.one(
             """INSERT INTO ai_application_approvals(tenant_id,product_id,name,approved)
             VALUES($1,$2,$3,$4) ON CONFLICT(tenant_id,product_id) DO UPDATE SET

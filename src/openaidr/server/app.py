@@ -1256,12 +1256,14 @@ class Service:
             reply.headers["Cache-Control"] = "no-store"
             return reply
         if len(parts) == 4 and parts[:2] == ["inventory", "application-review"]:
-            from .application_review import devices, save_approval
+            from .application_review import devices, save_approval, save_risk_override
 
             if parts[3] == "devices" and method == "GET":
                 reply = response(devices(st, tenant, parts[2]))
             elif parts[3] == "approval" and method == "PUT":
                 reply = response(save_approval(st, tenant, parts[2], data, actor))
+            elif parts[3] == "risk" and method == "PUT":
+                reply = response(save_risk_override(st, tenant, parts[2], data, actor))
             else:
                 raise APIError(404, "not found")
             reply.headers["Cache-Control"] = "no-store"

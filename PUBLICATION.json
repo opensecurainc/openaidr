@@ -973,6 +973,26 @@
         "tests/test_posture_skills.py",
         "tests/test_uploads.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "462f333b1f5ca87cd9b386d254923d70ee6a90c5",
+      "source_base_commit": "1f535bd67caf3f90c372fcb824a4955aec70b58a",
+      "target_base_commit": "e1d2c9f84af492d4a42e37713d7485d2a3a2b815",
+      "paths": [
+        "apps/dashboard/src/components/ai-apps-table.tsx",
+        "apps/dashboard/src/components/application-review.tsx",
+        "apps/dashboard/src/components/hook-policy.tsx",
+        "apps/dashboard/src/lib/navigation.ts",
+        "apps/dashboard/tests/app-inventory.spec.ts",
+        "src/openaidr/server/ai_inventory.py",
+        "src/openaidr/server/app.py",
+        "src/openaidr/server/application_review.py",
+        "src/openaidr/server/data_lifecycle.py",
+        "src/openaidr/server/migrations/0165_application_risk_overrides.sql",
+        "src/openaidr/server/permissions.py",
+        "tests/test_application_approval_preconditions.py"
+      ]
     }
   ]
 }

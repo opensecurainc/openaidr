@@ -90,6 +90,7 @@ ACCESS = (
     (("it_admin", "security_analyst"), "PUT", r"inventory/skills/[^/]+/approval"),
     (("it_admin",), "PUT", r"inventory/skills/llm"),
     (("it_admin", "security_analyst"), "PUT", r"inventory/(?:ai-applications|application-review)/[^/]+/approval"),
+    (("it_admin", "security_analyst"), "PUT", r"inventory/application-review/[^/]+/risk"),
     (ROLES, "GET", r"inventory/application-review(?:/[^/]+/devices)?"),
     (("it_admin", "security_leadership"), "GET", r"costs/(?:detections|agent-sessions|billing|cursor-estimates|hook-estimates|agents(?:/summary|/filters|/device-report|/devices)?)"),
     (("it_admin", "security_leadership"), "GET", r"credits"),

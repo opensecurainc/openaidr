@@ -21,6 +21,7 @@ LIFECYCLE_MIGRATIONS = {
     158: '0158_customer_data_lifecycle.sql',
     160: '0160_supply_chain_decisions.sql',
     163: '0163_grok_build_hooks.sql',
+    165: '0165_application_risk_overrides.sql',
     172: '0172_skill_bundle_size.sql',
     189: '0189_agent_price_catalog.sql',
     191: '0191_skill_labels.sql',
