@@ -786,6 +786,15 @@
       "paths": [
         "apps/dashboard/tests/design.spec.ts"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "dfa0ef70756858f62bb0241483bf0e82b402f968",
+      "source_base_commit": "2b5512adcbe71d373ef3b7f6e433b00aaca8cd65",
+      "target_base_commit": "c5c5a893f20e9b935cd6d58aeea701233b364b42",
+      "paths": [
+        "tests/test_session_ownership.py"
+      ]
     }
   ]
 }

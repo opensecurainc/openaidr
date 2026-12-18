@@ -40,20 +40,24 @@ def system(db):
     cfg.set_services("api,ingest")
     app = create_app(cfg, db)
     with ExitStack() as stack:
-        result = {"db": db, "users": users, "sensors": sensors, "tenant": own_tenant}
+        server = stack.enter_context(TestClient(app))
+
+        def identity_client(headers):
+            client = TestClient(app, headers=headers)
+            # Run each identity's requests on the one live application's event loop.
+            client.portal = server.portal
+            stack.callback(client.close)
+            return client
+
+        result = {"db": db, "users": users, "sensors": sensors, "tenant": own_tenant, "anonymous": server}
         for name, user in users.items():
-            client = stack.enter_context(
-                TestClient(app, headers={auth.CSRF_HEADER: "1"})
-            )
+            client = identity_client({auth.CSRF_HEADER: "1"})
             client.cookies.set(
                 auth.CONSOLE_COOKIE, db.create_session(user["id"], user["tenant_id"])
             )
             result[name] = client
         for name, (_, token, _) in sensors.items():
-            result[name] = stack.enter_context(
-                TestClient(app, headers={"Authorization": "Bearer " + token})
-            )
-        result["anonymous"] = stack.enter_context(TestClient(app))
+            result[name] = identity_client({"Authorization": "Bearer " + token})
         yield result
 
 
