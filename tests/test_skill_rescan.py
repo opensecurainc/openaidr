@@ -69,7 +69,9 @@ def test_admin_rescan_confirms_count_and_preserves_previous_assessment(receiver)
     assert r.client.get(API + "/" + job["sha256"]).json()["report"]["label"] == label
     assert r.client.get(path + "?action=rescan").json() == {"count": 0}
     assert r.st.scalar("SELECT count(*) FROM skill_llm_jobs WHERE rescan") == 1
-    assert r.st.scalar("SELECT count(*) FROM audit_log WHERE action='skill_scanning.llm.rescan' AND details->>'queued'='1'") == 1
+    audit = r.st.one("""SELECT details FROM audit_log
+        WHERE action='skill_scanning.llm.rescan' AND details->>'queued'='1'""")["details"]
+    assert audit == {"previous_mode": "off", "mode": "automatic", "queued": 1}
 
 
 def test_automatic_scanner_backs_off_after_an_empty_pass(receiver):
@@ -122,5 +124,23 @@ def test_rescan_skips_active_and_unresolved_attempts_across_profiles(receiver, s
     skill_llm.save(r.st, r.tenant, r.cfg, r.buffer, {"action": "rescan", "count": 1},
                    {"type": "system"}, customer=True)
     assert history() == before
+    assert skill_llm.read(r.st, r.tenant, r.cfg, r.buffer, customer=True)["mode"] == "off"
     assert heartbeat(r) is None
     assert history() == before
+
+
+@pytest.mark.parametrize("count", [0, 1])
+@pytest.mark.parametrize("mode", ["off", "pilot"])
+def test_empty_rescan_preserves_mode_when_eligibility_changes(receiver, count, mode):
+    r = receiver
+    job = heartbeat(r)
+    assert finish(r.client, r.cfg, job, {"report": report()}).is_success
+    r.st.execute("UPDATE sensors SET deleted_at=now() WHERE tenant_id=$1", r.tenant)
+    r.st.execute("""INSERT INTO tenant_skill_llm_settings(tenant_id,mode) VALUES($1,$2)
+        ON CONFLICT (tenant_id) DO UPDATE SET mode=$2""", r.tenant, mode)
+    assert skill_llm.rescan_count(r.st, r.tenant, customer=True) == 0
+    result = skill_llm.save(r.st, r.tenant, r.cfg, r.buffer, {"action": "rescan", "count": count},
+                            {"type": "system"}, customer=True)
+    assert result["mode"] == mode and result["pending"] == 0
+    audit = r.st.one("SELECT details FROM audit_log WHERE action='skill_scanning.llm.rescan'")["details"]
+    assert audit == {"previous_mode": mode, "mode": mode, "queued": 0}

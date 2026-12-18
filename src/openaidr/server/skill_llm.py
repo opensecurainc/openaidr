@@ -130,16 +130,19 @@ def rescan(st, tenant, cfg, buffer, data, actor, *, customer):
             require(len(hashes) <= data["count"], "The eligible skill count changed. Confirm the rescan again.", 409)
             st.execute("INSERT INTO tenant_skill_llm_settings(tenant_id) VALUES($1) ON CONFLICT DO NOTHING",
                        tenant, conn=conn)
-            settings = st.one("SELECT budget_usd FROM tenant_skill_llm_settings WHERE tenant_id=$1 FOR UPDATE",
+            settings = st.one("SELECT mode,budget_usd FROM tenant_skill_llm_settings WHERE tenant_id=$1 FOR UPDATE",
                               tenant, conn=conn)
             require(customer or settings["budget_usd"] > 0, "Service analysis is unavailable with the current resource limit.", 409)
-            st.execute("UPDATE tenant_skill_llm_settings SET mode='automatic',updated_at=now() WHERE tenant_id=$1 AND mode<>'automatic'",
-                       tenant, conn=conn)
             queued = st.many("""INSERT INTO skill_llm_jobs(id,tenant_id,sha256,profile,rescan)
                 SELECT gen_random_uuid(),$1,sha,$3,true FROM unnest($2::text[]) sha
                 ON CONFLICT (tenant_id,sha256,profile) WHERE status IN ('pending','running') DO UPDATE
                     SET rescan=true WHERE skill_llm_jobs.status='pending' AND skill_llm_jobs.lease_id IS NULL
                 RETURNING sha256""", tenant, hashes, buffer.llm_profile, conn=conn)
+            # The confirmation covers automatic scanning only when a rescan is queued.
+            mode = "automatic" if queued else settings["mode"]
+            if mode != settings["mode"]:
+                st.execute("UPDATE tenant_skill_llm_settings SET mode=$2,updated_at=now() WHERE tenant_id=$1",
+                           tenant, mode, conn=conn)
             st.execute("""UPDATE skill_bundles SET attempts=0,
                 rescan_report_status=COALESCE(rescan_report_status,CASE WHEN report IS NOT NULL THEN
                     CASE WHEN status='complete' AND (report->>'complete')::boolean AND (completed_at<now()-interval '1 day'
@@ -149,7 +152,7 @@ def rescan(st, tenant, cfg, buffer, data, actor, *, customer):
             st.execute("""INSERT INTO audit_log(id,tenant_id,actor_type,actor_id,actor_name,action,target_type,target_id,details)
                 VALUES(gen_random_uuid(),$1,$2,$3,$4,'skill_scanning.llm.rescan','skill_scanning',$5,$6)""",
                 tenant, actor.get("type", "system"), actor.get("id", ""), actor.get("name", ""), str(tenant),
-                Jsonb({"mode": "automatic", "queued": len(queued)}), conn=conn)
+                Jsonb({"previous_mode": settings["mode"], "mode": mode, "queued": len(queued)}), conn=conn)
     return read(st, tenant, cfg, buffer, customer=customer)
 
 
