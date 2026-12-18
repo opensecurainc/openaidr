@@ -248,6 +248,17 @@ and available fixes. A review decision records the team's assessment. It
 does not block or uninstall software. Use **Scan records and device alerts**
 to inspect scan coverage, review trends, or notify affected devices.
 
+In **AI Skills**, filter the inventory by agent or decision and open a skill
+to see its scanner findings and affected users. The chart covers the last
+30 UTC dates. A blank day means no observation was recorded. The page shows
+a retained fact label only if it matches the current report. This build
+does not generate new fact labels.
+
+IT administrators can open **AI scan** to preview **Rescan all skills**.
+Queuing a rescan turns on automatic analysis for new and changed skills.
+Both use the Intelligence service allowance. Existing results remain visible
+during a rescan. Select **Pause** to stop new requests.
+
 ## Coverage
 
 | Capability | This repository | Needs the Intelligence service |

@@ -718,6 +718,27 @@
         "src/openaidr/server/skill_scanning.py",
         "tests/test_skill_rescan.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "7beba165128e2f2ec8924282ee155eeb677fbbe7",
+      "source_base_commit": "18c0f25f3d008f26c8fc00e2728b4f5bd3b3005f",
+      "target_base_commit": "69df51bcc43bd4831f36860a2e4005dc6b7388a0",
+      "paths": [
+        "apps/dashboard/src/components/page-layout.tsx",
+        "apps/dashboard/src/components/skill-fact-label.tsx",
+        "apps/dashboard/src/components/skill-history.tsx",
+        "apps/dashboard/src/components/skill-llm-controls.tsx",
+        "apps/dashboard/src/components/skills-inventory.tsx",
+        "apps/dashboard/src/components/ui/badge.tsx",
+        "apps/dashboard/src/lib/navigation.ts",
+        "apps/dashboard/src/lib/use-resource.ts",
+        "apps/dashboard/tests/component-inventory.spec.ts",
+        "apps/dashboard/tests/design.spec.ts",
+        "apps/dashboard/tests/fixtures/skill-labels.ts",
+        "apps/dashboard/tests/skills-inventory.spec.ts",
+        "docs/guide.md"
+      ]
     }
   ]
 }

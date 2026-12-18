@@ -319,11 +319,15 @@ const responses: Record<string, unknown> = {
     next_cursor: "",
   },
   "inventory/skills": {
+    decisions: { total: 1, approved: 0, none: 1, checked_at: stamp() }, agents: [],
     enabled: true, items: [{ id: "skill", name: "review-skill", installations: 1, devices: 1,
       last_seen_at: stamp(), needs_attention: true, scan_status: "complete", risk_score: 75,
       scopes: ["user"], collection_incomplete: false, approval_status: "monitoring", approval_updated_at: null }], next_cursor: "", total: 1,
     summary: { installed: 1, installations: 1, attention: 1, assessed: 1, pending: 0, incomplete: 0 },
   },
+  "inventory/skills/history": { days: Array.from({ length: 30 }, (_, i) => ({
+    day: stamp((29 - i) * 24).slice(0, 10), scanned: i === 29 ? 1 : null, need_action: i === 29 ? 1 : null,
+  })) },
   "inventory/attention-history": { timezone: "UTC", scope: "tenant", checks_enabled: true,
     days: Array.from({ length: 30 }, (_, index) => ({ date: stamp((29 - index) * 24).slice(0, 10), captured_at: null, categories: null })) },
   "inventory/roots": { items: [], next_cursor: "" },

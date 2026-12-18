@@ -19,23 +19,36 @@ const modes = { off: "Paused", pilot: "Pilot", automatic: "New and changed skill
 export function SkillLlmControls({ onChanged }: { onChanged: () => void }) {
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [count, setCount] = useState<number | null>(null);
   const [error, setError] = useState("");
   const { user } = useDashboard();
   const admin = user?.roles.includes("it_admin");
   const resource = useResource<Settings>(open ? "inventory/skills/llm" : null, 15_000);
   const data = resource.data;
   const allowed = data?.worker_available && data?.key_configured;
-  async function save(mode: Settings["mode"]) {
+  async function preview() {
     setSaving(true); setError("");
     try {
-      await api("inventory/skills/llm", { method: "PUT", body: JSON.stringify({ mode }) });
+      const result = await api<{ count: number }>("inventory/skills/llm?action=rescan");
+      if (!Number.isSafeInteger(result.count) || result.count < 0) throw new Error("The backend could not confirm the eligible skill count.");
+      setCount(result.count);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Unable to count eligible skills.");
+    } finally { setSaving(false); }
+  }
+  async function save(body: { mode: Settings["mode"] } | { action: "rescan"; count: number }) {
+    setSaving(true); setError("");
+    try {
+      await api("inventory/skills/llm", { method: "PUT", body: JSON.stringify(body) });
       await resource.reload();
+      setCount(null);
       onChanged();
     } catch (cause) {
+      setCount(null);
       setError(cause instanceof Error ? cause.message : "Unable to update skill analysis.");
     } finally { setSaving(false); }
   }
-  return <Dialog open={open} onOpenChange={setOpen}>
+  return <Dialog open={open} onOpenChange={next => { if (!saving) { setOpen(next); setCount(null); } }}>
     <DialogTrigger asChild><Button variant="outline" size="responsive" onClick={() => { setOpen(true); setError(""); }}>
       <Sparkles className="size-3.5" />AI scan
     </Button></DialogTrigger>
@@ -55,14 +68,21 @@ export function SkillLlmControls({ onChanged }: { onChanged: () => void }) {
           {!data.key_configured && <PageNotice title="Intelligence service required">An administrator must configure the tenant Intelligence service connection.</PageNotice>}
           {!data.worker_available && <PageNotice title="Scanner unavailable">Start or update the skill scanner to enable model analysis.</PageNotice>}
           {data.budget_blocked && <PageNotice title="Service allowance reached">Contact your administrator to review the allowance. Unstarted scans remain queued.</PageNotice>}
-          <p className="text-muted-foreground">The pilot scans up to {data.pilot_size} collected bundles. Automatic mode scans new or changed bundles and reuses results for the same SHA-256 and scanner version. Scans begin after the next sensor upload. Failed attempts are not retried automatically.</p>
-          <p className="text-muted-foreground">Selected skill contents are sent to the OpenAIDR Intelligence service for analysis. Your backend retains collected skill content and assessment results.</p>
+          <p className="text-muted-foreground">The pilot scans up to {data.pilot_size} collected bundles. Automatic mode reuses results for unchanged skills. Rescan all skills requests a fresh assessment for each eligible bundle after its contents arrive. Existing assessments and labels remain visible during the rescan.</p>
+          <p className="text-muted-foreground">Selected skill contents are sent to the OpenAIDR Intelligence service for analysis. Your backend buffers file contents temporarily and stores assessment results.</p>
           {admin ? <div className="space-y-3 border-t pt-4">
-            <div className="flex flex-wrap gap-2">
-              <Button onClick={() => void save("pilot")} disabled={saving || !allowed}>Run {data.pilot_size}-bundle pilot</Button>
-              <Button variant="outline" onClick={() => void save("automatic")} disabled={saving || !allowed}>Scan new and changed</Button>
-              <Button variant="outline" onClick={() => void save("off")} disabled={saving || data.mode === "off"}>Pause</Button>
-            </div>
+            {count !== null ? <div className="space-y-2" aria-live="polite">
+              <p>{count ? `${count} ${count === 1 ? "skill" : "skills"} will be scanned again using the service allowance. Queuing a rescan also turns on automatic scanning for new and changed skills.` : "No skills are eligible for another scan right now."}</p>
+              <div className="flex flex-wrap gap-2">
+                {count > 0 && <Button disabled={saving || !allowed} onClick={() => void save({ action: "rescan", count })}>{saving ? "Queuing scans…" : "Confirm rescan"}</Button>}
+                <Button variant="outline" disabled={saving} onClick={() => setCount(null)}>Cancel</Button>
+              </div>
+            </div> : <div className="flex flex-wrap gap-2">
+              <Button onClick={() => void save({ mode: "pilot" })} disabled={saving || !allowed}>Run {data.pilot_size}-bundle pilot</Button>
+              <Button variant="outline" onClick={() => void save({ mode: "automatic" })} disabled={saving || !allowed}>Scan new and changed</Button>
+              <Button variant="outline" onClick={() => void preview()} disabled={saving || !allowed}>Rescan all skills</Button>
+              <Button variant="outline" onClick={() => void save({ mode: "off" })} disabled={saving || data.mode === "off"}>Pause</Button>
+            </div>}
             <p className="text-xs text-muted-foreground">Pause stops new analysis requests. Requests already sent may finish.</p>
           </div> : <p className="text-muted-foreground">An IT admin can change scan settings.</p>}
         </div>}

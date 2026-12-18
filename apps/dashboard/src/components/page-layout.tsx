@@ -192,9 +192,11 @@ export function PageToolbar({
 export function TableLayout({
   children,
   footer,
+  label = "Scrollable data table",
 }: {
   children: ReactNode;
   footer?: ReactNode;
+  label?: string;
 }) {
   return (
     // Inside a PageSection the table runs edge to edge, so the card border is
@@ -206,7 +208,7 @@ export function TableLayout({
       <div
         tabIndex={0}
         role="region"
-        aria-label="Scrollable data table"
+        aria-label={label}
         className="overflow-x-auto focus-visible:outline-2 focus-visible:outline-ring [&_[data-slot=table-container]]:overflow-visible"
       >
         {children}
