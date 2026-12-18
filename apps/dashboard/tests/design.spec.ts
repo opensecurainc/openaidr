@@ -208,6 +208,17 @@ const databaseHealth = {
     untracked_sessions: 0,
   },
 };
+const supplyChainItems = [
+  { id: "supply-mcp", type: "mcp", name: "Atlassian", level: "unknown", reason: "Not enough information to rate", action: "Review access" },
+  { id: "supply-npm", type: "npm", name: "npm CLI", level: "critical", reason: "A bundled dependency has a critical OSV advisory", action: "Update npm CLI" },
+  { id: "supply-plugin", type: "plugin", name: "Mail tools", level: "high", reason: "Can read and send email", action: "Review access" },
+  { id: "supply-python", type: "python", name: "certifi", level: "high", reason: "Installed version has a high-severity OSV advisory", action: "Update certifi" },
+].map(({ level, reason, ...item }) => ({
+  ...item, bundled_by: item.type === "npm" ? "npm CLI" : "", packages: item.type === "npm" ? ["tar"] : [],
+  catalog_only: false, computer_count: 3, installed_with: ["Codex"], decision: "pending",
+  retained: false, last_seen_at: stamp(),
+  risk: { kind: ["npm", "python"].includes(item.type) ? "Vulnerability" : "Capability", level, reason, evidence: [], findings: [] },
+}));
 const responses: Record<string, unknown> = {
   "gateways/overview": {
     window_hours: 24,
@@ -330,6 +341,14 @@ const responses: Record<string, unknown> = {
   })) },
   "inventory/attention-history": { timezone: "UTC", scope: "tenant", checks_enabled: true,
     days: Array.from({ length: 30 }, (_, index) => ({ date: stamp((29 - index) * 24).slice(0, 10), captured_at: null, categories: null })) },
+  "inventory/supply-chain": {
+    items: supplyChainItems.filter((item) => item.type === "mcp"), total: 1, offset: 0,
+    counts: Object.fromEntries(["mcp", "plugin", "npm", "python"].map((kind) => [kind, { all: 1, pending: 1, approved: 0, rejected: 0 }])),
+    high_risk: supplyChainItems.filter((item) => item.risk.level !== "unknown"), high_total: 3,
+    high_counts: { mcp: 0, plugin: 1, npm: 1, python: 1 }, catalog_count: 12,
+    scan_failures: [{ id: "supply-scan", root: "/Users/reviewer/project/node_modules", status: "error", message: "Package scan failed", hostname: "review-workstation" }],
+    updated_at: stamp(),
+  },
   "inventory/roots": { items: [], next_cursor: "" },
   "inventory/applications": { items: [app], next_cursor: "" },
   "inventory/categories": { categories: { ai: 1, user: 0, system: 0 } },

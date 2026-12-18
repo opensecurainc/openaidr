@@ -13,12 +13,14 @@ import pytest
 from fastapi.testclient import TestClient
 from psycopg.conninfo import make_conninfo
 
+from openaidr.server import store
 from openaidr.server.app import create_app
 from openaidr.server.app_inventory import encode_cursor, ingest_snapshot
 from openaidr.server.component_inventory import ingest_snapshot as ingest_components
 from openaidr.server.auth import CONSOLE_COOKIE
 from openaidr.server.config import Config
 from openaidr.server.store import Store
+from test_store import db as db
 
 INGEST = "/ingest/v1/inventory/applications"
 APPS = "/api/v1/inventory/applications"
@@ -1052,20 +1054,35 @@ def test_component_relationship_validation_is_atomic_and_sensor_scoped(inventory
         )
 
 
-def test_component_http_auth_disable_delete_and_legacy_migration(inventory):
+def test_component_upgrade_preserves_legacy_inventory(request, tmp_path, monkeypatch):
+    # Build the predecessor schema with the independent policy migrations
+    # required by startup. Later skill tables depend on component inventory.
+    migrations = tmp_path / "migrations"
+    migrations.mkdir()
+    for path in Path(store.__file__).with_name("migrations").glob("*.sql"):
+        if (version := int(path.name[:4])) <= 37 and version != 20:
+            (migrations / path.name).symlink_to(path)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "__file__", str(tmp_path / "store.py"))
+        st = request.getfixturevalue("db")
+    tid, sid = str(uuid4()), str(uuid4())
+    st.execute("INSERT INTO tenants(id,name,slug) VALUES($1,'Legacy','legacy')", tid)
+    sensor = st.one("INSERT INTO sensors(id,tenant_id) VALUES($1,$2) RETURNING *", sid, tid)
+    ingest_snapshot(st, sensor, snapshot([app()]))
+    legacy = st.one("SELECT * FROM application_inventory WHERE sensor_id=$1", sid)
+    applied = st.migrate()
+    assert applied[0] == "0020_component_inventory.sql"
+    assert "0088_skill_scanning.sql" in applied and "0194_skill_rescans.sql" in applied
+    assert st.migrate() == []
+    assert st.one("SELECT * FROM application_inventory WHERE sensor_id=$1", sid) == legacy
+
+
+def test_component_http_auth_disable_delete(inventory):
     st, cfg, client, identities = inventory
     sensor, token, session = identities[0]
     other, other_token, other_session = identities[1]
-    # Rehearse an additive upgrade against an existing legacy inventory.
     assert post(client, token, snapshot([app()])).status_code == 200
     legacy = client.get(APPS).json()
-    st.execute(
-        "DROP TABLE skill_installations,skill_bundles,inventory_relationships,inventory_components,inventory_roots"
-    )
-    st.execute("DELETE FROM schema_migrations WHERE version IN (20,88)")
-    assert st.migrate() == ["0020_component_inventory.sql", "0088_skill_scanning.sql"]
-    assert st.migrate() == []
-    assert client.get(APPS).json() == legacy
     assert client.post(SNAPSHOTS, json=component_snapshot([root()])).status_code == 401
     headers = {"Authorization": "Bearer " + token}
     assert (
