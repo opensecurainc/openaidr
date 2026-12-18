@@ -2781,6 +2781,19 @@ def create_app(cfg, st, *, customer=False):
             except TimeoutError:
                 pass
 
+    async def score_history(scorer, stop):
+        while not stop.is_set():
+            worked = False
+            try:
+                worked = await scorer.run_once(cfg.tenant_id or None)
+            except Exception:
+                # Provider and storage exceptions can contain evidence.
+                log.warning("History scoring unavailable")
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=0.1 if worked else 5)
+            except TimeoutError:
+                pass
+
     async def background(session_store=None, investigator_readiness=None):
         from .sensor_metrics import prune
 
@@ -2966,6 +2979,7 @@ def create_app(cfg, st, *, customer=False):
         intelligence = None
         task = credit_task = risk_task = cost_task = osv_task = inventory_history_task = skill_history_task = None
         investigator_task = telemetry_task = retention_task = slack_task = diagnostics_task = None
+        history_scoring_task = None
         summary_report_task = feedback_task = overview_summary_task = risk_activity_task = None
         session_summary_task = classification_task = skill_content_task = statistics_task = upload_task = None
         platform_tasks = []
@@ -3048,6 +3062,28 @@ def create_app(cfg, st, *, customer=False):
                             "protocol_version": 4,
                         }
                         log.warning("Session investigation unavailable: initialization failed")
+                    try:
+                        from . import credits as credit_ledger
+                        from .history_scorer import HistoryScorer
+                        from .model_keys import guardrail_credential
+
+                        # Its own storage and Guardrail pool: live checks never wait for history.
+                        scorer_store = await anyio.to_thread.run_sync(partial(risk_store, st, db_pool_size=1))
+                        cleanup.push_async_callback(run_in_threadpool, scorer_store.close)
+                        scorer_clients = AsyncGuardrailClients(AsyncGuardrailClient, error_factory=contract())
+                        cleanup.push_async_callback(scorer_clients.aclose)
+                        history_scorer = HistoryScorer(
+                            scorer_store, cfg, scorer_clients,
+                            select=lambda tenant, conn: guardrail_credential(scorer_store, tenant, cfg, conn=conn),
+                            credits=lambda tenant: credit_ledger.overview(tenant, cfg, "24h", st=scorer_store),
+                            # Shutdown waits for its storage work, including an outcome
+                            # write in progress, before closing scorer_store.
+                            run_sync=anyio.to_thread.run_sync,
+                        )
+                        history_scoring_task = cancellable(
+                            source_job("History scoring", score_history(history_scorer, risk_stop)))
+                    except Exception:
+                        log.warning("History scoring unavailable: initialization failed")
             task = cancellable(source_job("Detection and maintenance", background(session_store, investigator_readiness)))
             investigator_task = (
                 cancellable(source_job("Session investigation", investigate(investigator, risk_stop, investigator_readiness)))
@@ -3143,7 +3179,8 @@ def create_app(cfg, st, *, customer=False):
         finally:
             risk_stop.set()
             tasks = [running for running in (task, credit_task, risk_task, cost_task, osv_task,
-                inventory_history_task, skill_history_task, investigator_task, telemetry_task, retention_task, slack_task,
+                inventory_history_task, skill_history_task, investigator_task, history_scoring_task, telemetry_task,
+                retention_task, slack_task,
                 diagnostics_task, summary_report_task, feedback_task, *platform_tasks, overview_summary_task,
                 risk_activity_task, session_summary_task, classification_task, skill_content_task,
                 statistics_task, upload_task) if running]

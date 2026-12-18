@@ -70,6 +70,8 @@ def listing(st, tenant_id, group="sessions", band="all", limit=25, cursor=""):
                 LEFT JOIN ordinary_session_detection d ON d.session_id=s.id AND d.tenant_id=s.tenant_id
                 LEFT JOIN session_finalizations f ON f.registration_id=s.registration_id AND f.tenant_id=s.tenant_id
                 WHERE s.tenant_id=$1 AND s.last_event_at>=$2 AND s.last_event_at<=now()
+                    -- The scheduler never selects imported history, so it is not ranked.
+                    AND NOT s.history_only
                     AND (s.registration_id IS NULL OR (u.id IS NOT NULL AND EXISTS(
                         SELECT 1 FROM session_registrations r WHERE r.id=s.registration_id
                             AND r.tenant_id=s.tenant_id AND r.assessment_mode='inline' AND r.verified_at IS NOT NULL)))

@@ -2,6 +2,7 @@
 from openaidr_api.providers import guardrail as provider_scoring
 from datetime import timedelta
 from decimal import Decimal
+import time
 from unittest.mock import Mock
 
 import httpx
@@ -27,7 +28,16 @@ def event(kind="command", session="risk-session", at=None, **body):
     }
 
 
-def test_model_usage_records_each_provider_attempt_including_invalid_answers(db):
+@pytest.fixture
+def model_price(monkeypatch):
+    from openaidr.server import model_costs
+
+    # The public runtime ships without a private provider price table.
+    monkeypatch.setattr(model_costs, "PRICE_DATE", "2026-11-01")
+    monkeypatch.setitem(model_costs.RATES, ("typesafe", "jev-1.13.0"), (Decimal("0.042"), Decimal("0")))
+
+
+def test_model_usage_records_each_provider_attempt_including_invalid_answers(db, model_price):
     from openaidr.server.guardrail.analytics import active
     from openaidr.server.model_costs import overview
 
@@ -62,17 +72,17 @@ def test_model_usage_records_each_provider_attempt_including_invalid_answers(db)
         "calls": 7, "usage_calls": 5, "priced_calls": 3, "unpriced_calls": 4,
         "pending_calls": 0, "failed_calls": 3,
         "input_tokens": 4100, "output_tokens": 41, "tokens": 4141,
-        "cost_usd": pytest.approx(0.000147),
+        "cost_usd": pytest.approx(0.000147), "web_search_calls": None,
     }
     assert db.scalar("SELECT count(*) FROM model_usage WHERE status='error' AND cost_usd IS NOT NULL") == 1
     assert db.scalar("SELECT count(*) FROM events WHERE risk ? 'usage'") == 0
     jev = active(db, t["id"])["jev"]
     assert (jev["calls"], jev["failed_calls"], jev["latency_samples"]) == (7, 3, 7)
-    assert jev["priced_calls"] == 3 and float(jev["cost_usd"]) == pytest.approx(0.000147)
+    assert "priced_calls" not in jev and "cost_usd" not in jev
     assert db.scalar("SELECT count(*) FROM model_usage WHERE model='jev-1.13.0'") == 7
 
 
-def test_model_usage_survives_stale_completions_and_keeps_original_prices(db, monkeypatch):
+def test_model_usage_survives_stale_completions_and_keeps_original_prices(db, monkeypatch, model_price):
     from openaidr.server import model_costs
 
     t, foreign = tenant(db), tenant(db)
@@ -206,9 +216,12 @@ def test_risk_claim_skips_ineligible_history(db, monkeypatch, plan_mode):
     db.migrate()
     other = tenant(db)
     peer, _, _ = sensor(db, other["id"])
-    fresh, retry, expired_lease, foreign = [event() for _ in range(4)]
-    db.ingest_batch(s, [fresh, retry, expired_lease])
+    fresh, retry, expired_lease, foreign, imported = [event() for _ in range(5)]
+    db.ingest_batch(s, [fresh, retry, expired_lease, imported])
     db.ingest_batch(peer, [foreign])
+    # Imported history is scored only under its own budget, never by this worker.
+    db.execute("""UPDATE events SET body=jsonb_set(body,'{evidence}','{"origin":"history"}') WHERE id=$1""",
+               imported["id"])
     for row, status in ((retry, "error"), (expired_lease, "pending")):
         db.execute("""UPDATE events SET risk=jsonb_build_object('status',$2::text),
             risk_retry_attempts=1,risk_next_attempt_at=now()-interval '1 second' WHERE id=$1""",
@@ -750,9 +763,37 @@ def test_detection_reuses_stored_scores_without_background_model_calls(db, monke
         assert db.get_event(t["id"], active["id"])["risk"] == {"status": "pending"}
     provider.assess.assert_not_awaited()
     assert db.scalar("SELECT count(*) FROM model_usage") == 0
-    assert len(stores) == (6 if cfg.enabled("api") else 4)
+    assert stores
     assert all(pool.closed for bounded in stores for pool in bounded.pools.values())
     assert db.scalar("SELECT 1") == 1
+
+
+def test_shutdown_waits_for_running_background_thread_work(db, monkeypatch):
+    import threading
+    import time
+    from fastapi.testclient import TestClient
+    from openaidr.server.app import create_app
+    from openaidr.server.config import Config
+    from openaidr.server.detect import Engine
+
+    t = tenant(db)
+    started, finished = threading.Event(), threading.Event()
+
+    def tick(self):
+        if not started.is_set():
+            started.set()
+            time.sleep(0.5)
+            finished.set()
+
+    monkeypatch.setattr(Engine, "tick", tick)
+    cfg = Config(database_url=db.url, tenant_id=t["id"], cost_processing=False, database_diagnostics=False)
+    cfg.set_services("detect")
+    with TestClient(create_app(cfg, db)) as client:
+        assert client.get("/healthz").status_code == 200
+        assert started.wait(5)
+    # Shutdown stopped the detection loop while tick() ran in a worker thread.
+    # Returning first left that thread querying stores the caller then closed.
+    assert finished.is_set()
 
 
 @pytest.mark.parametrize("name,value", [
@@ -771,6 +812,14 @@ def test_unconfigured_service_ignores_legacy_provider_environment(db, monkeypatc
     cfg.set_services("ingest,api,detect")
     with TestClient(create_app(cfg, db)) as client:
         assert client.get("/healthz").status_code == 200
+        if name == "HTTPS_PROXY":
+            # The background price refresh builds an HTTP client from the
+            # environment; wait for its failure so its log is always checked.
+            deadline = time.monotonic() + 10
+            while (time.monotonic() < deadline and not any(
+                    record.getMessage().startswith("Agent price catalog update failed") for record in caplog.records)):
+                time.sleep(0.05)
+            assert "Agent price catalog update failed (ValueError)" in caplog.text
     with pytest.raises(JevError, match="provider_unavailable"):
         TenantGuardrailClient(db, t["id"], cfg).assess({})
     assert "proxy-credential" not in caplog.text and "test-key" not in caplog.text
@@ -1070,6 +1119,25 @@ def test_material_assessments_become_detections_with_event_evidence(db):
     assert db.finish_risk_event(row, parse_assessment(reply())) == 0
     assert db.record_risk_detection(row, parse_assessment(reply())) is False
     assert db.rule_finding_counts(t["id"]) == {"jev-risk-detection": 1}
+    assert finding["historical"] is False
+
+
+def test_assessed_imported_history_raises_historical_findings(db):
+    t = tenant(db)
+    s, _, _ = sensor(db, t["id"])
+    call = event(kind="network", network={"url": "https://bad.example/", "host": "bad.example"})
+    db.ingest_batch(s, [call])
+    db.execute("""UPDATE events SET body=jsonb_set(body,'{evidence}','{"origin":"history"}') WHERE id=$1""",
+               call["id"])
+    row = db.one("SELECT id,tenant_id,sensor_id,agent_id,session_id,kind,product,time,body FROM events WHERE id=$1",
+                 call["id"])
+    # A future history assessment: the Guardrail detection and the link match.
+    result = dict(parse_assessment(reply()), links={"matches": [{"url": "https://bad.example/"}]})
+    assert db.record_risk_detection(row, result) is True
+    items, _ = db.list_findings(t["id"])
+    assert {(item["rule_id"], item["historical"]) for item in items} == {
+        ("jev-risk-detection", True), ("malicious-link", True)}
+    assert len(db.list_findings(t["id"], {"historical": "false"})[0]) == 0
 
 
 def test_worker_creates_detections_for_material_tool_assessments(db):

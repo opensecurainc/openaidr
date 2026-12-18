@@ -129,3 +129,119 @@ def test_failed_history_session_waits_while_other_sessions_replay(db, monkeypatc
     engine.tick()
     assert ("retry", "secret-file-access", True) in findings(db, own["id"])
     assert db.scalar("SELECT count(*) FROM detect_history_sessions") == 0
+
+
+def test_history_scoring_is_opt_in_and_charges_only_within_the_weekly_cap(db, intelligence_key):
+    import asyncio
+
+    from openaidr_api_client.client import Connection
+    from openaidr.server import history_scoring
+    from openaidr.server.config import Config
+    from openaidr.server.history_scorer import HistoryScorer
+
+    tid = tenant(db)["id"]
+    device, _, _ = sensor(db, tid)
+    db.ingest_batch(device, [egress("import", order, sequence=order) for order in (3, 1, 2)])
+    db.ingest_batch(device, [egress("live", 4)])
+    connection = Connection("https://intelligence.example.test", intelligence_key, tid)
+    caps = []
+
+    class Client:
+        async def assess(self, tenant_id, selected, state, *, request_id, max_credits, **kwargs):
+            assert tenant_id == tid and selected == connection
+            caps.append(max_credits)
+            return {"status": "scored", "score": 0, "billing": {
+                "service": "guardrail", "request_id": request_id, "state": "settled",
+                "credits_reserved": "0.1", "credits_charged": "0.1", "rate_version": "test-v1"}}
+
+    scorer = HistoryScorer(db, Config(database_url=db.url), Client(), select=lambda *args: connection)
+    assert not asyncio.run(scorer.run_once()) and not caps
+    history_scoring.save(db, tid, {"enabled": True, "weekly_credits": "0.2", "version": 0},
+                         {"id": new_id(), "name": "Owner"})
+    assert asyncio.run(scorer.run_once())
+    assert asyncio.run(scorer.run_once())
+    assert not asyncio.run(scorer.run_once())
+    assert caps == ["0.2", "0.1"]
+    assert history_scoring.spend(db, tid, rate_version="test-v1") == (200000, 100000, False)
+    assert history_scoring.spend(db, tid, rate_version="test-v2") == (200000, 0, False)
+    assert db.scalar("""SELECT array_agg(evidence_sequence ORDER BY evidence_sequence)
+                        FROM events WHERE tenant_id=$1 AND risk->>'origin'='history'""", tid) == [1, 2]
+    assert not db.scalar("SELECT count(*) FROM events WHERE tenant_id=$1 AND evidence_sequence IS NULL AND risk IS NOT NULL", tid)
+
+
+def test_missing_first_receipt_stops_further_history_charges(db, intelligence_key):
+    import asyncio
+
+    from openaidr_api_client.client import Connection
+    from openaidr.server import history_scoring
+    from openaidr.server.config import Config
+    from openaidr.server.history_scorer import HistoryScorer
+
+    tid = tenant(db)["id"]
+    device, _, _ = sensor(db, tid)
+    db.ingest_batch(device, [egress("import", order, sequence=order) for order in (1, 2)])
+    connection = Connection("https://intelligence.example.test", intelligence_key, tid)
+
+    class Client:
+        async def assess(self, *args, **kwargs):
+            raise TimeoutError("receipt unavailable")
+
+    def run():
+        scorer = HistoryScorer(db, Config(database_url=db.url), Client(), select=lambda *args: connection)
+        return asyncio.run(scorer.run_once())
+
+    history_scoring.save(db, tid, {"enabled": True, "weekly_credits": "1", "version": 0},
+                         {"id": new_id(), "name": "Owner"})
+    assert run()
+    setting = history_scoring.read(db, tid)
+    assert setting["receipt_pending"] and setting["spent_credits"] == "1"
+    assert not run()
+    assert db.scalar("SELECT count(*) FROM history_scoring_calls WHERE tenant_id=$1", tid) == 1
+    db.execute("UPDATE history_scoring_calls SET created_at=now()-interval '8 days' WHERE tenant_id=$1", tid)
+    assert run()
+    assert db.scalar("SELECT count(*) FROM history_scoring_calls WHERE tenant_id=$1", tid) == 2
+
+
+def test_history_scoring_holds_only_dispatched_limits_and_retries_other_actions(db, intelligence_key, monkeypatch):
+    import asyncio
+
+    from openaidr_api_client.client import Connection, Unavailable
+    from openaidr_api_client.contracts.service_guardrail import GuardrailError
+    from openaidr.server import history_scoring
+    from openaidr.server.config import Config
+    from openaidr.server.guardrail import calls
+    from openaidr.server.history_scorer import HistoryScorer
+
+    tid = tenant(db)["id"]
+    device, _, _ = sensor(db, tid)
+    db.ingest_batch(device, [egress("import", order, sequence=order) for order in range(1, 6)])
+    connection = Connection("https://intelligence.example.test", intelligence_key, tid)
+    limits = []
+
+    class Client:
+        async def assess(self, tenant, selected, state, *, request_id, max_credits, **kwargs):
+            limits.append(max_credits)
+            if len(limits) == 2:
+                raise GuardrailError("provider_unavailable", retryable=True)
+            return {"status": "scored", "score": 0, "billing": {
+                "service": "guardrail", "request_id": request_id, "state": "settled",
+                "credits_reserved": "0.1", "credits_charged": "0.1", "rate_version": "test-v1"}}
+
+    def unavailable(*args, **kwargs):
+        raise Unavailable("already claimed")
+
+    scorer = HistoryScorer(db, Config(database_url=db.url), Client(), select=lambda *args: connection)
+    history_scoring.save(db, tid, {"enabled": True, "weekly_credits": "0.3", "version": 0},
+                         {"id": new_id(), "name": "Owner"})
+    with monkeypatch.context() as patch:
+        patch.setattr(calls, "begin", unavailable)
+        assert asyncio.run(scorer.run_once())
+        assert not limits and history_scoring.spend(db, tid) == (0, 0, False)
+    assert asyncio.run(scorer.run_once())
+    assert asyncio.run(scorer.run_once())
+    assert not asyncio.run(scorer.run_once())  # Backoff after an unknown outcome.
+    scorer.retry_at.clear()
+    assert asyncio.run(scorer.run_once())
+    assert not asyncio.run(scorer.run_once())
+    assert limits == ["0.3", "0.1", "0.1"]
+    assert history_scoring.spend(db, tid) == (300000, 100000, True)

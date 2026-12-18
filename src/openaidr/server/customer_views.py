@@ -72,7 +72,7 @@ def guardrail_assessment(value):
         return None
     result = _fields(value, """
         status score category level reason confidence category_confidence assessed_at
-        company_policy knowledge links hook_check_id
+        company_policy knowledge links hook_check_id origin
     """)
     if "links" in result and result["links"] is not None:
         # Retained link results have a known metadata boundary. URL matches,
