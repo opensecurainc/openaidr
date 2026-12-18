@@ -29,8 +29,8 @@ from .config import PLATFORM_AVAILABLE
 from openaidr.core.hook_protocol import PRODUCTS as HOOK_PRODUCTS
 from openaidr.core.enrollment import TOKEN, enrollment_origin, make_enrollment_link
 from openaidr.core.event import new_id
+from openaidr.core.skill_bundle import MAX_CONTENT_REQUEST_BYTES, MAX_SCAN_REQUEST_BYTES, MAX_WORKER_REQUEST_BYTES
 from openaidr.core.protocol import default_sensor_config
-from openaidr.core.skill_bundle import MAX_WORKER_REQUEST_BYTES
 from openaidr.server import auth, knowledge, model_keys, store
 from .query_sources import query_source, request_source, source_job
 from .httpx import (
@@ -696,7 +696,7 @@ class Service:
             target = path.removeprefix("uploads/")
             limits = {"events": 8 << 20, "inventory/applications": 8 << 20,
                       "inventory/snapshots": 8 << 20, "inventory/skills/manifest": 6 << 20,
-                      "inventory/skills/content": 6 << 20,
+                      "inventory/skills/content": MAX_CONTENT_REQUEST_BYTES,
                       **{"otlp/" + signal: 8 << 20 for signal in ("logs", "metrics", "traces")}}
             require(target in limits, "no such upload route", 404)
             require(not sensor["disabled"], "sensor is disabled", 403)
@@ -857,7 +857,8 @@ class Service:
             from .skill_scanning import receive
 
             require(bool(self.cfg.skill_scanner_token), "skill scanning is disabled", 404)
-            return response(receive(st, sensor, body(request, 6 << 20), self.skill_content, content=path.endswith("/content"), customer=self.customer))
+            limit = MAX_CONTENT_REQUEST_BYTES if path.endswith("/content") else 6 << 20
+            return response(receive(st, sensor, body(request, limit), self.skill_content, content=path.endswith("/content"), customer=self.customer))
         if path == "events":
             from .activity_ingestion import receive
 
@@ -2503,7 +2504,7 @@ class Service:
                 from .skill_scanning import worker_request
 
                 require(request.method == "POST", "no such route", 404)
-                limit = 12 << 20 if path.endswith("/inference-bundle") else MAX_WORKER_REQUEST_BYTES
+                limit = MAX_SCAN_REQUEST_BYTES + (1 << 20) if path.endswith("/inference-bundle") else MAX_WORKER_REQUEST_BYTES
                 result = worker_request(self.st, self.cfg, request.headers.get("authorization", ""), path.rsplit("/", 1)[1], body(request, limit), self.skill_content, customer=self.customer)
                 return JSONResponse(jsonable_encoder(result), headers={"Cache-Control": "no-store"})
             if PLATFORM_AVAILABLE:
@@ -3171,8 +3172,9 @@ def create_app(cfg, st, *, customer=False):
             service.uploads.CHUNK_BYTES if request.url.path.startswith("/ingest/v1/uploads/")
             or request.url.path == "/api/v1/knowledge/uploads/chunks"
             else MCP_MAX_BODY if request.url.path in MCP_PATHS or request.url.path.startswith("/api/v1/mcp/")
-            else 12 << 20 if request.url.path == "/internal/v1/skill-scans/inference-bundle"
+            else MAX_SCAN_REQUEST_BYTES + (1 << 20) if request.url.path == "/internal/v1/skill-scans/inference-bundle"
             else 1 << 20 if request.url.path == "/ingest/v1/usage/antigravity-requests"
+            else MAX_CONTENT_REQUEST_BYTES if request.url.path == "/ingest/v1/inventory/skills/content"
             else 64 << 20 if cowork_paths.fullmatch(request.url.path) and request.url.path.endswith("/inference")
             else 8 << 20 if cowork_paths.fullmatch(request.url.path) and request.url.path.endswith("/logs")
             else 64 << 10 if cowork_paths.fullmatch(request.url.path)

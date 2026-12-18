@@ -46,7 +46,7 @@ def _request(data, *, bundle=False):
                    wire.ServiceSkillRequest(**data["task"], timeout_ms=data["timeout_ms"])).model_dump()
         if request["bundle_sha256"] != data["sha256"]:
             raise ValueError
-        if len(json.dumps(request, ensure_ascii=False, allow_nan=False).encode()) > (12 << 20 if bundle else MAX_REQUEST):
+        if len(json.dumps(request, ensure_ascii=False, allow_nan=False).encode()) > (wire.MAX_BODY if bundle else MAX_REQUEST):
             raise ValueError
     except (ValueError, TypeError, AttributeError, UnicodeError, RecursionError):
         raise Unavailable("Invalid scanner task", status_code=400) from None
