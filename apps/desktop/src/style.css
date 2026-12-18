@@ -169,10 +169,13 @@ h1{margin:0;font-size:16px;line-height:20px;font-weight:650;letter-spacing:-.3px
 .usage-heading{margin:0 0 10px}.usage-heading h1,.usage-totals>div>strong{font-size:19px;line-height:26px;letter-spacing:-.4px}
 #usage-message{margin:0 0 8px;font-size:12px;line-height:18px;color:var(--muted);overflow-wrap:anywhere}
 .usage-title{display:flex;align-items:center;gap:12px;min-width:0}
+#usage-panel .usage-heading{flex-wrap:wrap}#usage-panel .usage-period{margin-left:auto}
 .detected-tools{display:flex;align-items:center;gap:8px;padding-left:12px;border-left:1px solid var(--border);height:22px}
 .detected-tool{position:relative;display:flex;align-items:center;justify-content:center;width:24px;height:24px;flex-shrink:0;border-radius:5px;cursor:default}
 .detected-tool:hover{background:var(--hover)}.detected-tool:focus-visible{outline:2px solid var(--focus);outline-offset:4px}
 .detected-tool img{display:block;width:22px;height:22px;object-fit:contain}.codex-mark{background:#000;border-radius:5px}
+.agent-data-only{filter:grayscale(1);opacity:.5}.agent-absent{visibility:hidden}
+#usage-tools .detected-tool:nth-child(n+6 of :not([hidden])) .detected-tooltip{left:auto;right:0;transform:none}
 .detected-tooltip{position:absolute;top:calc(100% + 10px);left:50%;transform:translateX(-50%);width:max-content;padding:8px 10px;background:var(--surface);border:1px solid var(--border);border-radius:7px;box-shadow:var(--overlay-shadow);font-size:11px;line-height:16px;z-index:3;visibility:hidden}
 .detected-tooltip::before{content:"";position:absolute;bottom:100%;left:0;width:100%;height:11px}
 .detected-tooltip strong{display:block;font-size:12px;font-weight:600}.detected-tooltip span{display:block;color:var(--muted)}

@@ -277,9 +277,9 @@ def test_headless_delivery_and_crash_recovery(tmp_path):
             sensor.wait(timeout=5)
             sensor = launch(sensor_command, "run", "--config", str(config_path))
             eventually(ready, "sensor restarted offline")
-            assert (
-                client.get(status_url + "/v1/status", headers=headers).json()["telemetry"]["queue_depth"]
-                == 1
+            eventually(
+                lambda: client.get(status_url + "/v1/status", headers=headers).json()["telemetry"]["queue_depth"] == 1,
+                "offline export count available after restart",
             )
             server = launch(server_command, "serve")
             eventually(

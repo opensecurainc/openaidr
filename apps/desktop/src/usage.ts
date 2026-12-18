@@ -1,4 +1,5 @@
 import { agentIcon } from '../../../packages/ui/agent-icons/index.js';
+import { DISPLAY_AGENTS, presenceMessage, setIconPresence, type DisplayAgent, type PresenceStatus } from './agent-presence';
 
 type Counts = {tokens:number; calls:number; priced_calls:number; estimated_calls?:number; pre_catalog_calls?:number; cost_usd:number|null;
   cached_input_tokens?:number; uncached_input_tokens?:number; output_tokens?:number; unclassified_tokens?:number};
@@ -17,8 +18,8 @@ type Usage = {
     unsupported_records:number; pending_files:number; unreconciled_records?:number};
   hook_estimates?:{items:HookEstimate[]};
 };
-type Status = {enrolled?:boolean; disabled?:boolean; sensor_id?:string; server_url?:string; desktop_removal?:unknown;
-  hooks?:{hermes?:{available?:boolean}};
+type Status = PresenceStatus & {enrolled?:boolean; disabled?:boolean; sensor_id?:string; server_url?:string; desktop_removal?:unknown;
+  hooks?:Partial<Record<DisplayAgent,{available?:boolean}>>;
   telemetry?:{codex_available?:boolean; claude_available?:boolean; workbuddy_available?:boolean}; desktop_update?:{status_cached?:boolean}};
 const compact = new Intl.NumberFormat('en-US', {notation:'compact', maximumFractionDigits:2});
 const tokenCompact = new Intl.NumberFormat('en-US', {notation:'compact', maximumSignificantDigits:3});
@@ -84,10 +85,7 @@ export function initUsage(request:(action:string, params?:Record<string,unknown>
   panel.innerHTML = `
     <div class="usage-heading"><div class="usage-title"><h1>Your usage</h1>
       <div id="usage-tools" class="detected-tools" role="group" aria-label="Coding tools detected on this device" hidden>
-        <span class="detected-tool" data-agent="codex" tabindex="0" role="img" aria-label="Codex" aria-describedby="codex-detected" hidden><img class="codex-mark" src="${agentIcon('codex-cli')}" alt=""><span id="codex-detected" class="detected-tooltip" role="tooltip"><strong>Codex</strong><span>Detected on this device</span></span></span>
-        <span class="detected-tool" data-agent="claude" tabindex="0" role="img" aria-label="Claude Code" aria-describedby="claude-detected" hidden><img src="${agentIcon('claude-code')}" alt=""><span id="claude-detected" class="detected-tooltip" role="tooltip"><strong>Claude Code</strong><span>Detected on this device</span></span></span>
-        <span class="detected-tool" data-agent="hermes" tabindex="0" role="img" aria-label="Hermes Agent" aria-describedby="hermes-detected" hidden><img src="${agentIcon('hermes-agent')}" alt=""><span id="hermes-detected" class="detected-tooltip" role="tooltip"><strong>Hermes Agent</strong><span>Detected on this device</span></span></span>
-        <span class="detected-tool" data-agent="workbuddy" tabindex="0" role="img" aria-label="WorkBuddy" aria-describedby="workbuddy-detected" hidden><img src="${agentIcon('workbuddy')}" alt=""><span id="workbuddy-detected" class="detected-tooltip" role="tooltip"><strong>WorkBuddy</strong><span>Detected on this device</span></span></span>
+        ${Object.entries(DISPLAY_AGENTS).map(([agent,{name,product}]) => `<span class="detected-tool" data-agent="${agent}" tabindex="0" role="img" aria-label="${name}" aria-describedby="${agent}-detected" hidden><img${agent === 'codex' ? ' class="codex-mark"' : ''} src="${agentIcon(product)}" alt=""><span id="${agent}-detected" class="detected-tooltip" role="tooltip"><strong>${name}</strong><span>Detected on this device</span></span></span>`).join('')}
       </div></div>
       <div class="usage-period" role="group" aria-label="Usage period"><button type="button" tabindex="0" data-days="1" aria-pressed="false">24 hours</button><button type="button" tabindex="0" data-days="30" aria-pressed="true">30 days</button></div></div>
     <p id="usage-message" role="status">Loading usage…</p>
@@ -561,8 +559,12 @@ export function initUsage(request:(action:string, params?:Record<string,unknown>
     setStatus(status:Status) {
       for (const tool of tools) {
         const key = `${tool.dataset.agent}_available` as keyof NonNullable<Status['telemetry']>;
-        const available = tool.dataset.agent === 'hermes' ? status.hooks?.hermes?.available : status.telemetry?.[key];
-        tool.hidden = !!status.desktop_update?.status_cached || available !== true;
+        const agent = tool.dataset.agent as DisplayAgent;
+        const available = ['codex','claude','workbuddy'].includes(agent) ? status.telemetry?.[key] : status.hooks?.[agent]?.available;
+        const presence = status.agent_presence?.[agent];
+        tool.hidden = !!status.desktop_update?.status_cached || (presence ? presence === 'absent' : available !== true);
+        setIconPresence(tool.querySelector('img')!,presence);
+        tool.querySelector('.detected-tooltip span')!.textContent = presenceMessage(presence);
       }
       node('tools').hidden = tools.every(tool => tool.hidden);
       const enabled = status.enrolled && !status.disabled && !status.desktop_removal;

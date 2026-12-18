@@ -3,7 +3,9 @@
 import copy
 import json
 import os
+import plistlib
 import shutil
+import sys
 from pathlib import Path
 
 import tomlkit
@@ -76,6 +78,140 @@ def detect(home=None, directories=BINARY_DIRECTORIES, config=None):
             path = base / agent
             found = path.is_file() and os.access(path, os.X_OK)
         result[agent + "_available"] = found
+    return result
+
+
+CODEX_BUNDLE_IDENTIFIER = "com.openai.codex"
+# The Codex app bundles its CLI here; it is not on PATH.
+CODEX_BUNDLED_CLI = "Contents/Resources/codex-cli/bin/codex"
+
+
+def codex_bundle(bundle):
+    """Whether an installed macOS app bundle is Codex, whatever its name.
+
+    The old ChatGPT app (com.openai.chat) shares the ChatGPT.app name, so
+    the name alone is not evidence.
+    """
+    cli = bundle / CODEX_BUNDLED_CLI
+    if cli.is_file() and os.access(cli, os.X_OK):
+        return True
+    try:
+        info = bundle / "Contents/Info.plist"
+        if info.stat().st_size > 1 << 20:
+            return False
+        with info.open("rb") as handle:
+            identifier = plistlib.load(handle).get("CFBundleIdentifier")
+    except Exception:
+        # Any other app's damaged Info.plist (for example, malformed XML
+        # raises ExpatError) must not break the status that reports presence.
+        return False
+    identifier = identifier.lower() if isinstance(identifier, str) else ""
+    # Release channels append a suffix, such as com.openai.codex.beta.
+    if identifier != CODEX_BUNDLE_IDENTIFIER and not identifier.startswith(CODEX_BUNDLE_IDENTIFIER + "."):
+        return False
+    return any(path.is_file() and os.access(path, os.X_OK) for path in (bundle / "Contents/MacOS").glob("*"))
+
+
+def presence(config=None, directories=BINARY_DIRECTORIES, application_directories=("/Applications", "~/Applications")):
+    """Display evidence separately from the directory-based setup detection.
+
+    A missing launcher does not prove uninstall: shell-specific installations
+    can be outside these paths. Report only that the app was not found.
+    """
+    home = Path.home()
+    result = {}
+    for agent in (*hooks.AGENTS, "gemini", "cowork"):
+        if agent == "gemini":
+            roots = [Path(os.environ.get("GEMINI_CLI_HOME") or home) / ".gemini/tmp"]
+        elif agent == "cowork":
+            roots = [home / "Library/Application Support/Claude/local-agent-mode-sessions"]
+            if sys.platform == "win32":
+                local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData/Local")
+                roots = [Path(os.environ.get(variable) or home / fallback) / "Claude/local-agent-mode-sessions"
+                         for variable, fallback in (("APPDATA", "AppData/Roaming"), ("LOCALAPPDATA", "AppData/Local"))]
+                # The Microsoft Store Claude app keeps its data outside AppData\Roaming.
+                roots += list(local.glob("Claude-Data/claude_*/local-agent-mode-sessions"))
+        else:
+            roots = [hooks.agent_home(agent, config), *hooks.profile_homes(agent, config)]
+        if agent == "workbuddy":
+            roots += list(config_roots(home))
+        elif agent == "codex":
+            roots += [path.parent for path in hooks.codex_paths(config)]
+        elif agent == "opencode":
+            # OpenCode can keep its session database without a config directory.
+            data = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
+            database = Path(os.environ.get("OPENCODE_DB") or data / "opencode/opencode.db")
+            if database.is_absolute() and database.is_file():
+                roots.append(database.parent)
+        elif agent == "antigravity":
+            roots = [root for root in roots if (root / "hooks.json").is_file()]
+            roots += [home / ".gemini" / name for name in ("antigravity", "antigravity-cli", "antigravity-ide")]
+        editors = []
+        if agent == "copilot":
+            for folder, command, bundle, program in (
+                (".vscode", "code", "Visual Studio Code.app", "Microsoft VS Code"),
+                (".vscode-insiders", "code-insiders", "Visual Studio Code - Insiders.app", "Microsoft VS Code Insiders"),
+            ):
+                extensions = list((home / folder / "extensions").glob("github.copilot-chat-*"))
+                roots += extensions
+                if any((path / "package.json").is_file() for path in extensions):
+                    editors.append((command, bundle, program))
+        names = {"cowork": (), "kiro": ("kiro", "kiro-cli"), "cursor": ("cursor", "cursor-agent"),
+                 "antigravity": ("agy", "antigravity")}.get(agent, (agent,))
+        names += tuple(command for command, _, _ in editors)
+        found = any(shutil.which(name) for name in names)
+        bases = [home / directory[2:] if directory.startswith("~/") else Path(directory)
+                 for directory in directories]
+        if agent == "opencode":
+            bases.append(home / ".opencode/bin")
+        elif agent == "grok":
+            # Grok Build's installers place grok in $GROK_HOME/bin.
+            bases += [root / "bin" for root in roots]
+        if sys.platform == "win32":
+            local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData/Local")
+            bases += [Path(os.environ.get("APPDATA") or home / "AppData/Roaming") / "npm",
+                      local / "Microsoft/WinGet/Links"]
+            bases += [local / "Programs" / program / "bin" for _, _, program in editors]
+            if agent in ("cursor", "antigravity"):
+                bases.append(local / {"cursor": "cursor-agent", "antigravity": "agy/bin"}[agent])
+        suffixes = (".exe", ".cmd", ".bat", "") if sys.platform == "win32" else ("",)
+        found = found or any((path := base / (name + suffix)).is_file() and os.access(path, os.X_OK)
+                             for base in bases for name in names for suffix in suffixes)
+        if sys.platform == "darwin":
+            bundles = {"codex": ("Codex.app",), "workbuddy": ("WorkBuddy.app", "WorkBuddy AI.app"),
+                       "kiro": ("Kiro.app", "Kiro CLI.app"), "cursor": ("Cursor.app",),
+                       "antigravity": ("Antigravity.app",), "cowork": ("Claude.app",)}.get(agent, ())
+            bundles += tuple(bundle for _, bundle, _ in editors)
+            app_bases = [home / directory[2:] if directory.startswith("~/") else Path(directory)
+                         for directory in application_directories]
+            found = found or any(path.is_file() and os.access(path, os.X_OK)
+                                 for base in app_bases for name in bundles
+                                 for path in (base / name / "Contents/MacOS").glob("*"))
+            if agent == "codex":
+                # OpenAI renames the Codex app (it now ships as ChatGPT.app),
+                # so any bundle name counts when its contents identify Codex.
+                found = found or any(codex_bundle(bundle) for base in app_bases for bundle in base.glob("*.app"))
+        elif sys.platform == "win32":
+            local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData/Local")
+            if agent in ("workbuddy", "kiro", "cursor", "antigravity"):
+                products = ("WorkBuddy", "WorkBuddy AI", "WorkBuddyAI") if agent == "workbuddy" else (agent.capitalize(),)
+                found = found or any((local / "Programs" / name / (name + ".exe")).is_file() for name in products)
+            # Microsoft Store apps are not on PATH. Windows keeps an alias
+            # folder for each package family installed for this user.
+            store = local / "Microsoft/WindowsApps"
+            claude_app = (store / "Claude_pzs8sxrjxfjjc").is_dir()
+            if agent == "codex":
+                found = found or (store / "OpenAI.Codex_2p2nqsd0c76g0").is_dir()
+            elif agent == "cowork":
+                found = found or claude_app
+            elif agent == "claude":
+                # The Claude app runs its own copy of Claude Code. Its data
+                # folder outlives the app, so the app must also be installed.
+                found = found or claude_app and any(
+                    path.is_file() for path in local.glob("Claude-Data/claude_*/claude-code/*/*/claude.exe"))
+        elif sys.platform.startswith("linux") and agent == "kiro":
+            found = found or Path("/opt/kiro/kiro").is_file()
+        result[agent] = "installed" if found else "data_only" if any(root.is_dir() for root in roots) else "absent"
     return result
 
 

@@ -276,6 +276,14 @@ export function productLabel(product: string | undefined) {
       return "Hermes Agent";
     case "workbuddy":
       return "WorkBuddy";
+    case "kiro":
+      return "Kiro";
+    case "kiro-cli":
+      return "Kiro CLI";
+    case "grok-build":
+      return "Grok Build";
+    case "grok-bot":
+      return "Grok Bot";
     case "aider":
       return "Aider";
     case undefined:

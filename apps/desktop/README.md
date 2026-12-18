@@ -184,6 +184,13 @@ menu also has **About OpenAIDR**. The dialog works without enrollment or a
 running sensor. It opens the configured email app without attaching device data.
 See the [light](docs/about-light.png) and [dark](docs/about-dark.png) browser
 renders. Native Windows and Linux window rendering is not shown in these images.
+
+The Usage header shows the agents detected on this device, including OpenCode,
+Antigravity, Gemini CLI and Claude Cowork. A dimmed icon means local data remains
+but OpenAIDR could not find the app. Hover over an icon or focus it to check.
+Offline or removed tools may still have calls in the selected period. The chart
+uses those records independently of current detection.
+
 The main view shows estimated API-equivalent cost, token totals, and app,
 model, and reasoning-effort breakdowns for the last 24 hours or 30 local calendar days.
 Daily totals and Today follow the device's timezone, including daylight-saving
@@ -1764,7 +1771,9 @@ checks without a deny evaluation, are inaccessible. Review rows are removed with
 their retained checks. Rolling back the desktop or server leaves feedback stored;
 the additive migration can remain in place.
 
-**Agent setup** lists all eight supported agents, including WorkBuddy. It shows installation state,
+**Agent setup** lists nine agents, including WorkBuddy and Grok Build. The sensor
+reads Kiro sessions without installing hooks, so Kiro appears only in detection
+and inventory views. Agent setup shows installation state,
 supported check boundaries, the actual configuration path (including recorded
 custom profiles), and the latest backend check within the selected period.
 **Enable guardrails** and **Reinstall guardrails** use the existing explicit CLI
@@ -1790,6 +1799,12 @@ new WorkBuddy session after setup or removal. Deploy migration
 sensor. Before reverting to an older sensor, disable WorkBuddy guardrails or run
 `openaidr hook uninstall --agent workbuddy` with the updated sensor. Leave the
 additive database constraint in place to preserve retained WorkBuddy checks.
+
+Grok Build supports tool checks and captures prompts, results and sessions.
+Use **Guardrails > Grok Build** or `openaidr hook install --agent grok`.
+The hook file is `~/.grok/hooks/openaidr.json` or `$GROK_HOME/hooks/openaidr.json`
+for a custom home. Upgrade the backend and apply `0163_grok_build_hooks.sql`
+before rolling out Grok Build support.
 
 The fixed `guardrails.configure` action accepts only a supported agent and a
 boolean, and `guardrails.configuration` accepts only a supported agent. Neither

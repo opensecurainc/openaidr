@@ -882,6 +882,38 @@
         "tests/test_telemetry_dashboard.py",
         "tests/test_telemetry_sensor.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "9522fc0db208a00d96b8e85a558e6d9a753c0f60",
+      "source_base_commit": "5d49ec3220006ae12346a33e437e2afc786b25b4",
+      "target_base_commit": "76326a252cd7ee95d25491ef19ed7da052b9aa37",
+      "paths": [
+        "apps/dashboard/src/lib/api.ts",
+        "apps/dashboard/tests/evidence.spec.ts",
+        "apps/desktop/README.md",
+        "apps/desktop/e2e/native-flows.ts",
+        "apps/desktop/src-tauri/src/main.rs",
+        "apps/desktop/src/agent-presence.ts",
+        "apps/desktop/src/guardrails.ts",
+        "apps/desktop/src/main.ts",
+        "apps/desktop/src/posture.ts",
+        "apps/desktop/src/style.css",
+        "apps/desktop/src/usage.ts",
+        "apps/desktop/tests/enrollment.spec.ts",
+        "packages/ui/agent-icons/README.md",
+        "packages/ui/agent-icons/claude.png",
+        "packages/ui/agent-icons/grok-build.png",
+        "packages/ui/agent-icons/index.js",
+        "packages/ui/agent-icons/kiro.svg",
+        "packages/ui/agent-icons/ollama.LICENSE",
+        "packages/ui/agent-icons/ollama.png",
+        "scripts/test-agent-icons.mjs",
+        "src/openaidr/sensor/bridge.py",
+        "src/openaidr/sensor/integrations.py",
+        "tests/test_telemetry_e2e.py",
+        "tests/test_telemetry_sensor.py"
+      ]
     }
   ]
 }

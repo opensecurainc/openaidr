@@ -1766,6 +1766,276 @@ def offline(*_):
     raise OSError("offline")
 
 
+@pytest.mark.parametrize("agent", (*hooks.AGENTS, "gemini"))
+def test_usage_agent_presence_distinguishes_leftover_data_from_an_executable(tmp_path, monkeypatch, agent):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(integrations.sys, "platform", "test")
+    monkeypatch.setattr(integrations.shutil, "which", lambda _: None)
+    monkeypatch.setattr(hooks, "codex_paths", lambda config=None: {})
+    for variable, _, _ in hooks.HOMES.values():
+        if variable:
+            monkeypatch.delenv(variable, raising=False)
+    monkeypatch.delenv("GEMINI_CLI_HOME", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    directories = ("~/.local/bin",)
+    assert integrations.presence(directories=directories)[agent] == "absent"
+    relative = {"antigravity": ".gemini/antigravity", "gemini": ".gemini/tmp"}.get(agent)
+    root = tmp_path / (relative or hooks.HOMES[agent][1])
+    root.mkdir(parents=True)
+    (root / "logs").mkdir()
+    assert integrations.presence(directories=directories)[agent] == "data_only"
+    binary = tmp_path / ".local/bin" / {"kiro": "kiro-cli", "cursor": "cursor-agent", "antigravity": "agy"}.get(agent, agent)
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o644)
+    assert integrations.presence(directories=directories)[agent] == "data_only"
+    binary.chmod(0o755)
+    assert integrations.presence(directories=directories)[agent] == "installed"
+    binary.unlink()
+    monkeypatch.setattr(integrations.shutil, "which", lambda name: "/custom/bin/" + name)
+    assert integrations.presence(directories=directories)[agent] == "installed"
+    monkeypatch.setattr(integrations.shutil, "which", lambda _: None)
+    assert integrations.presence(directories=directories)[agent] == "data_only"
+
+
+@pytest.mark.parametrize("bundle, agent", [("WorkBuddy.app", "workbuddy"), ("WorkBuddy AI.app", "workbuddy"),
+                                          ("Cursor.app", "cursor"), ("Antigravity.app", "antigravity"),
+                                          ("Claude.app", "cowork")])
+def test_usage_agent_presence_tracks_bundle_removal(tmp_path, monkeypatch, bundle, agent):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(integrations.sys, "platform", "darwin")
+    monkeypatch.setattr(integrations.shutil, "which", lambda _: None)
+    monkeypatch.delenv("WORKBUDDY_CONFIG_DIR", raising=False)
+    relative = {"antigravity": ".gemini/antigravity", "cowork": "Library/Application Support/Claude/local-agent-mode-sessions"}.get(agent)
+    profile = tmp_path / (relative or hooks.HOMES[agent][1])
+    profile.mkdir(parents=True)
+    app = tmp_path / "Applications" / bundle / "Contents/MacOS"
+    app.mkdir(parents=True)
+
+    def presence():
+        return integrations.presence(directories=(), application_directories=("~/Applications",))[agent]
+
+    assert presence() == "data_only"
+    executable = app / "WorkBuddy"
+    executable.write_text("#!/bin/sh\n")
+    executable.chmod(0o755)
+    assert presence() == "installed"
+    executable.unlink()
+    app.rmdir()
+    assert presence() == "data_only"
+    profile.rmdir()
+    assert presence() == "absent"
+
+
+@pytest.mark.parametrize("bundle, identifier, cli, expected", [
+    # Codex now ships as ChatGPT.app; the bundle id identifies it.
+    ("ChatGPT.app", "com.openai.codex", False, "installed"),
+    ("Codex.app", "com.openai.codex", False, "installed"),
+    ("Codex Beta.app", "com.openai.codex.beta", False, "installed"),
+    # A renamed bundle is still Codex when it carries the Codex CLI.
+    ("OpenAI.app", None, True, "installed"),
+    # The standalone ChatGPT app shares the name but is not Codex.
+    ("ChatGPT.app", "com.openai.chat", False, "data_only"),
+    ("ChatGPT.app", "com.openai.codexhelper", False, "data_only"),
+])
+def test_usage_codex_presence_identifies_the_app_by_contents_not_name(
+        tmp_path, monkeypatch, bundle, identifier, cli, expected):
+    import plistlib
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(integrations.sys, "platform", "darwin")
+    monkeypatch.setattr(integrations.shutil, "which", lambda _: None)
+    monkeypatch.setattr(hooks, "codex_paths", lambda config=None: {})
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    (tmp_path / ".codex/sessions").mkdir(parents=True)
+    # Other apps' damaged Info.plist files are skipped instead of failing status.
+    for other, body in (("Broken XML.app", b'<?xml version="1.0"?><plist><dict><key>CFBundle'),
+                        ("Broken binary.app", b"bplist00\x00\x01"),
+                        ("Array.app", plistlib.dumps(["com.openai.codex"]))):
+        (tmp_path / "Applications" / other / "Contents/MacOS").mkdir(parents=True)
+        (tmp_path / "Applications" / other / "Contents/Info.plist").write_bytes(body)
+    contents = tmp_path / "Applications" / bundle / "Contents"
+    (contents / "MacOS").mkdir(parents=True)
+    executable = contents / "MacOS" / bundle.removesuffix(".app")
+    executable.write_text("#!/bin/sh\n")
+    executable.chmod(0o755)
+    if identifier:
+        (contents / "Info.plist").write_bytes(
+            plistlib.dumps({"CFBundleIdentifier": identifier}, fmt=plistlib.FMT_BINARY))
+    if cli:
+        binary = tmp_path / "Applications" / bundle / integrations.CODEX_BUNDLED_CLI
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+
+    def presence():
+        return integrations.presence(directories=(), application_directories=("~/Applications",))["codex"]
+
+    assert presence() == expected
+    if expected == "installed":
+        # Removing the app's executables leaves only Codex's own data.
+        executable.unlink()
+        if cli:
+            binary.unlink()
+        assert presence() == "data_only"
+
+
+@pytest.mark.parametrize("relative, agent", [
+    ("Roaming/npm/claude.cmd", "claude"),
+    ("Roaming/npm/gemini.cmd", "gemini"),
+    ("Local/Microsoft/WinGet/Links/codex.exe", "codex"),
+    ("Local/Programs/WorkBuddy AI/WorkBuddy AI.exe", "workbuddy"),
+    ("Local/Programs/Kiro/Kiro.exe", "kiro"),
+    ("Local/Programs/Cursor/Cursor.exe", "cursor"),
+    ("Local/Programs/Antigravity/Antigravity.exe", "antigravity"),
+    ("Local/cursor-agent/cursor-agent.exe", "cursor"),
+    ("Local/agy/bin/agy.exe", "antigravity"),
+    ("Local/Programs/WorkBuddyAI/WorkBuddyAI.exe", "workbuddy"),
+    # Microsoft Store packages: the per-user alias folder of the package family.
+    ("Local/Microsoft/WindowsApps/OpenAI.Codex_2p2nqsd0c76g0/", "codex"),
+    ("Local/Microsoft/WindowsApps/Claude_pzs8sxrjxfjjc/", "cowork"),
+])
+def test_usage_agent_presence_checks_windows_install_locations(tmp_path, monkeypatch, relative, agent):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(integrations.sys, "platform", "win32")
+    monkeypatch.setattr(integrations.shutil, "which", lambda _: None)
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+    path = tmp_path / relative
+    if relative.endswith("/"):
+        path.mkdir(parents=True)
+    else:
+        path.parent.mkdir(parents=True)
+        path.write_text("")
+        path.chmod(0o755)
+    assert integrations.presence(directories=())[agent] == "installed"
+    path.rmdir() if relative.endswith("/") else path.unlink()
+    assert integrations.presence(directories=())[agent] != "installed"
+
+
+def test_usage_agent_presence_tracks_the_store_claude_app_on_windows(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(integrations.sys, "platform", "win32")
+    monkeypatch.setattr(integrations.shutil, "which", lambda _: None)
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+
+    def presence(agent):
+        return integrations.presence(directories=())[agent]
+
+    data = tmp_path / "Local/Claude-Data/claude_pzs8sxrjxfjjc"
+    (data / "local-agent-mode-sessions").mkdir(parents=True)
+    assert presence("cowork") == "data_only"
+    app = tmp_path / "Local/Microsoft/WindowsApps/Claude_pzs8sxrjxfjjc"
+    app.mkdir(parents=True)
+    assert presence("cowork") == "installed"
+    # The app alone does not mean it ever ran Claude Code.
+    assert presence("claude") == "absent"
+    binary = data / "claude-code/2.1.325/806e0a45e6f5/claude.exe"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("")
+    assert presence("claude") == "installed"
+    # Claude-Data outlives the app, so its copy of Claude Code alone is not enough.
+    app.rmdir()
+    assert presence("claude") == "absent"
+    assert presence("cowork") == "data_only"
+
+
+def test_usage_presence_recognizes_local_opencode_and_antigravity_data_without_launchers(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(integrations.sys, "platform", "test")
+    monkeypatch.setattr(integrations.shutil, "which", lambda _: None)
+    monkeypatch.delenv("OPENCODE_DB", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    presence = lambda: integrations.presence(directories=())
+    assert presence()["opencode"] == presence()["antigravity"] == "absent"
+    (tmp_path / ".gemini/antigravity-cli/brain").mkdir(parents=True)
+    data = tmp_path / ".local/share/opencode"
+    data.mkdir(parents=True)
+    (data / "opencode.db").touch()
+    assert presence()["opencode"] == presence()["antigravity"] == "data_only"
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "elsewhere"))
+    assert presence()["opencode"] == "absent"
+    monkeypatch.setenv("OPENCODE_DB", str(data / "opencode.db"))
+    assert presence()["opencode"] == "data_only"
+
+
+def test_agent_presence_checks_opencode_install_and_copilot_extension_host(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(integrations.sys, "platform", "test")
+    monkeypatch.setattr(integrations.shutil, "which", lambda _: None)
+    executable = tmp_path / ".opencode/bin/opencode"
+    executable.parent.mkdir(parents=True)
+    executable.write_text("#!/bin/sh\n")
+    executable.chmod(0o755)
+    assert integrations.presence(directories=())["opencode"] == "installed"
+    extension = tmp_path / ".vscode/extensions/github.copilot-chat-1.0"
+    extension.mkdir(parents=True)
+    (extension / "package.json").write_text('{}')
+    assert integrations.presence(directories=())["copilot"] == "data_only"
+    monkeypatch.setattr(integrations.shutil, "which", lambda name: "/custom/code" if name == "code" else None)
+    assert integrations.presence(directories=())["copilot"] == "installed"
+    monkeypatch.setattr(integrations.shutil, "which", lambda name: "/custom/code-insiders" if name == "code-insiders" else None)
+    assert integrations.presence(directories=())["copilot"] == "data_only"
+    monkeypatch.setattr(integrations.sys, "platform", "win32")
+    monkeypatch.setattr(integrations.shutil, "which", lambda _: None)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+    editor = tmp_path / "Local/Programs/Microsoft VS Code/bin/code.cmd"
+    editor.parent.mkdir(parents=True)
+    editor.write_text("")
+    editor.chmod(0o755)
+    assert integrations.presence(directories=())["copilot"] == "installed"
+    (extension / "package.json").unlink()
+    assert integrations.presence(directories=())["copilot"] == "data_only"
+    (tmp_path / ".gemini/config").mkdir(parents=True)
+    assert integrations.presence(directories=())["antigravity"] == "absent"
+    (tmp_path / ".gemini/config/hooks.json").write_text('{}')
+    assert integrations.presence(directories=())["antigravity"] == "data_only"
+
+
+def test_desktop_status_reports_agent_presence_independently_of_hook_setup(tmp_path, monkeypatch):
+    cfg = config(tmp_path)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(integrations.shutil, "which", lambda _: None)
+    presence = integrations.presence
+    monkeypatch.setattr(integrations, "presence", lambda config: presence(config, directories=(), application_directories=()))
+    monkeypatch.setenv("WORKBUDDY_CONFIG_DIR", str(tmp_path / "workbuddy-data"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+    (tmp_path / "workbuddy-data").mkdir()
+    monkeypatch.setattr(service, "manage", lambda *_: "stopped")
+    monkeypatch.setattr(hooks, "local_request", offline)
+    result = bridge.handle({"action": "status", "config_path": str(cfg.path)})
+    assert set(result["agent_presence"]) == {*hooks.AGENTS, "gemini", "cowork"}
+    assert result["agent_presence"]["workbuddy"] == "data_only"
+    assert result["telemetry"]["workbuddy_available"] is True
+    assert result["hooks"]["workbuddy"]["installed"] is False
+
+
+@pytest.mark.parametrize("platform", ["darwin", "win32", "linux"])
+def test_collector_agent_presence_keeps_gemini_and_cowork_separate_from_other_agents(tmp_path, monkeypatch, platform):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(integrations.sys, "platform", platform)
+    monkeypatch.setattr(integrations.shutil, "which", lambda name: "/custom/bin/claude" if name == "claude" else None)
+    gemini_home = tmp_path / "gemini-profile"
+    monkeypatch.setenv("GEMINI_CLI_HOME", str(gemini_home))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+    (gemini_home / ".gemini/antigravity").mkdir(parents=True)
+    claude_home = tmp_path / ("Roaming/Claude" if platform == "win32" else "Library/Application Support/Claude")
+    claude_home.mkdir(parents=True)
+
+    def presence():
+        return integrations.presence(directories=(), application_directories=())
+
+    assert presence()["gemini"] == "absent"
+    assert presence()["cowork"] == "absent"
+    (gemini_home / ".gemini/tmp").mkdir()
+    assert presence()["gemini"] == "data_only"
+    (claude_home / "local-agent-mode-sessions").mkdir()
+    assert presence()["cowork"] == "data_only"
+
+
 @pytest.mark.parametrize("runtime_error", [None, ValueError, OSError])
 def test_setup_converges_service_and_present_agents_and_reports_each_step(
     tmp_path, monkeypatch, runtime_error
@@ -2846,6 +3116,7 @@ def test_setup_installs_codex_hooks_for_a_detected_codex_and_honors_removal(
     )
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.delenv("WORKBUDDY_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     if custom_home:
         monkeypatch.setenv("CODEX_HOME", str(tmp_path / "custom Codex home"))
     else:
