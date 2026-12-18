@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import json
+from datetime import datetime
 from importlib.resources import files
 from types import SimpleNamespace
 
@@ -28,13 +29,15 @@ def configure(system, **changes):
     })
 
 
-def captured(system, scores=(80, 40), *, closed=True, device="sensor", change=None):
+def captured(system, scores=(80, 40), *, closed=True, device="sensor", history=False, change=None):
     native = new_id()
     events = [event(native) for _ in scores]
     if change:
         change(events[0])
     if closed:
         events.append(event(native, kind="session.end"))
+    for sequence, value in enumerate(events, 1) if history else ():
+        value["evidence"].update(origin="history", stream_id="h-" + native, sequence=sequence, part=0)
     sensor = system.sensors[device][0]
     system.db.ingest_batch(sensor, events)
     for value, score in zip(events, scores):
@@ -655,6 +658,88 @@ def test_risk_budget_prioritizes_peak_and_distinct_actions_over_busy_low_scores(
     assert state["selection"]["signals"]["risk_slots"] == 1
     assert state["selection"]["signals"]["high_risk_actions"] == 2
     assert aggregation.claim_job(system.db, "selected", worker_ready=True)
+
+
+def test_imported_history_never_starts_an_investigation_until_live_activity(system):
+    configure(system, selection_policy="risk_budget", sample_percent="0")
+    imported = captured(system, (99, 90), history=True)
+    state = finalize(system, imported)
+    assert (state["routing"]["status"], state["routing"]["reason"]) == ("below_threshold", "imported_history")
+    assert state["next_evaluation_at"] is None
+    live = captured(system, (90, 85))
+    state = finalize(system, live)
+    assert state["routing"]["reason"] == "session_risk"
+    assert state["selection"]["signals"]["population_sessions"] == 1
+    later = event(imported.native)
+    system.db.ingest_batch(imported.sensor, [later])
+    system.db.execute("UPDATE events SET risk=$2 WHERE id=$1", later["id"], Jsonb({"status": "scored", "score": 99}))
+    assert finalize(system, imported)["routing"]["reason"] == "urgent_risk"
+
+
+def test_analyst_request_investigates_an_unselected_imported_session(system):
+    configure(system, selection_policy="risk_budget", sample_percent="0")
+    imported = captured(system, (20,), history=True)
+    assert finalize(system, imported)["routing"]["reason"] == "imported_history"
+    path = f"sessions/{imported.id}/investigation-request"
+    summary = browser(system, "GET", f"sessions/{imported.id}/detection").json()["session"]
+    assert (summary["history_only"], summary["analyst_request"]) == (True, None)
+    assert browser(system, "POST", path, {}, user="owner").status_code == 403  # viewer role
+    assert browser(system, "POST", path, {"force": True}).status_code == 400
+    first = browser(system, "POST", path, {})
+    assert first.status_code == 202, first.text
+    assert first.json()["job_id"] is None
+    assert browser(system, "POST", path, {}).json() == first.json()
+    # The session summary shows the pending request to the dashboard.
+    summary = browser(system, "GET", f"sessions/{imported.id}/detection").json()["session"]
+    assert summary["analyst_request"]["job_id"] is None
+    assert datetime.fromisoformat(summary["analyst_request"]["requested_at"]) == datetime.fromisoformat(first.json()["requested_at"])
+    state = finalize(system, imported)
+    assert (state["routing"]["status"], state["routing"]["reason"]) == ("queued", "analyst_request")
+    job_id = state["routing"]["job_id"]
+    assert system.db.scalar("SELECT routing_reason FROM session_investigation_jobs WHERE id=$1", job_id) == "analyst_request"
+    assert str(system.db.scalar("SELECT job_id FROM analyst_investigation_requests WHERE session_id=$1", imported.id)) == str(job_id)
+    summary = browser(system, "GET", f"sessions/{imported.id}/detection").json()["session"]
+    assert str(summary["analyst_request"]["job_id"]) == str(job_id)
+    assert system.db.scalar(
+        "SELECT count(*) FROM audit_log WHERE action='session-detection.investigation-request' AND target_id=$1",
+        str(imported.id)) == 1
+    # Without a pending request, the next evaluation keeps the imported session unselected.
+    assert finalize(system, imported)["routing"]["reason"] == "imported_history"
+    assert aggregation.claim_job(system.db, "requested", worker_ready=True)
+    # A repeat after the job finishes returns it while the evidence is unchanged.
+    system.db.execute("UPDATE session_investigation_jobs SET state='completed',completed_at=clock_timestamp() WHERE id=$1", job_id)
+    repeat = browser(system, "POST", path, {})
+    assert repeat.status_code == 202 and str(repeat.json()["job_id"]) == str(job_id)
+    assert not system.db.scalar("SELECT count(*) FROM ordinary_session_input_dirty WHERE session_id=$1", imported.id)
+    assert system.db.scalar("SELECT count(*) FROM session_investigation_jobs WHERE session_id=$1", imported.id) == 1
+
+
+def test_an_analyst_can_retry_an_incomplete_investigation(system):
+    configure(system, selection_policy="risk_budget", sample_percent="0")
+    imported = captured(system, (20,), history=True)
+    path = f"sessions/{imported.id}/investigation-request"
+    assert browser(system, "POST", path, {}).status_code == 202
+    original = finalize(system, imported)["routing"]["job_id"]
+    system.db.execute("""UPDATE session_investigation_jobs SET state='inconclusive',completed_at=clock_timestamp()
+        WHERE id=$1""", original)
+    retry = browser(system, "POST", path, {})
+    assert retry.status_code == 202 and retry.json()["job_id"] is None
+    assert browser(system, "POST", path, {}).json() == retry.json()
+    queued = finalize(system, imported)["routing"]
+    assert queued["status"] == "queued" and queued["job_id"] != original
+    assert str(browser(system, "POST", path, {}).json()["job_id"]) == str(queued["job_id"])
+
+
+def test_analyst_request_runs_below_the_legacy_threshold(system):
+    configure(system, selection_policy="legacy")
+    low = captured(system, (20,))
+    assert finalize(system, low)["routing"]["reason"] == "threshold_not_exceeded"
+    assert browser(system, "GET", f"sessions/{low.id}/detection").json()["session"]["history_only"] is False
+    assert browser(system, "POST", f"sessions/{low.id}/investigation-request", {}).status_code == 202
+    state = finalize(system, low)
+    assert (state["routing"]["status"], state["routing"]["reason"]) == ("queued", "analyst_request")
+    claimed = aggregation.claim_job(system.db, "legacy", worker_ready=True)
+    assert claimed and str(claimed["job_id"]) == str(state["routing"]["job_id"])
 
 
 def test_urgent_active_session_bypasses_budget_and_reuses_same_evidence(system):

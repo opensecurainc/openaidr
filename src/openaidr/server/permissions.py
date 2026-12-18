@@ -112,6 +112,7 @@ ACCESS = (
     (("security_analyst",), "GET", r"agents(?:/[^/]+(?:/sessions)?)?|events(?:/[^/]+)?|findings(?:/[^/]+)?|sessions/[^/]+(?:/events|/evidence)?"),
     (("security_analyst",), "GET", r"telemetry/exports/[^/]+|ingestion/retained-records(?:/[^/]+(?:/download)?)?"),
     (("security_analyst",), "GET PUT", r"sessions/[^/]+/detection-owner|session-registrations/[^/]+/context-scope"),
+    (("security_analyst",), "POST", r"sessions/[^/]+/investigation-request"),
     (("security_analyst",), "PATCH", r"findings/[^/]+|detections/rules/[^/]+"),
     (("security_analyst",), "POST", r"findings/[^/]+/notes|response/actions|response/policy/rules"),
     (("security_analyst",), "POST", r"response/policy/rules/(?:generate|preview|drafts)"),

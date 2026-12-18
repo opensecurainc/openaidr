@@ -148,7 +148,7 @@ def _session(st, tenant_id, session_id, conn):
     return st.one(
         """SELECT s.id,s.agent_id,s.sensor_id,s.external_id,s.product,s.cwd,s.git_branch,
                   s.started_at,s.last_event_at,s.ended_at,s.events_total,s.tool_calls,s.commands,
-                  s.registration_id,
+                  s.registration_id,s.history_only,r.requested_at AS request_at,r.job_id AS request_job_id,
                   jsonb_build_object('product',s.product,'version',a.version) AS client,
                   jsonb_build_object('hostname',a.hostname,'os',a.os,'arch',a.arch,
                     'reported_user',a.username,'sensor_label',n.label,
@@ -156,6 +156,7 @@ def _session(st, tenant_id, session_id, conn):
            FROM agent_sessions s
            JOIN agents a ON a.id=s.agent_id AND a.tenant_id=s.tenant_id
            JOIN sensors n ON n.id=s.sensor_id AND n.tenant_id=s.tenant_id
+           LEFT JOIN analyst_investigation_requests r ON r.tenant_id=s.tenant_id AND r.session_id=s.id
            WHERE s.tenant_id=$1 AND s.id=$2""",
         tenant_id,
         session_id,
@@ -301,6 +302,9 @@ def session_status(st, tenant_id, session_id, limit=20, cursor=""):
     with _read(st) as conn:
         session = _session(st, tenant_id, session_id, conn)
         registration_id = session.pop("registration_id")
+        # An analyst's latest investigation request; job_id is null until queued.
+        requested_at, job_id = session.pop("request_at"), session.pop("request_job_id")
+        session["analyst_request"] = None if requested_at is None else {"requested_at": requested_at, "job_id": job_id}
         registration = _registration(st, tenant_id, registration_id, conn)
         projection, detection, config_version = _projection(
             st, tenant_id, registration_id, conn, session_id

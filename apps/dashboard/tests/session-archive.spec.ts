@@ -197,6 +197,7 @@ type Controls = {
   missingPinnedAttempt?: boolean;
   incidentEmpty?: boolean; incidentFailure?: boolean;
   decisionsGate?: Promise<void>; approvalsFailure?: boolean;
+  requestConflict?: boolean;
 };
 
 async function mockArchive(page: Page, data: Fixture, controls: Controls = {}) {
@@ -228,6 +229,12 @@ async function mockArchive(page: Page, data: Fixture, controls: Controls = {}) {
       actions_scored: 742, sessions_scored: 112, sessions_inspected: 2, sessions_with_alerts: 1,
       alerts: 1, sessions_eligible: 100, sessions_escalated: 1,
     } });
+    if (path === `sessions/${SESSION}/investigation-request`) {
+      expect(request.postDataJSON()).toEqual({});
+      if (controls.requestConflict) return route.fulfill({ status: 409, json: { error: { message: "session investigations are disabled for this tenant" } } });
+      data.summary.session.analyst_request ??= { requested_at: TIME, job_id: null };
+      return route.fulfill({ status: 202, json: { session_id: SESSION, ...data.summary.session.analyst_request } });
+    }
     if (path === `sessions/${SESSION}/detection`) {
       if (controls.summaryGate) await controls.summaryGate;
       if (controls.summaryFailure) return route.fulfill({ status: 503, json: { error: { code: "unavailable", message: "Archive temporarily unavailable" } } });
@@ -718,6 +725,57 @@ test("only Security Analysts can verify detection ownership and revoked sessions
   await page.reload();
   await expect(ownership).toContainText("Detection ownership was revoked");
   expect(trace.mutations).toEqual([`PUT sessions/${SESSION}/detection-owner`, `PUT sessions/${SESSION}/detection-owner`]);
+});
+
+test("Security Analysts request an investigation of an imported session after confirming", async ({ page }) => {
+  const data = fixture();
+  data.summary.registration = null;
+  data.summary.session.history_only = true;
+  const controls: Controls = { requestConflict: true };
+  const trace = await mockArchive(page, data, controls);
+  await page.goto(`/sessions/${SESSION}`);
+  const overview = page.getByRole("region", { name: /^Session overview/ });
+  await expect(overview.getByText("Historical", { exact: true })).toBeVisible();
+  await expect(overview).toContainText("Imported from agent history recorded before live capture.");
+  const request = overview.getByRole("button", { name: "Request investigation", exact: true });
+  await request.click();
+  const dialog = page.getByRole("dialog", { name: "Request an investigation?" });
+  await expect(dialog).toContainText("because it was imported from agent history");
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  expect(trace.mutations.filter((item) => item.includes("investigation-request"))).toEqual([]);
+
+  // A refused request keeps the dialog open with the server's reason.
+  await request.click();
+  await dialog.getByRole("button", { name: "Request investigation", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText("session investigations are disabled for this tenant");
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(overview.getByRole("alert")).toContainText("session investigations are disabled for this tenant");
+
+  controls.requestConflict = false;
+  await request.click();
+  await dialog.getByRole("button", { name: "Request investigation", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(overview.getByRole("status").filter({ hasText: "Investigation requested" })).toContainText("It is queued after the session settles.");
+  await expect(overview.getByRole("button", { name: "Investigation requested", exact: true })).toBeDisabled();
+  expect(trace.mutations.filter((item) => item.includes("investigation-request"))).toEqual([
+    `POST sessions/${SESSION}/investigation-request`, `POST sessions/${SESSION}/investigation-request`]);
+
+  // Refreshing shows the job once the worker queues it, and the request survives a reload.
+  data.summary.session.analyst_request = { requested_at: TIME, job_id: JOB };
+  await page.getByRole("button", { name: "Refresh session", exact: true }).click();
+  await expect(overview.getByRole("link", { name: "View requested investigation", exact: true })).toBeVisible();
+  if (process.env.OPENAIDR_HISTORICAL_SCREENSHOT) await overview.screenshot({ path: `${process.env.OPENAIDR_HISTORICAL_SCREENSHOT}-session.png` });
+  await page.reload();
+  await expect(overview.getByRole("link", { name: "View requested investigation", exact: true }))
+    .toHaveAttribute("href", new RegExp(`/sessions/${SESSION}\\?investigation=${JOB}`));
+  await expect(overview.getByRole("button", { name: "Request investigation", exact: true })).toBeEnabled();
+
+  // Managed sessions are investigated through their registration and offer no request.
+  data.summary.registration = fixture().summary.registration;
+  data.summary.session.history_only = false;
+  await page.reload();
+  await expect(overview.getByRole("button", { name: /Request investigation|Investigation requested/ })).toHaveCount(0);
+  await expect(overview.getByText("Historical", { exact: true })).toHaveCount(0);
 });
 
 test("retained snapshot and history citations preserve exact pages and escape untrusted text", async ({ page }) => {

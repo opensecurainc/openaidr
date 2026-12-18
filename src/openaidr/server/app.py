@@ -1093,6 +1093,14 @@ class Service:
             reply = response(result)
             reply.headers["Cache-Control"] = "no-store"
             return reply
+        if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "investigation-request" and method == "POST":
+            from .analyst_requests import request as request_investigation
+
+            require(data == {}, "an investigation request takes an empty object")
+            uuid_param(parts[1], "session id")
+            reply = response(request_investigation(st, tenant, parts[1], actor, customer=self.customer), 202)
+            reply.headers["Cache-Control"] = "no-store"
+            return reply
         if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "detection-owner" and method in ("GET", "PUT"):
             from . import detection_history
 

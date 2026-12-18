@@ -28,6 +28,7 @@ LIFECYCLE_MIGRATIONS = {
     174: '0174_history_import_admission.sql',
     175: '0175_history_limit_evidence_order.sql',
     176: '0176_history_detection.sql',
+    177: '0177_analyst_investigation_requests.sql',
     178: '0178_history_import_progress.sql',
     179: '0179_history_scoring.sql',
     180: '0180_history_scorer.sql',
@@ -155,6 +156,8 @@ def _apply(st, tenant, request_id, plan, conn=None, applied_at=None):
         st.execute('''UPDATE feedback_delivery SET status='deleting',payload=NULL,next_attempt_at=clock_timestamp()
             WHERE tenant_id=$1 AND feedback_id=ANY($2::uuid[]) AND status<>'deleted' ''', tenant, plan['cases'], conn=conn)
         st.execute('DELETE FROM risk_cases WHERE tenant_id=$1 AND id=ANY($2::uuid[])', tenant, plan['cases'], conn=conn)
+        st.execute('DELETE FROM analyst_investigation_requests WHERE tenant_id=$1 AND job_id=ANY($2::uuid[])',
+                   tenant, plan['investigations'], conn=conn)
         st.execute('DELETE FROM session_investigation_jobs WHERE tenant_id=$1 AND snapshot_id=ANY($2::uuid[])',
                    tenant, plan['snapshots'], conn=conn)
         # Keep snapshot headers/finalization pointers but erase their raw copy.

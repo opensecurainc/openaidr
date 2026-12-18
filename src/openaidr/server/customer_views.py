@@ -42,7 +42,7 @@ def investigation_report(value):
         schema_version status outcome verdict title conclusion summary confidence
         reason findings finding_ids timeline evidence action_outcomes authorization
         impact recommendations alternative_explanations limitations gaps coverage
-        source_coverage snapshot_id detector_config_version scope company_policies
+        source_coverage snapshot_id detector_config_version scope company_policies exercise_context
     """)
 
 
