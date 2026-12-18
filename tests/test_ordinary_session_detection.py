@@ -714,6 +714,27 @@ def test_analyst_request_investigates_an_unselected_imported_session(system):
     assert system.db.scalar("SELECT count(*) FROM session_investigation_jobs WHERE session_id=$1", imported.id) == 1
 
 
+def test_erased_snapshot_releases_a_pending_analyst_request(system):
+    configure(system, selection_policy="risk_budget", sample_percent="0")
+    imported = captured(system, (20,), history=True)
+    tid = system.tenant["id"]
+    path = f"sessions/{imported.id}/investigation-request"
+    first = browser(system, "POST", path, {})
+    assert first.status_code == 202 and first.json()["job_id"] is None
+    waiting = ordinary.finalize(system.db, tid, imported.id, scheduling_enabled=True, worker_ready=False)
+    assert waiting["routing"]["status"] == "waiting_worker"
+    system.db.execute("INSERT INTO lifecycle_tombstones(tenant_id,kind,object_key) VALUES($1,'snapshot',$2)",
+                      tid, waiting["snapshot_id"])
+    erased = finalize(system, imported)
+    assert erased["routing"]["status"] == "erased" and erased["next_evaluation_at"] is None
+    session = browser(system, "GET", f"sessions/{imported.id}/detection").json()["session"]
+    assert session["analyst_request"] is None
+    retry = browser(system, "POST", path, {})
+    assert retry.status_code == 202 and retry.json()["requested_at"] != first.json()["requested_at"]
+    queued = finalize(system, imported)
+    assert queued["routing"]["status"] == "queued" and queued["snapshot_id"] != waiting["snapshot_id"]
+
+
 def test_an_analyst_can_retry_an_incomplete_investigation(system):
     configure(system, selection_policy="risk_budget", sample_percent="0")
     imported = captured(system, (20,), history=True)

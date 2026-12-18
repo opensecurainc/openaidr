@@ -21,7 +21,7 @@ import { humanize, isUuid, sessionHref, storedCount, storedScore, type SessionSe
 import { useResource } from "@/lib/use-resource";
 import { EligibilityDecision } from "@/components/detection-eligibility";
 
-function Overview({ data, reload }: { data: SessionSummary; reload: () => void }) {
+function Overview({ data, reload }: { data: SessionSummary; reload: () => Promise<void> }) {
   const { dateTime } = useTimeZone();
   const { session, registration, projection, detection } = data;
   const stored = projection.available ? detection : null;
@@ -66,7 +66,7 @@ function Overview({ data, reload }: { data: SessionSummary; reload: () => void }
           {session.history_only && <p className="text-sm">Imported from agent history recorded before live capture. Imported sessions are not investigated automatically and their findings send no alerts.</p>}
           {data.eligibility && <p className="text-xs text-muted-foreground">{data.eligibility.history_available ? "Verified ownership permits recent user sessions as context." : "Recent user history is unavailable. Ordinary sessions can be investigated using their own evidence."}</p>}
           {stored?.routing?.job_id && <Link className="text-sm font-medium hover:underline" href={sessionHref(session.id, { investigation: stored.routing.job_id }, "investigation")}>View routed investigation</Link>}
-          {!registration && <SessionInvestigationRequest sessionId={session.id} request={session.analyst_request ?? null}
+          {!registration && <SessionInvestigationRequest key={session.id} sessionId={session.id} request={session.analyst_request ?? null}
             historyOnly={Boolean(session.history_only)} onRequested={reload} />}
         </section>
         <details><summary className="w-fit cursor-pointer py-2 text-sm font-medium">Assessment counts and session metadata</summary>
@@ -132,7 +132,7 @@ export function SessionDetail({ sessionId, selection }: { sessionId: string; sel
     {resource.error && <ErrorState message={`${resource.error}${data ? " Showing the last successful response." : ""}`} onRetry={resource.reload} />}
     {(!user || (!data && !resource.error)) && <LoadingState label="Loading session…" />}
     {data && <>
-      <Overview data={data} reload={() => void resource.reload()} />
+      <Overview data={data} reload={resource.reload} />
       {!data.registration && <SessionDetectionOwner sessionId={sessionId} />}
       <Coverage data={data} />
       {data.projection.snapshot_id && !data.projection.snapshot_current && <PageNotice title="Snapshot is stale">The retained snapshot does not cover all current session input. Opening it keeps that exact evidence version.</PageNotice>}

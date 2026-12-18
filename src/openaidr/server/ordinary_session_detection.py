@@ -306,6 +306,10 @@ def finalize(st, tenant_id, session_id, *, scheduling_enabled=False, worker_read
                         if requested:
                             analyst_requests.fulfilled(st, tenant_id, session_id, job["id"], conn)
                     else:
+                        if requested:
+                            st.execute("""DELETE FROM analyst_investigation_requests
+                                WHERE tenant_id=$1 AND session_id=$2 AND job_id IS NULL""",
+                                tenant_id, session_id, conn=conn)
                         routing.update(status="erased", reason="data_deleted")
                         next_at = None
                         state["next_evaluation_at"] = None

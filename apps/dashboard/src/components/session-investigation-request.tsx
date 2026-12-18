@@ -24,7 +24,7 @@ export function SessionInvestigationRequest({ sessionId, request, historyOnly, o
   sessionId: string;
   request: AnalystRequest | null;
   historyOnly: boolean;
-  onRequested: () => void;
+  onRequested: () => Promise<void>;
 }) {
   const { user } = useDashboard();
   const { dateTime } = useTimeZone();
@@ -45,9 +45,9 @@ export function SessionInvestigationRequest({ sessionId, request, historyOnly, o
     try {
       const value = await api<AnalystRequest>(`sessions/${sessionId}/investigation-request`, { method: "POST", body: "{}" });
       if (!validRequest(value)) throw new Error("The server did not confirm the investigation request.");
-      setResult(value);
+      setResult(value.requested_at === null ? value : null);
       setConfirm(false);
-      onRequested();
+      await onRequested();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to request an investigation.");
     } finally {

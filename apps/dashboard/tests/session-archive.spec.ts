@@ -760,6 +760,12 @@ test("Security Analysts request an investigation of an imported session after co
   expect(trace.mutations.filter((item) => item.includes("investigation-request"))).toEqual([
     `POST sessions/${SESSION}/investigation-request`, `POST sessions/${SESSION}/investigation-request`]);
 
+  // Erasure while waiting clears the pending request without a page reload.
+  data.summary.session.analyst_request = null;
+  await page.getByRole("button", { name: "Refresh session", exact: true }).click();
+  await expect(request).toBeEnabled({ timeout: 3000 });
+  await expect(overview.getByText("Investigation requested", { exact: true })).toHaveCount(0);
+
   // Refreshing shows the job once the worker queues it, and the request survives a reload.
   data.summary.session.analyst_request = { requested_at: TIME, job_id: JOB };
   await page.getByRole("button", { name: "Refresh session", exact: true }).click();
