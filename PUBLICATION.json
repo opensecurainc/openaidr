@@ -652,6 +652,24 @@
         "apps/dashboard/tests/supply-chain-trend.spec.ts",
         "docs/guide.md"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "2c7e823ddee39ba01b07ff2a403646f64b202e9c",
+      "source_base_commit": "b0c1513ff2cd1fdb0dc4689e94886a8b3a505f6a",
+      "target_base_commit": "f04f8771848f33e87453a2274bcc41bde53523ba",
+      "paths": [
+        "src/openaidr/core/skill_bundle.py",
+        "src/openaidr/server/app.py",
+        "src/openaidr/server/desktop_posture.py",
+        "src/openaidr/server/service_skill_scan.py",
+        "src/openaidr/server/service_skill_worker.py",
+        "src/openaidr/server/skill_llm.py",
+        "src/openaidr/server/skill_reports.py",
+        "src/openaidr/server/skill_scan_local.py",
+        "src/openaidr/server/skill_worker.py",
+        "tests/test_skill_reports.py"
+      ]
     }
   ]
 }

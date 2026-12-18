@@ -106,6 +106,5 @@ def run_once(client, profile, *, binary, mode="static", intel, package_transport
         result["error"] = "invalid_report"
     except Exception:
         result["error"] = "scanner_failed"
-    reply = client.post("/internal/v1/skill-scans/complete", json=result)
-    reply.raise_for_status()
+    skill_worker.submit_result(client, result)
     return True

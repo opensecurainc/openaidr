@@ -198,9 +198,19 @@ def attach(st, tenant, job, profile, *, customer=False):
 
 
 def completed(st, tenant, sha, lease, report, *, conn):
+    succeeded = bool(report and report["complete"] and report["mode"] == "llm")
+    if report and "ai_review_completed" in report:
+        # Execution completion and original-file coverage are independent. A
+        # worker flag alone cannot establish a delivered, settled service call.
+        succeeded = report["ai_review_completed"] and st.scalar("""SELECT EXISTS(
+            SELECT 1 FROM service_call_intents i JOIN service_credit_receipts r
+                ON r.tenant_id=i.tenant_id AND r.request_id=i.request_id AND r.origin=i.origin
+                AND r.api_tenant_id=i.api_tenant_id AND r.service=i.service
+            WHERE i.tenant_id=$1 AND i.scope_id=$2 AND i.service='skill_assessment'
+                AND i.outcome='completed' AND r.state IN ('settled','disabled'))""", tenant, lease, conn=conn)
     rows = st.many("""UPDATE skill_llm_jobs SET status=$4,report=$5,completed_at=now()
         WHERE tenant_id=$1 AND sha256=$2 AND lease_id=$3 AND status='running' RETURNING id""", tenant, sha, lease,
-               "complete" if report and report["complete"] and report["mode"] == "llm" else "failed",
+               "complete" if succeeded else "failed",
                Jsonb(report) if report else None, conn=conn)
     if rows and report and report["mode"] == "llm":
         report["llm_cache"] = True

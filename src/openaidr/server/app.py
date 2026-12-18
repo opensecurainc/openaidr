@@ -30,6 +30,7 @@ from openaidr.core.hook_protocol import PRODUCTS as HOOK_PRODUCTS
 from openaidr.core.enrollment import TOKEN, enrollment_origin, make_enrollment_link
 from openaidr.core.event import new_id
 from openaidr.core.protocol import default_sensor_config
+from openaidr.core.skill_bundle import MAX_WORKER_REQUEST_BYTES
 from openaidr.server import auth, knowledge, model_keys, store
 from .query_sources import query_source, request_source, source_job
 from .httpx import (
@@ -2491,7 +2492,7 @@ class Service:
                 from .skill_scanning import worker_request
 
                 require(request.method == "POST", "no such route", 404)
-                limit = 12 << 20 if path.endswith("/inference-bundle") else 6 << 20
+                limit = 12 << 20 if path.endswith("/inference-bundle") else MAX_WORKER_REQUEST_BYTES
                 result = worker_request(self.st, self.cfg, request.headers.get("authorization", ""), path.rsplit("/", 1)[1], body(request, limit), self.skill_content, customer=self.customer)
                 return JSONResponse(jsonable_encoder(result), headers={"Cache-Control": "no-store"})
             if PLATFORM_AVAILABLE:

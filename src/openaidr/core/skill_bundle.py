@@ -10,6 +10,7 @@ MAX_FILES = 256
 MAX_FILE_BYTES = 1 << 20
 MAX_BUNDLE_BYTES = 4 << 20
 MAX_MANIFEST_BYTES = 128 << 10
+MAX_WORKER_REQUEST_BYTES = 6 << 20
 SKIPS = {
     "privacy",
     "symlink",
