@@ -32,11 +32,22 @@ def availability(st, tenant_id, conn, settings=None, *, customer=False):
     reason = ("tenant_disabled" if not settings["enabled"] else "worker_unavailable" if not workers
               else "scheduling_disabled" if scheduling is False else "readiness_unknown" if scheduling is None
               else "worker_unavailable" if not ready else "ready")
-    return {
+    result = {
         "tenant_enabled": settings["enabled"], "scheduling_enabled": scheduling,
         "worker_ready": ready, "reason": reason,
         "checked_at": workers[0]["last_seen_at"] if workers else None,
     }
+    if customer and settings["enabled"] and st.scalar(
+        """SELECT g.job_protocol_version=4 OR EXISTS(SELECT 1 FROM session_investigation_jobs j
+             WHERE j.tenant_id=g.tenant_id AND j.protocol_version=4 AND j.state='queued')
+           FROM tenant_session_detection_settings g WHERE g.tenant_id=$1""", tenant_id, conn=conn,
+    ):
+        # Complete-job admission silently defers queued jobs that exceed credit limits.
+        # Unconverted tenants never use credit admission and may have no limits.
+        from .investigation_admission import credit_status
+
+        result["budget"] = credit_status(st, tenant_id, conn)
+    return result
 
 
 _SOURCE = """
@@ -52,7 +63,7 @@ SELECT s.id,s.started_at AS created_at,s.last_event_at,s.ended_at,s.product,
        CASE WHEN s.registration_id IS NULL THEN
          EXISTS(SELECT 1 FROM ordinary_session_input_dirty dirty WHERE dirty.tenant_id=s.tenant_id AND dirty.session_id=s.id)
          ELSE EXISTS(SELECT 1 FROM session_input_dirty dirty WHERE dirty.registration_id=s.registration_id) END AS dirty,
-       j.id AS job_id,j.state AS job_state
+       j.id AS job_id,j.state AS job_state,j.protocol_version AS job_protocol
 FROM agent_sessions s
 JOIN agents a ON a.tenant_id=s.tenant_id AND a.id=s.agent_id
 JOIN sensors sensor ON sensor.tenant_id=s.tenant_id AND sensor.id=s.sensor_id
@@ -68,7 +79,21 @@ WHERE s.tenant_id=$1
 """
 
 
-def _assessment(row, settings, now):
+class _Budget:
+    """Read complete-job credit status at most once, and only for a queued complete job."""
+
+    def __init__(self, st, tenant_id, conn):
+        self.st, self.tenant_id, self.conn, self.value = st, tenant_id, conn, None
+
+    def blocked(self):
+        if self.value is None:
+            from .investigation_admission import credit_status
+
+            self.value = credit_status(self.st, self.tenant_id, self.conn)
+        return self.value["status"] == "blocked"
+
+
+def _assessment(row, settings, now, budget=None):
     stored = row["stored"] or {}
     routing = stored.get("routing") or {}
     selection = stored.get("selection") or {}
@@ -89,6 +114,8 @@ def _assessment(row, settings, now):
         pass
     elif not row["evaluated_at"] or not routing:
         pass
+    elif row["job_state"] == "queued" and row["job_protocol"] == 4 and budget and budget.blocked():
+        status, reason = "selected", "credit_limited"
     elif row["job_state"] in ("queued", "running"):
         status, reason = "selected", row["job_state"]
     elif row["job_state"] in ("completed", "inconclusive") or selection.get("reviewed_evidence"):
@@ -123,7 +150,7 @@ def session(st, tenant_id, session_id, conn):
     settings = aggregation.get_settings(st, tenant_id, conn)
     now = st.scalar("SELECT now()", conn=conn)
     row = st.one(_SOURCE + " AND s.id=$2", tenant_id, session_id, conn=conn)
-    return _assessment(row, settings, now)
+    return _assessment(row, settings, now, _Budget(st, tenant_id, conn))
 
 
 def listing(st, tenant_id, range_name="30d", query="", limit=25, cursor="", *, customer=False):
@@ -140,6 +167,7 @@ def listing(st, tenant_id, range_name="30d", query="", limit=25, cursor="", *, c
             from .investigation_settings import read
         settings = read(st, tenant_id, conn)
         now = st.scalar("SELECT now()", conn=conn)
+        budget = _Budget(st, tenant_id, conn)
         # Search is literal and tenant scoped, including verified and reported identities.
         pattern = "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         result = _page(
@@ -153,6 +181,6 @@ def listing(st, tenant_id, range_name="30d", query="", limit=25, cursor="", *, c
         result["items"] = [{
             "id": row["id"], "started_at": row["created_at"], "last_event_at": row["last_event_at"],
             "product": row["product"], "hostname": row["hostname"], "reported_user": row["reported_user"],
-            "eligibility": _assessment(row, settings, now),
+            "eligibility": _assessment(row, settings, now, budget),
         } for row in result["items"]]
         return _json_safe(result)

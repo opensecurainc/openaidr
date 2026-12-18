@@ -29,6 +29,7 @@ const reasons: Record<string, string> = {
   legacy_session: "This managed session uses legacy assessment and is outside this investigation pipeline.",
   owner_unavailable: "This managed session needs a verified, active tenant owner.",
   queued: "Queued for investigation, subject to worker capacity and configured budgets.",
+  credit_limited: "This investigation is queued until enough credits are available.",
   running: "An investigation is running for the selected snapshot.",
   completed: "An investigation completed. Its report applies to the reviewed snapshot.",
   inconclusive: "The investigation was inconclusive. This does not clear the session.",

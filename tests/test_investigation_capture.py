@@ -9,7 +9,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from openaidr_api_client.client import Connection
-from openaidr.server import detection_selection, investigation_admission as admission
+from openaidr.server import detection_eligibility as eligibility, detection_selection, investigation_admission as admission
 from openaidr.server import investigation_evidence as evidence, investigation_recovery as recovery
 from openaidr.server import investigation_submissions as submissions, raw_retention
 from openaidr.server import session_aggregation as aggregation, session_investigator as inv
@@ -61,6 +61,48 @@ def claim(db, account):
     with db.transaction() as conn:
         detection_selection.record(db, tid, session, settings, 100, 5, "signal", conn)
         return admission.claim(db, job, connection, "test", expected_rate_version="test-rate", conn=conn)
+
+
+def test_only_queued_complete_jobs_report_a_credit_block(db, account):
+    tenant_id = account[0].tenant_id
+    settings = aggregation.get_settings(db, tenant_id)
+    now = db.scalar("SELECT clock_timestamp()")
+    row = dict(stored={"routing": {"status": "queued"}}, sensor_disabled=False, deleted_at=None,
+               registration_id=None, finalization_error=None, dirty=False, settings_version=settings["version"],
+               next_evaluation_at=None, evaluated_at=now, owner_id=None, job_id=new_id(), job_state="queued", job_protocol=4)
+
+    def reason(**changes):
+        with db.transaction() as conn:
+            budget = eligibility._Budget(db, tenant_id, conn)
+            return eligibility._assessment({**row, **changes}, settings, now, budget)["reason"]
+
+    assert reason() == "queued"
+    assert claim(db, account)
+    assert reason() == "credit_limited"
+    assert reason(job_state="running") == "running"
+    assert reason(job_protocol=3) == "queued"
+
+
+@pytest.mark.parametrize("large,base,seconds", [
+    (False, 120, 120), (True, 120, 3600), (False, 7200, 7200), (True, 7200, 7200),
+])
+def test_large_targets_get_time_without_raising_the_reservation(db, account, monkeypatch, large, base, seconds):
+    wire = submissions._contracts()
+    if large:
+        # Simulate many small batches with the real serializer and SQL size estimate.
+        monkeypatch.setattr(wire, "MAX_INPUT", 2)
+        monkeypatch.setattr(wire, "BATCH_BYTES", 1)
+    tenant_id = account[0].tenant_id
+    db.execute("UPDATE tenant_session_detection_settings SET max_runtime_seconds=$1 WHERE tenant_id=$2", base, tenant_id)
+    assert admission.credit_status(db, tenant_id)["status"] == "available"
+    start = db.scalar("SELECT clock_timestamp()")
+    work = claim(db, account)
+    assert start + timedelta(seconds=seconds) <= work["deadline_at"] <= db.scalar(
+        "SELECT clock_timestamp()") + timedelta(seconds=seconds)
+    assert db.scalar("SELECT reserved_credits_microcredits FROM session_investigation_attempts WHERE id=$1",
+                     work["attempt_id"]) == 2500000
+    assert admission.credit_status(db, tenant_id) == {
+        "status": "blocked", "reason": "weekly_credits", "available_at": None}
 
 
 @pytest.mark.parametrize("revoke", [False, True])
@@ -132,4 +174,6 @@ def test_admission_after_closed_submission_expires(db, account, monkeypatch, sen
     monkeypatch.setattr(raw_retention, "cutoff", lambda *args: cutoff)
     assert raw_retention.cleanup(db, connection.tenant_id) > 0
     assert not db.scalar("SELECT count(*) FROM session_investigation_submissions")
+    status = admission.credit_status(db, connection.tenant_id)
+    assert status["status"] == ("blocked" if sent else "available")
     assert bool(claim(db, account)) is (not sent)

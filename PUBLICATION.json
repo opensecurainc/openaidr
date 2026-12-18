@@ -1171,6 +1171,27 @@
         "src/openaidr/server/service_summaries.py",
         "tests/test_service_billing.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "f15b9b8eec4edd2a2ca5598b3e576ad5b0ea114f",
+      "source_base_commit": "4078e3801323387854c58869397966652a92ff6b",
+      "target_base_commit": "6721da59e132fb82dfe8dc9c8745ff146558ae40",
+      "paths": [
+        "apps/dashboard/src/components/detection-eligibility.tsx",
+        "apps/dashboard/src/components/detection-pipeline.tsx",
+        "apps/dashboard/src/components/detection-settings.tsx",
+        "apps/dashboard/tests/detection-pipeline.spec.ts",
+        "apps/dashboard/tests/investigation-settings.spec.ts",
+        "src/openaidr/server/customer_views.py",
+        "src/openaidr/server/dashboard_mcp_tools.py",
+        "src/openaidr/server/detection_eligibility.py",
+        "src/openaidr/server/detection_pipeline.py",
+        "src/openaidr/server/investigation_admission.py",
+        "src/openaidr/server/investigation_settings.py",
+        "tests/test_detection_eligibility.py",
+        "tests/test_session_aggregation.py"
+      ]
     }
   ]
 }

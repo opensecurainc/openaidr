@@ -185,9 +185,10 @@ def seed_queue(system, registration, snapshot):
 def test_settings_default_on_with_limits_and_keep_detector_identity_for_routing_only_changes(system):
     defaults = browser(system, "GET", "response/session-detection").json()
     assert defaults["enabled"] is True and defaults["selection_policy"] == "risk_budget"
-    assert defaults["max_concurrent"] == 1
+    assert not {"max_concurrent", "hourly_attempts"}.intersection(defaults)
     assert not {"model", "max_cost_usd_per_attempt", "hourly_cost_usd", "max_tokens_per_attempt", "hourly_tokens"}.intersection(defaults)
     retained = aggregation.get_settings(system.db, system.tenant["id"])
+    assert retained["max_concurrent"] == 1 and retained["hourly_attempts"] == 10
     assert retained["max_cost_usd_per_attempt"] == "2" and retained["hourly_cost_usd"] == "10"
     assert all(retained[key] is not None for key in aggregation.SETTINGS)
     assert browser(system, "PUT", "response/session-detection", {"enabled": True}).status_code == 200
@@ -235,7 +236,9 @@ def test_administration_switch_preserves_limits_and_stops_admission(system):
     value = captured(system, (99,))
     assert finalize(system, value)["routing"]["status"] == "disabled"
     on = browser(system, "PUT", path, {"enabled": True, "version": off["version"]}, user="it").json()
-    assert on["enabled"] and on["max_concurrent"] == 1
+    assert on["enabled"] and not {"max_concurrent", "hourly_attempts"}.intersection(on)
+    retained_on = aggregation.get_settings(system.db, system.tenant["id"])
+    assert all(retained_on[key] == retained_settings[key] for key in aggregation.SETTINGS if key != "enabled")
     # Once evidence grace has elapsed, default settings admit urgent activity.
     system.db.execute("UPDATE agent_sessions SET last_event_at=now()-interval '5 minutes',ended_at=now()-interval '5 minutes' WHERE id=$1", value.id)
     state = finalize(system, value)

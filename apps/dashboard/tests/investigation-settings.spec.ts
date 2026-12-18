@@ -106,7 +106,7 @@ test("investigation settings preserve limits, save the budget policy, and restri
   expect(writes[0]).not.toHaveProperty("sample_percent");
   expect(writes[0]).toMatchObject({ selection_policy: "risk_budget", history_days: 14, investigation_percent: "1",
     enabled: true });
-  for (const key of ["model", "max_tokens_per_attempt", "max_cost_usd_per_attempt", "hourly_cost_usd", "hourly_tokens", "max_credits_per_attempt", "hourly_credits"]) expect(writes[0]).not.toHaveProperty(key);
+  for (const key of ["model", "max_tokens_per_attempt", "max_cost_usd_per_attempt", "hourly_cost_usd", "hourly_tokens", "max_credits_per_attempt", "hourly_credits", "max_concurrent", "hourly_attempts"]) expect(writes[0]).not.toHaveProperty(key);
   await expect(settings.getByText("Customer credit limits", { exact: true })).toHaveCount(0);
   expect(stored.max_cost_usd_per_attempt).toBe("10");
   await expect(settings.getByRole("spinbutton", { name: "Recent history window (days)" })).toHaveValue("14");
@@ -116,6 +116,10 @@ test("investigation settings preserve limits, save the budget policy, and restri
   await expect(settings.getByRole("alert")).toContainText("invalid investigation percentages");
   await expect(settings.getByRole("status")).toHaveCount(0);
   await settings.getByText("Runtime and evidence limits", { exact: true }).click();
+  await expect(settings.getByLabel("Base runtime per attempt (seconds)")).toBeVisible();
+  await expect(settings.getByText("Large evidence snapshots receive more time, up to one hour. The credit ceiling stays unchanged. Upload retries do not extend the deadline.")).toBeVisible();
+  await expect(settings.getByRole("spinbutton", { name: "Maximum concurrent investigations" })).toHaveCount(0);
+  await expect(settings.getByRole("spinbutton", { name: "Maximum attempts per hour" })).toHaveCount(0);
   for (const viewport of [{ width: 1440, height: 1080 }, { width: 390, height: 640 }]) {
     await page.setViewportSize(viewport);
     const selects = settings.locator("select:visible");
@@ -137,7 +141,7 @@ test("credit limits receive a supported server contract without rounding amounts
     investigation_percent: "1", history_days: 7, action_risk_threshold: 70, urgent_risk_threshold: 95,
     session_high_risk_actions: 2, user_high_risk_actions: 3, risk_threshold: "120", idle_seconds: 60,
     delivery_grace_seconds: 30, gap_wait_seconds: 90, max_runtime_seconds: 120,
-    max_attempts: 2, max_concurrent: 3, hourly_attempts: 10, retry_delay_seconds: 60, gap_policy: "investigate",
+    max_attempts: 2, retry_delay_seconds: 60, gap_policy: "investigate",
   };
   await page.route("**/api/v1/**", async (route) => {
     const path = new URL(route.request().url()).pathname.replace("/api/v1/", "");

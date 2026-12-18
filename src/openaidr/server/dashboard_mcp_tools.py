@@ -225,7 +225,7 @@ TOOLS = (
          {"offset": OFFSET, "limit": LIMIT}, page_fields=("rules",)),
     Tool("get_detection_settings", "Read scheduling and selection configuration without changing it.",
          "detections:read", "response/session-detection", "/detections",
-         _fields("version detector_config_version updated_at enabled selection_policy history_days action_risk_threshold urgent_risk_threshold session_high_risk_actions user_high_risk_actions investigation_percent sample_percent idle_seconds delivery_grace_seconds risk_threshold gap_policy gap_wait_seconds max_concurrent hourly_attempts")),
+         _fields("version detector_config_version updated_at enabled selection_policy history_days action_risk_threshold urgent_risk_threshold session_high_risk_actions user_high_risk_actions investigation_percent sample_percent idle_seconds delivery_grace_seconds risk_threshold gap_policy gap_wait_seconds")),
     Tool("list_knowledge", "List company knowledge document and source metadata without document content.",
          "knowledge:read", "knowledge/library", "/company-knowledge",
          _fields("enabled revision updated_at retrieval_mode", sources=[SOURCE], documents=[_fields("id kind title")]),

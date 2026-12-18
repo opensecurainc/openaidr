@@ -9,8 +9,9 @@ from .httpx import APIError, require
 
 
 PROVIDER_FIELDS = frozenset(("model", "max_tokens_per_attempt", "max_cost_usd_per_attempt", "hourly_tokens", "hourly_cost_usd"))
+RETIRED_FIELDS = frozenset(("max_concurrent", "hourly_attempts"))
 CREDITS = ("max_credits_per_attempt", "hourly_credits", "weekly_credits")
-FIELDS = tuple(key for key in aggregation.SETTINGS if key not in PROVIDER_FIELDS) + CREDITS
+FIELDS = tuple(key for key in aggregation.SETTINGS if key not in PROVIDER_FIELDS | RETIRED_FIELDS) + CREDITS
 DETECTOR_FIELDS = ("max_runtime_seconds", "history_days", *CREDITS)
 
 
@@ -33,7 +34,8 @@ def save(st, tenant_id, payload, actor, *, expected_version=None, conn=None):
     an installed SDK, a model name, a credit balance, or an old job's contents.
     """
     investigation_submissions._contracts()
-    aggregation._body(payload, FIELDS, ("enabled",))
+    # Accept fields from older dashboards without changing their retained values.
+    aggregation._body(payload, (*FIELDS, *RETIRED_FIELDS), ("enabled",))
     require(type(payload["enabled"]) is bool, "enabled must be a boolean")
     with nullcontext(conn) if conn is not None else st.transaction() as conn:
         st.execute("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", "session-detection-settings:" + tenant_id, conn=conn)
