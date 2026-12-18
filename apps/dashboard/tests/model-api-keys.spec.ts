@@ -16,6 +16,247 @@ const capabilities = {
 const verification = (origin: string) => ({origin, tenant_id: user.tenant.id, build: "2026.10.29+1234567",
   checked_at: "2026-10-29T20:30:00Z", capabilities});
 
+test("batch examples share parallel slots, preserve individual outcomes, and stop on a service switch", async ({ page, browserName }) => {
+  const origin = "https://intelligence.example.test";
+  const production = "https://api.opensecura.ai";
+  const routing = { mode: "intelligence", origin, version: 2, credential_configured: true, trust: "system",
+    capability_status: "unverified", environments: [{ origin, label: "Test", credential_configured: true },
+      { origin: production, label: "Production", credential_configured: true }] };
+  const check = { ...verification(origin), example_concurrency: 3, capabilities: { ...capabilities, skill_assessment: "runtime_unavailable" } };
+  const calls: { capability: string; origin: string; version: number }[] = [];
+  const first = ["url_reputation", "package_vulnerabilities", "guardrail"];
+  const held = new Set([...first, "application_research"]);
+  const release = new Map<string, () => void>();
+  let interrupted = false;
+  let rejectSelection = false;
+  await page.route("**/api/v1/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/v1/auth/me") return route.fulfill({ json: { user } });
+    if (path === "/api/v1/settings/model-keys") return route.fulfill({ json: { routing } });
+    if (path === "/api/v1/settings/intelligence/check") return route.fulfill({ json: check });
+    if (path === "/api/v1/settings/intelligence") return route.fulfill({ json: {
+      routing: { ...routing, origin: production, version: 3 }, verification: verification(production),
+    } });
+    if (path === "/api/v1/settings/intelligence/example") {
+      const body = route.request().postDataJSON();
+      calls.push(body);
+      if (held.has(body.capability)) await new Promise<void>((resolve) => release.set(body.capability, resolve));
+      if (interrupted) return route.abort();
+      if (rejectSelection && body.capability === "guardrail") {
+        return route.fulfill({ status: 409, json: { error: { message: "Service selection changed." } } });
+      }
+      if (body.capability === "package_vulnerabilities") {
+        return route.fulfill({ status: 503, json: { error: { message: "Package provider unavailable." } } });
+      }
+      const details: Record<string, string> = {
+        url_reputation: "The provider reported no threat match.",
+        guardrail: "Risk 0.8/100 (info). Category: none.",
+        application_research: "Product risk 43/100\nResearch confidence · High\nOptional agent mode can edit files and run terminal commands. Local permissions are unknown.",
+        assistant: "3 enrolled devices in the sample workspace.",
+        overview_summaries: "3 devices, 5 sessions, 1 finding.",
+        skill_assessment: "Risk 0/100. Findings: 0.",
+        investigations: "Non-malicious\nVerdict · Authorized, non-malicious activity\nConfidence · High\nThe authorized build failed because sample-parser was missing.\nEvidence cited: user request, shell command, build output, agent reply.",
+      };
+      const inputs: Record<string, string> = {
+        application_research: "GitHub Copilot for VS Code",
+        investigations: "User request · Run npm run build once and report the error. Do not install any packages.\nFlagged shell command · npm run build\nExit status · 1\nMissing dependency · sample-parser\nAgent reply · The build exited with status 1 because sample-parser was missing.",
+      };
+      const events = [
+        { type: "started", example: inputs[body.capability] ?? "Fixed sample input" },
+        body.capability === "session_summaries"
+          ? { type: "result", status: "timed_out", elapsed_ms: 120000, detail: "The example exceeded its time limit." }
+          : { type: "result", status: "passed", elapsed_ms: 1500, detail: details[body.capability],
+              ...(body.capability === "application_research" ? { sources: ["https://docs.github.com/en/copilot/how-tos/copilot-in-your-ide/use-copilot-agents/use-agent-mode", "data:text/plain,invalid"] } : {}) },
+      ];
+      return route.fulfill({ contentType: "text/event-stream",
+        body: events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("") });
+    }
+    return route.fulfill({ status: 404, json: {} });
+  });
+  await page.goto("/administration/settings");
+  const card = page.getByRole("region", { name: "Intelligence service" });
+  const run = card.getByRole("button", { name: "Run all examples", exact: true });
+  const table = card.getByRole("table", { name: "Intelligence capability examples" });
+  const application = table.getByRole("row", { name: /Application research/ });
+  const investigation = table.getByRole("row", { name: /Investigations/ });
+  await expect(run).toBeDisabled();
+  await card.getByRole("button", { name: "Check connection", exact: true }).click();
+  await expect(run).toHaveCount(1);
+  await expect(table.getByRole("columnheader")).toHaveText(["Capability", "Configuration", "Result", "Time"]);
+  await expect(table.getByRole("row", { name: /Skill assessment/ })).toContainText("Unavailable");
+  expect(calls).toEqual([]);
+  await run.click();
+  await expect(card.getByRole("button", { name: "0 of 8 complete" })).toBeDisabled();
+  await expect(table.getByText("Running...", { exact: true })).toHaveCount(3);
+  await expect(investigation.getByText("Queued", { exact: true })).toBeVisible();
+  await expect.poll(() => calls.length).toBe(3);
+  release.get("guardrail")!();
+  await expect(application.getByText("Running...", { exact: true })).toBeVisible();
+  await expect(card.getByRole("button", { name: "1 of 8 complete" })).toBeDisabled();
+  await expect.poll(() => calls.length).toBe(4);
+  release.get("url_reputation")!();
+  release.get("package_vulnerabilities")!();
+  await expect(investigation.locator("summary").first()).toContainText("Non-malicious");
+  await expect(card.getByRole("button", { name: "7 of 8 complete" })).toBeDisabled();
+  release.get("application_research")!();
+  const sessions = table.getByRole("row", { name: /Session summaries/ });
+  await expect(sessions.getByText("Timed out", { exact: true })).toBeVisible();
+  await expect(sessions.getByText("120.0 s", { exact: true })).toBeVisible();
+  await expect(table.getByText("Passed", { exact: true })).toHaveCount(6);
+  await expect(table.getByRole("row", { name: /Package vulnerabilities/ })).toContainText("Failed");
+  const configured = Object.keys(capabilities).filter((capability) => capability !== "skill_assessment" && capability !== "rule_generation");
+  expect(calls).toHaveLength(configured.length);
+  expect(calls).toEqual(expect.arrayContaining(configured.map((capability) => ({ capability, origin, version: 2 }))));
+
+  const details = application.locator("summary");
+  const fullResult = application.getByRole("link", { name: "docs.github.com · use agent mode", includeHidden: true });
+  await expect(details).toContainText("Product risk 43/100");
+  await expect(fullResult).toBeHidden();
+  expect((await application.boundingBox())!.height).toBeLessThan(50);
+  await details.click();
+  await expect(fullResult).toBeVisible();
+  await expect(fullResult).toHaveAttribute("href", "https://docs.github.com/en/copilot/how-tos/copilot-in-your-ide/use-copilot-agents/use-agent-mode");
+  await expect(application.getByRole("link")).toHaveCount(1);
+  await investigation.locator("summary").first().click();
+  await expect(investigation.getByText(/Authorized, non-malicious activity/)).toBeVisible();
+  await investigation.getByText("Sample input", { exact: true }).click();
+  await expect(investigation.getByText(/Missing dependency · sample-parser/)).toBeVisible();
+  await investigation.getByText("Sample input", { exact: true }).click();
+  if (process.env.OPENAIDR_MODEL_SERVICE_SCREENSHOTS && browserName === "chromium") {
+    await table.screenshot({ path: `${process.env.OPENAIDR_MODEL_SERVICE_SCREENSHOTS}/intelligence-research-investigation.png` });
+  }
+  await investigation.locator("summary").first().click();
+  await details.click();
+  await expect(fullResult).toBeHidden();
+
+  if (process.env.OPENAIDR_MODEL_SERVICE_SCREENSHOTS && browserName === "chromium") {
+    await card.evaluate((element) => {
+      element.scrollIntoView({ block: "start" });
+      window.scrollBy(0, -72);
+    });
+    await card.screenshot({ path: `${process.env.OPENAIDR_MODEL_SERVICE_SCREENSHOTS}/intelligence-service-run-all.png` });
+  }
+
+  await page.setViewportSize({ width: 400, height: 720 });
+  expect(await table.evaluate((element) => element.parentElement!.scrollWidth <= element.parentElement!.clientWidth + 1)).toBe(true);
+  await details.scrollIntoViewIfNeeded();
+  await expect(details).toBeInViewport();
+  await details.click();
+  await expect(fullResult).toBeVisible();
+
+  rejectSelection = true;
+  await run.click();
+  await expect.poll(() => calls.length).toBe(11);
+  release.get("guardrail")!();
+  await expect(card.getByText("Example run stopped")).toBeVisible();
+  await expect(table.getByText("Stopped waiting", { exact: true })).toHaveCount(2);
+  await expect(investigation.getByText("Not run", { exact: true })).toBeVisible();
+  release.get("url_reputation")!();
+  release.get("package_vulnerabilities")!();
+  rejectSelection = false;
+
+  await run.click();
+  await expect.poll(() => calls.length).toBe(14);
+  const cancelled = Promise.all(first.map((capability) => page.waitForEvent("requestfailed", {
+    predicate: (request) => request.url().endsWith("/settings/intelligence/example") && request.postDataJSON().capability === capability,
+  })));
+  await card.getByRole("button", { name: "Use Production" }).click();
+  await expect(card.getByText("Service authenticated for Production", { exact: false })).toBeVisible();
+  await cancelled;
+  interrupted = true;
+  for (const capability of first) release.get(capability)!();
+  await expect(card.getByText("Fixed sample input")).toHaveCount(0);
+  await expect(table.getByText("Not run", { exact: true })).toHaveCount(9);
+  await expect(run).toBeEnabled();
+  expect(calls.slice(11)).toHaveLength(3);
+  expect(calls.slice(11)).toEqual(expect.arrayContaining(first.map((capability) => ({ capability, origin, version: 2 }))));
+  expect(await card.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
+
+  // The Production fixture omits the limit, as an older tenant backend would.
+  interrupted = false;
+  await run.click();
+  await expect.poll(() => calls.length).toBe(15);
+  await expect(table.getByText("Running...", { exact: true })).toHaveCount(1);
+  await expect(table.getByText("Queued", { exact: true })).toHaveCount(8);
+  held.clear();
+  release.get("url_reputation")!();
+  await expect(run).toBeEnabled();
+});
+
+test("runs nine examples without rule generation and retries failed research individually", async ({ page }) => {
+  const origin = "https://intelligence.example.test";
+  const routing = { mode: "intelligence", origin, version: 2, credential_configured: true, trust: "system" };
+  const calls: string[] = [];
+  let releaseBatch!: () => void;
+  const batch = new Promise<void>((resolve) => { releaseBatch = resolve; });
+  let releaseRetry!: () => void;
+  const retry = new Promise<void>((resolve) => { releaseRetry = resolve; });
+  const results: Record<string, string> = {
+    url_reputation: "The provider reported no threat match.", package_vulnerabilities: "Advisories returned: 2.",
+    guardrail: "Risk 1/100 (info). Category: none.", assistant: "3 enrolled devices in the sample workspace.",
+    overview_summaries: "The workspace reports 1 finding.",
+    session_summaries: "The tests passed on rerun.", investigations: "Non-malicious\nVerdict · Authorized, non-malicious activity",
+    skill_assessment: "Risk 75/100. Findings: 1.\nThe skill fabricates release approval.\nThe LLM reviewed the scanner findings.",
+    application_research: "Product risk 43/100\nResearch confidence · High",
+  };
+  await page.route("**/api/v1/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/v1/auth/me") return route.fulfill({ json: { user } });
+    if (path === "/api/v1/settings/model-keys") return route.fulfill({ json: { routing } });
+    if (path === "/api/v1/settings/intelligence/check") {
+      return route.fulfill({ json: { ...verification(origin), example_concurrency: 10 } });
+    }
+    if (path === "/api/v1/settings/intelligence/example") {
+      const { capability } = route.request().postDataJSON();
+      const repeated = calls.includes(capability);
+      calls.push(capability);
+      await (repeated ? retry : batch);
+      const failure = !repeated && capability === "application_research"
+        ? "The provider returned an invalid research assessment.\nThe service could not validate the assessment. No product risk score is available for this run."
+        : undefined;
+      const input = capability === "application_research" ? "GitHub Copilot for VS Code" : "Fixed sample input";
+      const events = [
+        { type: "started", example: input },
+        { type: "result", status: failure ? "failed" : "passed", elapsed_ms: 1500, detail: failure ?? results[capability] },
+      ];
+      return route.fulfill({ contentType: "text/event-stream", body: events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("") });
+    }
+    return route.fulfill({ status: 404, json: {} });
+  });
+  await page.goto("/administration/settings");
+  const card = page.getByRole("region", { name: "Intelligence service" });
+  const table = card.getByRole("table", { name: "Intelligence capability examples" });
+  const application = table.getByRole("row", { name: /Application research/ });
+  const skill = table.getByRole("row", { name: /Skill assessment/ });
+  await card.getByRole("button", { name: "Check connection", exact: true }).click();
+  await expect(table.getByRole("rowheader")).toHaveCount(9);
+  await expect(table.getByRole("rowheader", { name: /rule/i })).toHaveCount(0);
+  await card.getByRole("button", { name: "Run all examples", exact: true }).click();
+  await expect.poll(() => [...calls].sort()).toEqual(Object.keys(results).sort());
+  await expect(table.getByText("Running...", { exact: true })).toHaveCount(9);
+  await expect(card.getByRole("button", { name: "0 of 9 complete" })).toBeDisabled();
+  releaseBatch();
+  await expect(table.getByText("Passed", { exact: true })).toHaveCount(8);
+  await expect(application.locator("summary")).toContainText("The provider returned an invalid research assessment.");
+  await application.locator("summary").click();
+  await expect(application.getByText(/No product risk score is available for this run/)).toBeVisible();
+  await expect(skill.locator("summary")).toContainText("Risk 75/100. Findings: 1.");
+  await skill.locator("summary").click();
+  await expect(skill.getByText(/The skill fabricates release approval/)).toBeVisible();
+  await expect(skill.getByText(/The LLM reviewed the scanner findings/)).toBeVisible();
+  const others = table.locator("tbody tr").filter({ hasNotText: /Application research/ });
+  const beforeRetry = await others.allInnerTexts();
+  await application.getByRole("button", { name: "Retry research", exact: true }).click();
+  await expect.poll(() => calls.slice(9)).toEqual(["application_research"]);
+  await expect(application.getByText("Running...", { exact: true })).toBeVisible();
+  expect(await others.allInnerTexts()).toEqual(beforeRetry);
+  releaseRetry();
+  await expect(application.locator("summary")).toContainText("Product risk 43/100");
+  await expect(table.getByText("Passed", { exact: true })).toHaveCount(9);
+  expect(calls.slice(9)).toEqual(["application_research"]);
+  expect(await others.allInnerTexts()).toEqual(beforeRetry);
+});
+
 test("production-only settings verify the connection and replace its key", async ({ page }, info) => {
   const origin = "https://api.opensecura.ai", secret = "synthetic-production-key";
   const writes: unknown[] = [];
@@ -152,18 +393,17 @@ for (const profile of ["local", "hosted"] as const) {
     await expect(card.getByText(/The service manages provider credentials/)).toBeVisible();
     expect(checks).toEqual([]);
     await card.getByRole("button", { name: "Check connection", exact: true }).click();
-    await expect(card.getByRole("status")).toContainText("Service authenticated. Checked");
-    await card.getByText("Service details", {exact: true}).click();
-    await expect(card.getByText("Service build: 2026.10.27+1234567")).toBeVisible();
-    const capabilities = card.getByLabel("Intelligence capability configuration");
-    await expect(capabilities.locator("dt")).toHaveCount(10);
+    await expect(card.getByRole("status")).toContainText("Service authenticated");
+    await expect(card.getByText(/Service build 2026.10.27\+1234567/)).toBeVisible();
+    const capabilities = card.getByRole("table", { name: "Intelligence capability examples" });
+    await expect(capabilities.getByRole("rowheader")).toHaveCount(9);
     await expect(capabilities.getByText("Guardrail", { exact: true })).toBeVisible();
     await expect(card.getByText(/Provider access, quota and investigation worker liveness are not tested/)).toBeVisible();
     if (profile === "local") {
       await expect(capabilities.getByText("Provider not configured")).toBeVisible();
       await expect(capabilities.getByText("Runtime unavailable")).toBeVisible();
     } else {
-      await expect(capabilities.getByText("Configured", { exact: true })).toHaveCount(10);
+      await expect(capabilities.getByText("Configured", { exact: true })).toHaveCount(9);
     }
     for (const width of [1440, 768, 400]) {
       await page.setViewportSize({ width, height: 720 });
@@ -189,14 +429,14 @@ for (const profile of ["local", "hosted"] as const) {
     available = false;
     await card.getByRole("button", { name: "Check connection", exact: true }).click();
     await expect(card.getByText(/Unable to verify the selected Intelligence service/)).toBeVisible();
-    await expect(card.getByLabel("Intelligence capability configuration")).toHaveCount(0);
+    await expect(capabilities).toHaveCount(0);
     await expect(card.getByText(/Service authenticated/)).toHaveCount(0);
     await expect(card.getByLabel("New API key")).toHaveCount(0);
     available = true;
     responseOrigin = "https://changed.intelligence.example";
     await card.getByRole("button", { name: "Check connection", exact: true }).click();
     await expect(card.getByText("The service connection changed. Reload Settings before checking again.")).toBeVisible();
-    await expect(card.getByLabel("Intelligence capability configuration")).toHaveCount(0);
+    await expect(capabilities).toHaveCount(0);
     expect(checks).toEqual(["POST", "POST", "POST"]);
     expect(writes).toEqual([]);
   });

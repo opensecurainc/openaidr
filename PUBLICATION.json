@@ -578,6 +578,23 @@
         "tests/test_inline_context.py",
         "tests/test_store.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "fede8e2277a7c827d91754ad82d140ea2bd18f72",
+      "source_base_commit": "1c809fe765d86bc092e5d7e77efcc09504cc423f",
+      "target_base_commit": "494ed0c9b773641b2635c8314357c5321eca7e44",
+      "paths": [
+        "apps/dashboard/README.md",
+        "apps/dashboard/src/components/model-api-keys.tsx",
+        "apps/dashboard/tests/model-api-keys.spec.ts",
+        "src/openaidr/server/app.py",
+        "src/openaidr/server/intelligence.py",
+        "src/openaidr/server/intelligence_examples.py",
+        "src/openaidr/server/model_keys.py",
+        "src/openaidr/server/permissions.py",
+        "tests/test_intelligence_examples.py"
+      ]
     }
   ]
 }

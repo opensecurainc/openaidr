@@ -12,7 +12,7 @@ from openaidr_api_client.client import Connection, SyncIntelligenceClient, Unava
 from openaidr_api_client.contracts.capabilities import Capabilities
 from .store import now, new_id
 from . import free_tier
-from .intelligence import ORIGINS, cipher, connection_for_origin, selected_connection, selection, switchable
+from .intelligence import EXAMPLE_CONCURRENCY, ORIGINS, cipher, connection_for_origin, selected_connection, selection, switchable
 from psycopg.types.json import Jsonb
 
 
@@ -52,7 +52,8 @@ def verify_capabilities(tenant, connection, *, previous=None):
     finally:
         if client is not None:
             client.close()
-    return {**result.model_dump(), "origin": connection.origin, "checked_at": now()}
+    return {**result.model_dump(), "origin": connection.origin, "checked_at": now(),
+            "example_concurrency": EXAMPLE_CONCURRENCY}
 
 
 def guardrail_credential(st, tenant, cfg, *, conn=None):

@@ -98,7 +98,7 @@ ACCESS = (
     (("it_admin",), "GET", r"sensors(?:/health|/enrollment-tokens|/[^/]+(?:/metrics|/commands)?)?|telemetry/exports"),
     (("it_admin",), "GET PUT", r"settings/(?:model-keys|telemetry-retention|slack|summary-reports|session-detection|feedback)"),
     (("it_admin",), "POST", r"settings/feedback/withdraw"),
-    (("it_admin",), "POST", r"settings/intelligence/check"),
+    (("it_admin",), "POST", r"settings/intelligence/(?:check|example)"),
     (("it_admin",), "PUT", r"settings/intelligence(?:/key)?"),
     (("it_admin",), "POST", r"settings/summary-reports/(?:preview|send)"),
     (("it_admin",), "POST", r"settings/slack/test"),

@@ -1159,6 +1159,10 @@ class Service:
         if path == "settings/intelligence/check" and method == "POST":
             return JSONResponse(jsonable_encoder(model_keys.check_capabilities(tenant, data, self.cfg, st)),
                                 headers={"Cache-Control": "no-store"})
+        if path == "settings/intelligence/example" and method == "POST":
+            from . import intelligence_examples
+
+            return intelligence_examples.run(st, tenant, self.cfg, data)
         if path == "settings/tenant" and method == "PATCH":
             require(set(data) == {"name"}, "provide name only")
             require(isinstance(data["name"], str), "name must be text")
@@ -3144,7 +3148,7 @@ def create_app(cfg, st, *, customer=False):
             else 64 << 10 if gateway_paths.fullmatch(request.url.path)
             or request.url.path in ("/ingest/v1/guardrail-checks", "/ingest/v1/hook-checks")
             or request.url.path.startswith("/ingest/v1/session-registrations/") and request.url.path.endswith("/delivery")
-            else 4 << 10 if guarded else 8 << 20
+            else 4 << 10 if guarded or request.url.path == "/api/v1/settings/intelligence/example" else 8 << 20
         )
         try:
             async for chunk in request.stream():

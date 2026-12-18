@@ -12,6 +12,7 @@ from openaidr_api_client.contracts.errors import APIError
 
 
 ORIGINS = ("https://api.opensecura.ai",)
+EXAMPLE_CONCURRENCY = 10
 
 
 def switchable(cfg, connection):
