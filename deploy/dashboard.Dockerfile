@@ -1,4 +1,4 @@
-FROM node:22-bookworm-slim AS builder
+FROM node:22-trixie-slim AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends python3 tzdata && rm -rf /var/lib/apt/lists/*
 RUN corepack enable && corepack prepare pnpm@9.15.9 --activate
 WORKDIR /app
@@ -18,7 +18,7 @@ COPY src/openaidr/core/gateway-plugins.json src/openaidr/core/gateway-plugins.js
 ARG OPENAIDR_BUILD_COMMIT
 ARG OPENAIDR_COMMIT_TIMESTAMP
 RUN pnpm --filter openaidr-dashboard build
-FROM node:22-bookworm-slim
+FROM node:22-trixie-slim
 WORKDIR /app
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 HOSTNAME=0.0.0.0 PORT=3000
 COPY --from=builder --chown=node:node /app/apps/dashboard/.next/standalone ./
