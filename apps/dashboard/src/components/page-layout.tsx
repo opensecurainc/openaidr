@@ -73,7 +73,7 @@ export function EmptyState({
   action?: ReactNode;
 }) {
   return (
-    <div className="flex min-h-32 flex-col items-center justify-center px-4 py-6 text-center">
+    <div data-slot="empty-state" className="flex min-h-32 flex-col items-center justify-center px-4 py-6 text-center">
       <Icon aria-hidden="true" className="mb-2 size-5 text-muted-foreground" />
       <p className="text-sm font-semibold">{title}</p>
       <p className="mt-1 max-w-lg text-sm text-muted-foreground">
@@ -197,6 +197,7 @@ export function TableLayout({
 }: {
   children: ReactNode;
   footer?: ReactNode;
+  /** Cap the height so a long list scrolls inside its section; pair with a sticky header. */
   capped?: boolean;
   label?: string;
 }) {

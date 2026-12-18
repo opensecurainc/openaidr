@@ -1,5 +1,6 @@
 "use client";
 
+import { SECURITY_CASES_PATH } from "@/lib/navigation";
 import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import {
@@ -1230,10 +1231,10 @@ export function ApplicationReview() {
                         onSave={(level, reason) => saveRisk(selectedApp, level, reason)}
                       />
                     )}
-                    {(canAccessPage(user, "/user-risk") || (selectedApp.riskLevel === "high" && canAccessPage(user, "/guardrail/configuration"))) && (
+                    {(canAccessPage(user, SECURITY_CASES_PATH) || (selectedApp.riskLevel === "high" && canAccessPage(user, "/guardrail/configuration"))) && (
                       <nav aria-label="Related links" className="flex flex-wrap gap-x-4 gap-y-1 border-t px-4 py-3 text-sm">
                         <span className="text-muted-foreground">Related:</span>
-                        {canAccessPage(user, "/user-risk") && <a className="text-primary hover:underline" href={"/user-risk"}>View security cases</a>}
+                        {canAccessPage(user, SECURITY_CASES_PATH) && <a className="text-primary hover:underline" href={SECURITY_CASES_PATH}>View security cases</a>}
                         {selectedApp.riskLevel === "high" && canAccessPage(user, "/guardrail/configuration") && <a className="text-primary hover:underline" href="/guardrail/configuration">Open Guardrail settings</a>}
                       </nav>
                     )}

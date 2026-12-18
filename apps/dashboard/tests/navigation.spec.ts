@@ -1,22 +1,24 @@
-import { test, expect, type Page } from "@playwright/test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { test, expect, type Page, type Credentials } from "./demo-fixture";
+import type { Locator } from "@playwright/test";
 
-const credentials = JSON.parse(
-  readFileSync(
-    process.env.OPENAIDR_DEMO_CREDENTIALS || resolve("../../.demo/login.json"),
-    "utf8",
-  ),
-);
+test.beforeEach(async ({ context }) => {
+  await context.addInitScript(() => {
+    document.addEventListener("DOMContentLoaded", () => {
+      const style = document.createElement("style");
+      style.textContent = "*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}";
+      document.head.appendChild(style);
+    }, { once: true });
+  });
+});
+
 const pages = [
   ["Overview", "Overview", "/"],
-  ["Detection and Response", "Risky Sessions/Users", "/user-risk"],
+  ["Detection and Response", "Security Cases", "/security-cases"],
   ["AI Asset Management", "AI Apps", "/ai-inventory"],
   ["AI Asset Management", "AI Supply Chain", "/ai-supply-chain"],
   ["AI Asset Management", "AI Skills", "/ai-skills"],
-  ["Detection and Response", "Detection Queue", "/detections"],
+  ["Gateways", "Gateway Overview", "/gateways/overview", "Overview"],
   ["Detection and Response", "Evidence Search", "/evidence"],
-  ["Detection and Response", "Detection Rules", "/detection-rules"],
   ["Real-time Guardrail", "Live Guardrail", "/guardrail/live"],
   ["Real-time Guardrail", "Guardrail Configuration", "/guardrail/configuration"],
   ["Real-time Guardrail", "Guardrail History", "/guardrail/history"],
@@ -32,7 +34,7 @@ const pages = [
   ["Administration", "Settings", "/administration/settings"],
 ] as const;
 
-async function signIn(page: Page) {
+async function signIn(page: Page, credentials: Credentials) {
   await page.goto("/login");
   await page.getByLabel("Email address").fill(credentials.email);
   await page.getByLabel("Password", { exact: true }).fill(credentials.password);
@@ -52,10 +54,11 @@ async function noPageOverflow(page: Page) {
 
 test("all requested categories and pages share navigation, headings, and Geist", async ({
   page,
+  credentials,
 }, info) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  await signIn(page);
+  await signIn(page, credentials);
   // The header names the build so a screenshot identifies what it shows.
   await expect(page.locator("header [data-slot=build-info]")).toHaveText(
     /^OpenAIDR \d{4}\.\d{1,2}\.\d{1,2}\+[0-9a-f]{7,40} · Built .+$/,
@@ -76,7 +79,7 @@ test("all requested categories and pages share navigation, headings, and Geist",
     }),
   ).toHaveCount(0);
   for (const [group, title, path, navTitle = title] of pages) {
-    const link = nav.getByRole("link", { name: navTitle, exact: true });
+    const link = nav.getByRole("link", { name: navTitle, exact: true }).and(nav.locator(`a[href="${path}"]`));
     await expect(link).toHaveAttribute("href", path);
     await link.click();
     await expect(page).toHaveURL((url) => url.pathname === path);
@@ -90,6 +93,15 @@ test("all requested categories and pages share navigation, headings, and Geist",
     await expect(
       page.getByRole("alert").filter({ hasText: "Unable to load data" }),
     ).toHaveCount(0);
+    if (path === "/security-cases") {
+      const queues = page.getByRole("group", { name: "Case queues" });
+      await expect(queues.getByRole("button")).toHaveCount(4);
+      await expect(queues.getByRole("button", { name: /^Needs your decision/ })).toHaveAttribute("aria-pressed", "true");
+      await expect(page.getByText("Unsupported backend", { exact: true })).toHaveCount(0);
+      await queues.getByRole("button", { name: /^Investigating/ }).click();
+      await expect(queues.getByRole("button", { name: /^Investigating/ })).toHaveAttribute("aria-pressed", "true");
+      await expect(page.locator("main").getByRole("alert")).toHaveCount(0);
+    }
     expect(
       await page
         .locator("main")
@@ -125,33 +137,45 @@ test("all requested categories and pages share navigation, headings, and Geist",
     path: info.outputPath("settings-desktop.png"),
     fullPage: true,
   });
-  await page.goto("/devices");
-  await expect(page).toHaveURL(/\/administration\/app$/);
-  await page.goto("/telemetry");
-  await expect(page).toHaveURL(/\/evidence$/);
-  await expect(
-    page.getByRole("button", { name: /^View export / }).first(),
-  ).toBeVisible();
-  await page.screenshot({
-    path: info.outputPath("evidence-desktop.png"),
-    fullPage: true,
-  });
+  // Open legacy bookmarks in fresh tabs, without aborting this tab's prefetches.
+  for (const [legacy, destination] of [["/devices", "/administration/app"], ["/telemetry", "/evidence"]]) {
+    const bookmark = await page.context().newPage();
+    bookmark.on("pageerror", error => errors.push(error.message));
+    try {
+      await bookmark.goto(legacy);
+      await expect(bookmark).toHaveURL(url => url.pathname === destination);
+      if (legacy === "/telemetry") {
+        await expect(bookmark.getByRole("navigation", { name: "Matching sessions" })
+          .getByRole("button").first()).toBeVisible();
+        await bookmark.screenshot({ path: info.outputPath("evidence-desktop.png"), fullPage: true });
+      }
+    } finally {
+      await bookmark.close();
+    }
+  }
   expect(errors).toEqual([]);
 });
 
 test("mobile navigation reaches every page and keeps content within the viewport", async ({
   page,
+  credentials,
 }, info) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await signIn(page);
-  for (const [, title, , navTitle = title] of pages) {
-    await page.getByRole("button", { name: "Open navigation" }).click();
-    const drawer = page.getByRole("dialog", { name: "Workspace navigation" });
+  await signIn(page, credentials);
+  const trigger = page.getByRole("button", { name: "Open navigation" });
+  const drawer = page.getByRole("dialog", { name: "Workspace navigation" });
+  async function openNavigation() {
+    await trigger.click();
+    await expect(drawer).toBeVisible();
+  }
+  for (const [, title, path, navTitle = title] of pages) {
+    await openNavigation();
     await expect(
       drawer.getByRole("link").filter({ hasText: /^OpenAIDR$/ }),
     ).toHaveCount(1);
-    await drawer.getByRole("link", { name: navTitle, exact: true }).click();
+    await drawer.getByRole("link", { name: navTitle, exact: true }).and(drawer.locator(`a[href="${path}"]`)).click();
     await expect(drawer).toBeHidden();
+    await expect(trigger).toBeFocused();
     await expect(page.locator("main h1")).toHaveText(title);
     await expect(page.locator('main [role="status"]').filter({ hasText: /Loading|Checking access/ })).toHaveCount(0);
     await noPageOverflow(page);
@@ -160,7 +184,7 @@ test("mobile navigation reaches every page and keeps content within the viewport
     path: info.outputPath("settings-mobile.png"),
     fullPage: true,
   });
-  await page.getByRole("button", { name: "Open navigation" }).click();
+  await openNavigation();
   await page
     .getByRole("dialog")
     .getByRole("link", { name: "Settings", exact: true })
@@ -168,16 +192,15 @@ test("mobile navigation reaches every page and keeps content within the viewport
   await page.screenshot({ path: info.outputPath("navigation-mobile.png") });
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toBeHidden();
-  await expect(
-    page.getByRole("button", { name: "Open navigation" }),
-  ).toBeFocused();
+  await expect(trigger).toBeFocused();
 });
 
 test("section actions wrap below the title on narrow screens", async ({
   page,
+  credentials,
 }) => {
   await page.setViewportSize({ width: 360, height: 800 });
-  await signIn(page);
+  await signIn(page, credentials);
   await page.goto("/administration/enrollment");
   const heading = page.getByRole("heading", {
     name: "Enrollment tokens",
@@ -188,21 +211,22 @@ test("section actions wrap below the title on narrow screens", async ({
   const title = await heading.boundingBox();
   const button = await action.boundingBox();
   expect(title && button).toBeTruthy();
-  // The title keeps its own line width instead of being squeezed beside the actions.
-  expect(title!.width).toBeGreaterThanOrEqual(200);
-  const overlaps =
-    title!.x < button!.x + button!.width &&
-    button!.x < title!.x + title!.width &&
-    title!.y < button!.y + button!.height &&
-    button!.y < title!.y + title!.height;
-  expect(overlaps).toBe(false);
+  // The title stays on one line while the actions wrap below it.
+  const lines = await heading.evaluate(node => {
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    return range.getClientRects().length;
+  });
+  expect(lines).toBe(1);
+  expect(button!.y).toBeGreaterThanOrEqual(title!.y + title!.height);
   await noPageOverflow(page);
 });
 
 test("data failures can be retried and cost views load", async ({
   page,
+  credentials,
 }) => {
-  await signIn(page);
+  await signIn(page, credentials);
   let fail = true;
   await page.route("**/api/v1/users", async (route) => {
     if (fail)
@@ -243,8 +267,9 @@ test("data failures can be retried and cost views load", async ({
 
 test("restricted roles do not request audit or enrollment credentials", async ({
   page,
+  credentials,
 }) => {
-  await signIn(page);
+  await signIn(page, credentials);
   await page.route("**/api/v1/auth/me", async (route) => {
     const response = await route.fetch();
     const value = await response.json();
@@ -264,8 +289,37 @@ test("restricted roles do not request audit or enrollment credentials", async ({
     page.getByRole("button", { name: "Create enrollment link", exact: true }),
   ).toHaveCount(0);
   await page.goto("/audit-logs");
-  await expect(page.locator("main")).toContainText(/administrator|owner/i);
+  await expect(page.getByText("Access restricted", { exact: true })).toBeVisible();
+  await expect(page.locator("main")).toContainText("IT Admin");
   expect(protectedRequests).toEqual([]);
+});
+
+test("Security Cases and findings retain analyst access and deny other roles before data reads", async ({ page, credentials }) => {
+  await signIn(page, credentials);
+  let role = "security_analyst";
+  await page.route("**/api/v1/auth/me", async (route) => {
+    const response = await route.fetch();
+    const value = await response.json(); value.user.roles = [role];
+    await route.fulfill({ response, json: value });
+  });
+  const reads: string[] = [];
+  page.on("request", request => {
+    if (/\/api\/v1\/(risk-cases|findings)(\?|\/|$)/.test(request.url())) reads.push(request.url());
+  });
+  for (const path of ["/security-cases", "/security-cases/findings?source=incident"]) {
+    role = "security_analyst";
+    await page.goto(path);
+    await expect(page.locator("main h1")).toHaveText(path.includes("findings") ? "User findings" : "Security Cases");
+    await expect(page.getByText("Access restricted", { exact: true })).toHaveCount(0);
+    await expect(path.includes("findings") ? page.getByRole("link", { name: "Back to Security Cases", exact: true }) : page.getByRole("group", { name: "Case queues" })).toBeVisible();
+    for (const denied of ["it_admin", "security_leadership"]) {
+      role = denied; reads.length = 0;
+      await page.goto(path);
+      await expect(page.getByText("Access restricted", { exact: true })).toBeVisible();
+      await expect(page.getByRole("group", { name: "Case queues" })).toHaveCount(0);
+      expect(reads).toEqual([]);
+    }
+  }
 });
 
 test.describe("enrollment link defaults", () => {
@@ -273,8 +327,10 @@ test.describe("enrollment link defaults", () => {
 test("enrollment controls require explicit actions and clear one-time secrets", async ({
   page,
   context,
+  credentials,
+  browserName,
 }, info) => {
-  await signIn(page);
+  await signIn(page, credentials);
   const id = "00000000-0000-4000-8000-000000000001";
   const secret = "https://tenant.example/enroll#token=oaet_" + "a".repeat(43);
   let tokens: Record<string, unknown>[] = [];
@@ -319,11 +375,18 @@ test("enrollment controls require explicit actions and clear one-time secrets", 
     }
   });
   await page.goto("/administration/enrollment");
-  await page
-    .getByRole("button", { name: "Create enrollment link", exact: true })
-    .first()
-    .click();
   const dialog = page.getByRole("dialog");
+  const create = page.getByRole("button", { name: "Create enrollment link", exact: true }).first();
+  const revoke = page.getByRole("button", { name: "Revoke Browser test", exact: true });
+  async function openDialog(trigger: Locator) {
+    await trigger.click();
+    await expect(dialog).toBeVisible();
+  }
+  async function closeDialog(action: string) {
+    await dialog.getByRole("button", { name: action, exact: true }).click();
+    await expect(dialog).toBeHidden();
+  }
+  await openDialog(create);
   const label = dialog.getByLabel("Label (optional)", { exact: true });
   await expect(label).toHaveValue("");
   await expect(dialog.getByRole("spinbutton", { name: "Max uses", exact: true })).toHaveValue("100");
@@ -333,6 +396,7 @@ test("enrollment controls require explicit actions and clear one-time secrets", 
   await expect(page.getByRole("option")).toHaveText(["1 hour", "24 hours", "7 days"]);
   await page.getByRole("listbox").screenshot({ path: info.outputPath("enrollment-expiry-options.png") });
   await page.getByRole("option", { name: "1 hour", exact: true }).click();
+  await expect(expiry).toBeFocused();
   await dialog.screenshot({ path: info.outputPath("enrollment-link-defaults-desktop.png") });
   await label.fill("  Browser test  ");
   expect(creates).toBe(0);
@@ -344,7 +408,7 @@ test("enrollment controls require explicit actions and clear one-time secrets", 
   );
   expect(creates).toBe(1);
   expect(await page.evaluate(() => localStorage.length)).toBe(0);
-  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await context.grantPermissions(browserName === "webkit" ? ["clipboard-read"] : ["clipboard-read", "clipboard-write"]);
   await dialog.getByRole("button", { name: "Copy link", exact: true }).click();
   await expect(dialog.getByRole("button", { name: "Copied", exact: true })).toBeVisible();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(secret);
@@ -352,22 +416,14 @@ test("enrollment controls require explicit actions and clear one-time secrets", 
   await page.setViewportSize({ width: 390, height: 844 });
   await noPageOverflow(page);
   await expect(dialog.getByRole("button", { name: "Done", exact: true })).toBeInViewport();
-  await dialog.getByRole("button", { name: "Done", exact: true }).click();
-  await expect(dialog).toBeHidden();
+  await closeDialog("Done");
   await expect(page.getByLabel("Enrollment link", { exact: true })).toHaveCount(0);
-  await page
-    .getByRole("button", { name: "Revoke Browser test", exact: true })
-    .click();
+  await openDialog(revoke);
   expect(revokes).toBe(0);
-  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await closeDialog("Cancel");
   expect(revokes).toBe(0);
-  await page
-    .getByRole("button", { name: "Revoke Browser test", exact: true })
-    .click();
-  await dialog
-    .getByRole("button", { name: "Revoke token", exact: true })
-    .click();
-  await expect(dialog).toBeHidden();
+  await openDialog(revoke);
+  await closeDialog("Revoke token");
   expect(revokes).toBe(1);
   await expect(
     page.getByRole("button", { name: "Revoke Browser test", exact: true }),
@@ -380,12 +436,13 @@ test("enrollment controls require explicit actions and clear one-time secrets", 
     expectedLabel = generated;
     expectedHours = hours;
     const before = creates;
-    await page.getByRole("button", { name: "Create enrollment link", exact: true }).first().click();
+    await openDialog(create);
     await expect(label).toHaveValue("");
     await expect(expiry).toHaveText("1 hour");
     await label.fill(input);
     await expiry.click();
     await page.getByRole("option", { name: option, exact: true }).click();
+    await expect(expiry).toBeFocused();
     await noPageOverflow(page);
     if (!input) {
       await dialog.screenshot({ path: info.outputPath("enrollment-link-defaults-mobile.png") });
@@ -394,7 +451,7 @@ test("enrollment controls require explicit actions and clear one-time secrets", 
     await dialog.getByRole("button", { name: "Create enrollment link", exact: true }).click();
     await expect(page.getByLabel("Enrollment link", { exact: true })).toHaveValue(secret);
     expect(creates).toBe(before + 1);
-    await dialog.getByRole("button", { name: "Done", exact: true }).click();
+    await closeDialog("Done");
     await expect(page.getByRole("cell").filter({ hasText: generated })).toBeVisible();
   }
 });

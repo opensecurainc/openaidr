@@ -1,5 +1,6 @@
-import { DetectionQueuePage } from "@/components/security-pages";
+import { redirect } from "next/navigation";
 
-export default function DetectionsPage() {
-  return <DetectionQueuePage />;
+// The Detection Queue was merged into Security Cases; keep old links working.
+export default function DetectionQueueRedirect() {
+  redirect("/security-alerts");
 }

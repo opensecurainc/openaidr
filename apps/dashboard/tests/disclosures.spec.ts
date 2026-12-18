@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./dialog-fixture";
 import type { Overview } from "@/lib/api";
 import { creditFixture } from "./fixtures/credits";
 
@@ -148,7 +148,7 @@ test("search explanations stay beside the data they describe", async ({ page }) 
   await expect(scope).toContainText("session IDs match literal text, including partial IDs");
 });
 
-test("detection rules follow evidence search in desktop and mobile navigation", async ({ page }, info) => {
+test("detection rules stay hidden from navigation and support direct access", async ({ page }, info) => {
   await mockApi(page, "security_analyst");
   await page.route("**/api/v1/detections/rules", (route) => route.fulfill({ json: { items: [
     { id: "command", name: "Command review", description: "Review destructive commands.", severity: "high", enabled: true, findings_30d: 3 },
@@ -162,18 +162,13 @@ test("detection rules follow evidence search in desktop and mobile navigation", 
     if (width === 390) await page.getByRole("button", { name: "Open navigation", exact: true }).click();
     const nav = page.getByRole("navigation", { name: "Workspace navigation" });
     const group = nav.locator("div").filter({ has: page.getByText("Detection and Response", { exact: true }) });
-    await expect(group.getByRole("link")).toHaveText(["Risky Sessions/Users", "Detection Queue", "Evidence Search", "Detection Rules"]);
-    const link = group.getByRole("link", { name: "Detection Rules", exact: true });
-    await expect(link).toHaveAttribute("href", "/detection-rules");
-    await link.click();
+    await expect(group.getByRole("link")).toHaveText(["Security Cases", "Evidence Search"]);
+    await expect(nav.getByRole("link", { name: "Detection Rules", exact: true })).toHaveCount(0);
+    if (width === 390) await page.keyboard.press("Escape");
+    await page.goto("/detection-rules");
     await expect(page).toHaveURL(/\/detection-rules$/);
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("Detection Rules");
-    if (width === 1440) {
-      await expect(link).toHaveAttribute("aria-current", "page");
-      await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toContainText("Detection and Response");
-    } else {
-      await expect(page.getByRole("dialog", { name: "Workspace navigation" })).toBeHidden();
-    }
+    await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toContainText("Detection and Response");
     const rules = page.getByRole("region", { name: "Detection rules", exact: true });
     await expect(rules.getByRole("switch")).toHaveCount(2);
     await expect(rules).toContainText("1 enabled of 2 configured rules. Finding counts cover the last 30 days.");

@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./dialog-fixture";
 import type { AgentEvent } from "../src/lib/api";
 import { mockClipboard } from "./fixtures/clipboard";
 
@@ -339,9 +339,11 @@ test.describe("evidence search", () => {
       const badge = activity.locator(`[data-category="${category}"] [data-variant="activity"]`).first();
       const chip = filters.getByRole("button", { name: label, exact: true });
       await expect(badge).toHaveText(label);
-      const color = await badge.evaluate(element => getComputedStyle(element).backgroundColor);
       await expect(badge).toHaveCSS("color", "rgb(255, 255, 255)");
-      await expect(chip).toHaveCSS("background-color", color);
+      await expect.poll(async () => {
+        const colors = await Promise.all([badge, chip].map(locator => locator.evaluate(element => getComputedStyle(element).backgroundColor)));
+        return colors[0] !== "" && colors[0] === colors[1];
+      }).toBe(true);
       await chip.focus();
       await page.keyboard.press("Space");
       await expect(chip).toHaveAttribute("aria-pressed", "true");

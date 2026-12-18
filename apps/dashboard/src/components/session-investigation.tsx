@@ -7,6 +7,7 @@ import { useRouter } from "next/navigation";
 import { RefreshCw } from "lucide-react";
 import { useDashboard } from "@/components/dashboard-context";
 import { DataDeletion } from "@/components/data-deletion";
+import { SECURITY_FINDINGS_PATH } from "@/lib/navigation";
 import { CollectionFooter, EmptyState, ErrorState, LoadingState, PageNotice, PageSection, TableLayout } from "@/components/page-layout";
 import { RecordedState } from "@/components/session-guardrail-actions";
 import { RetainedReadDialog, RetainedSnapshot } from "@/components/session-evidence";
@@ -59,7 +60,7 @@ function reportEvidenceHref(sessionId: string | null, pin: SessionSelection, anc
   return sessionId ? sessionHref(sessionId, pin, anchor) : investigationHref(pin.investigation!, pin, anchor);
 }
 
-function EvidenceLink({ citation, sessionId, pin }: {
+export function EvidenceLink({ citation, sessionId, pin }: {
   citation: EvidenceCitation; sessionId: string | null; pin: SessionSelection;
 }) {
   return citation.source === "target" ?
@@ -317,7 +318,7 @@ export function SessionInvestigation({ sessionId, selection }: { sessionId: stri
         <Button variant="outline" disabled={resource.loading} onClick={() => void resource.reload()}><RefreshCw aria-hidden="true" />Refresh report</Button>
         {data && !mismatch && !resource.error && <DataDeletion key={data.id} kind="investigations" id={data.id}
           disabled={resource.loading || ["queued", "running"].includes(data.state)}
-          onDeleted={() => window.location.assign(sessionId ? sessionHref(sessionId) : "/user-risk/findings")} />}
+          onDeleted={() => window.location.assign(sessionId ? sessionHref(sessionId) : SECURITY_FINDINGS_PATH)} />}
       </div>}>
       <div className="space-y-4">
         {resource.error && <ErrorState message={`${resource.error} The requested investigation was not replaced.${data ? " Showing the last successful response." : ""}`} onRetry={resource.reload} />}

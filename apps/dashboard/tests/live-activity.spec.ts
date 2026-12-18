@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./dialog-fixture";
 import { createHash } from "node:crypto";
 import { expectPublicNames } from "./public-names";
 import { mockClipboard } from "./fixtures/clipboard";
@@ -86,6 +86,7 @@ const user = {
   tenant: { id: "t", name: "Test tenant", slug: "test" },
 };
 
+// Controlled clocks share this epoch so a slow file run cannot age the fixtures.
 const now = Date.now();
 const iso = (secondsAgo: number) => new Date(now - secondsAgo * 1000).toISOString();
 
@@ -350,14 +351,14 @@ for (const role of ["it_admin", "security_leadership"]) {
     await page.goto("/guardrail/live");
     await expect(page.getByText("Access restricted", { exact: true })).toBeVisible();
     await expect(page.getByRole("region", { name: "Live agent activity" })).toHaveCount(0);
-    await expect(page.getByRole("navigation", { name: "Workspace navigation" }).getByRole("link", { name: "Live Activity", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("navigation", { name: "Workspace navigation" }).getByRole("link", { name: "Live Guardrail", exact: true })).toHaveCount(0);
     expect(reads).toBe(0);
   });
 }
 
 for (const endpoint of ["live", "risks"]) {
   test(`a denied ${endpoint} poll clears live evidence and stops polling while identity is unavailable`, async ({ page }) => {
-    await page.clock.install();
+    await page.clock.install({ time: now });
     await mockApi(page, () => ({ items: [prompt], cursor: "start", more: false }), []);
     await page.goto("/guardrail/live");
     await viewEvent(page, prompt.id);
@@ -550,7 +551,7 @@ test("company knowledge toggles new assessments and preserves historical evidenc
   await toggle.focus();
   await page.keyboard.press("Space");
   await expect(toggle).toBeChecked();
-  await page.getByRole("link", { name: "Live Activity", exact: true }).click();
+  await page.getByRole("link", { name: "Live Guardrail", exact: true }).click();
   await expect(feed.locator(`[data-event-id="${enriched.id}"]`)).toBeVisible();
   await openRow(page, enriched.id);
   await expect(feed).toContainText("Risk assessing");
@@ -588,7 +589,7 @@ test("company knowledge toggles new assessments and preserves historical evidenc
   await panel.screenshot({ path: info.outputPath("company-knowledge.png") });
   await toggle.click();
   await expect(toggle).not.toBeChecked();
-  await page.getByRole("link", { name: "Live Activity", exact: true }).click();
+  await page.getByRole("link", { name: "Live Guardrail", exact: true }).click();
   await viewEvent(page, enriched.id);
   await expect(evidence).toContainText("Enabled · Revision 2");
 });
@@ -653,15 +654,20 @@ test("knowledge conflicts reload the setting and failed saves preserve confirmed
 });
 
 test("knowledge distinguishes an empty index, missing matches, and load failures", async ({ page }, info) => {
-  await mockApi(page, () => ({ items: [event("73", "command", 1, "devbox", {
+  await page.clock.install({ time: now });
+  await mockApi(page, after => ({ items: after ? [] : [event("73", "command", 1, "devbox", {
     command: { text: "orbitctl refresh unknown" },
     risk: { status: "unscored", knowledge: { ...knowledgeSnapshot, documents: [], truncated: true } },
-  })], cursor: "", more: false }), []);
+  })], cursor: "knowledge-73", more: false }), []);
   let failed = false;
   await page.route("**/api/v1/knowledge/library", (route) => failed
     ? route.fulfill({ status: 503, json: { error: { message: "JEV knowledge unavailable" } } })
     : route.fulfill({ json: emptyKnowledge }));
   await page.goto("/guardrail/live");
+  const row = page.locator('[data-event-id="00000000-0000-7000-8000-000000000073"]');
+  await expect(row).toBeVisible();
+  await page.clock.runFor(1500);
+  await expect(row).toBeVisible();
   await viewEvent(page, "00000000-0000-7000-8000-000000000073");
   const evidence = page.getByRole("region", { name: "Company knowledge evidence" });
   await expect(evidence).toContainText("No matching documents were supplied");
@@ -697,19 +703,27 @@ test("knowledge distinguishes an empty index, missing matches, and load failures
 });
 
 test("PostgreSQL evidence distinguishes unavailable lookup, partial coverage, and no match", async ({ page }, info) => {
+  await page.clock.install({ time: now });
   let knowledge: KnowledgeEvidence = {
     ...knowledgeSnapshot, revision: null, enabled: false, documents: [],
     status: "unavailable", gaps: ["retrieval_unavailable"],
     category_coverage: { operation: "unknown", resource: "unknown" },
   };
-  await mockApi(page, () => ({ items: [event("74", "command", 1, "devbox", {
+  await mockApi(page, after => ({ items: after ? [] : [event("74", "command", 1, "devbox", {
     command: { text: "omg drain us-west-1" }, risk: { status: "unscored", knowledge },
-  })], cursor: "", more: false }), []);
+  })], cursor: "knowledge-74", more: false }), []);
   const evidence = page.getByRole("region", { name: "Company knowledge evidence" });
+  const openEvidence = async () => {
+    await page.goto("/guardrail/live");
+    const row = page.locator('[data-event-id="00000000-0000-7000-8000-000000000074"]');
+    await expect(row).toBeVisible();
+    await page.clock.runFor(1500);
+    await expect(row).toBeVisible();
+    await viewEvent(page, "00000000-0000-7000-8000-000000000074");
+  };
   for (const revision of [null, 2]) {
     knowledge = { ...knowledge, revision, enabled: revision !== null };
-    await page.goto("/guardrail/live");
-    await viewEvent(page, "00000000-0000-7000-8000-000000000074");
+    await openEvidence();
     await expect(evidence).toContainText("Company context lookup was unavailable.");
     await expect(evidence).toContainText(`Revision ${revision ?? "unknown"}`);
     await expect(evidence).toContainText("The reference lookup could not complete.");
@@ -720,8 +734,7 @@ test("PostgreSQL evidence distinguishes unavailable lookup, partial coverage, an
     ...knowledge, status: "partial", documents: [knowledgeSnapshot.documents[0]],
     gaps: ["missing_scope"], category_coverage: { operation: "exact", resource: "unknown" },
   };
-  await page.goto("/guardrail/live");
-  await viewEvent(page, "00000000-0000-7000-8000-000000000074");
+  await openEvidence();
   await expect(evidence).toContainText("Only partial company context was available.");
   await expect(evidence).toContainText("Operation: Exact alias match · Resource: Unknown");
   await expect(evidence).toContainText("Execution scope is unknown.");
@@ -732,8 +745,7 @@ test("PostgreSQL evidence distinguishes unavailable lookup, partial coverage, an
     ...knowledge, status: "no_match", documents: [], gaps: ["no_operation_match", "no_resource_match"],
     category_coverage: { operation: "missing", resource: "missing" },
   };
-  await page.goto("/guardrail/live");
-  await viewEvent(page, "00000000-0000-7000-8000-000000000074");
+  await openEvidence();
   await expect(evidence).toContainText("No matching company context was available.");
   await expect(evidence).not.toContainText("Company context lookup was unavailable.");
 });
@@ -965,7 +977,7 @@ test("a session stays listed after a noisy session pushes its events out of the 
       tool: { name: "Bash", call_id: `noisy-${i}` },
     }),
   ).reverse();
-  await page.clock.install();
+  await page.clock.install({ time: now });
   await mockApi(page, (after) =>
     !after ? { items: [claudeCommand, claudePrompt], cursor: "quiet", more: false }
       : after === "quiet" ? { items: calls, cursor: "noisy", more: false }
@@ -1243,6 +1255,7 @@ test("activity labels match their category filters and stay readable on narrow s
 test("live activity groups devices and sessions into color-coded timelines", async ({
   page,
 }, info) => {
+  await page.clock.install({ time: now });
   const requests: string[] = [];
   page.on("request", request => requests.push(new URL(request.url()).pathname));
   const afters: string[] = [];
@@ -1551,15 +1564,11 @@ test("finding evidence folds long commands into one line that expands", async ({
     "Destructive command:\n/usr/local/bin/jev /tmp/JeV",
     "Secret access then egress to jev.example",
     "Upload to JeV.example via jevctl",
-  ].map((title, index) => ({ ...finding, id: `finding-${index}`, title }))];
+  ].map((title, index) => ({ ...finding, id: `00000000-0000-7000-8000-00000000f00${index + 3}`, title }))];
   const note = { id: "note", body: "Investigate /usr/local/bin/jev and JeV.example", author: { name: "Analyst" }, created_at: iso(5) };
   await page.route("**/api/v1/**", async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname.endsWith("auth/me")) return route.fulfill({ json: { user } });
-    if (url.pathname.endsWith("/user-risk")) return route.fulfill({ json: { total_findings: findings.length, items: [{
-      user: "dev", hosts: ["devbox"], accounts: [], total: findings.length, openTotal: findings.length,
-      open: { critical: 0, high: findings.length, medium: 0, low: 0, info: 0 },
-    }] } });
     const selected = findings.find((item) => url.pathname.endsWith(`findings/${item.id}`));
     if (selected)
       return route.fulfill({
@@ -1569,12 +1578,13 @@ test("finding evidence folds long commands into one line that expands", async ({
       return route.fulfill({ json: { items: url.searchParams.get("source") === "policy" ? findings : [], next_cursor: "" } });
     return route.fulfill({ json: { items: [], next_cursor: "" } });
   });
-  await page.goto("/user-risk");
+  await page.goto("/security-alerts/findings?source=policy");
   const dialog = page.getByRole("dialog");
-  const rows = page.getByRole("region", { name: "Policy findings", exact: true }).getByRole("table").getByRole("row");
+  await expect(page.getByRole("button", { name: "Remove source filter" })).toContainText("Policy findings");
+  const rows = page.getByRole("region", { name: "Findings", exact: true }).getByRole("table").getByRole("row");
   for (const [index, item] of findings.entries()) {
     const row = rows.nth(index + 1);
-    await expect(row.getByText("Guardrail destructive command", { exact: true })).toBeVisible();
+    await expect(row.getByText("Policy finding", { exact: true })).toBeVisible();
     const open = row.getByRole("button").first();
     await expect.poll(() => open.textContent()).toBe(item.title);
     await open.click();
@@ -1624,17 +1634,13 @@ test("long single-line finding evidence can be expanded to its full text", async
   await page.route("**/api/v1/**", async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname.endsWith("auth/me")) return route.fulfill({ json: { user } });
-    if (url.pathname.endsWith("/user-risk")) return route.fulfill({ json: { total_findings: 1, items: [{
-      user: "dev", hosts: ["devbox"], accounts: [], total: 1, openTotal: 1,
-      open: { critical: 0, high: 1, medium: 0, low: 0, info: 0 },
-    }] } });
     if (url.pathname.endsWith(`findings/${finding.id}`))
       return route.fulfill({ json: { finding, events: [evidence, short], notes: [], actions: [] } });
     if (url.pathname.endsWith("/findings"))
       return route.fulfill({ json: { items: url.searchParams.get("source") === "policy" ? [finding] : [], next_cursor: "" } });
     return route.fulfill({ json: { items: [], next_cursor: "" } });
   });
-  await page.goto("/user-risk");
+  await page.goto("/security-alerts/findings?source=policy");
   await page.getByRole("button", { name: /Supply chain: curl/ }).first().click();
   const dialog = page.getByRole("dialog");
   await dialog.getByRole("button", { name: "Expand evidence" }).click();
@@ -1674,13 +1680,9 @@ test("only one poll is in flight across pause, resume, hide, and show, and the c
       document.dispatchEvent(new Event("visibilitychange"));
     };
   });
-  await page.route("**/api/v1/**", async (route) => {
+  await mockApi(page, () => ({ items: [], cursor: "", more: false }), []);
+  await page.route("**/api/v1/events/live?*", async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname.endsWith("auth/me")) return route.fulfill({ json: { user } });
-    if (url.pathname.endsWith("telemetry/overview"))
-      return route.fulfill({ json: overview });
-    if (!url.pathname.endsWith("events/live"))
-      return route.fulfill({ json: { items: [], next_cursor: "" } });
     const after = url.searchParams.get("after");
     requests.push(after ?? "");
     // React's development double mount issues and aborts one extra initial
@@ -1974,8 +1976,8 @@ for (const [label, incompleteRisk, initialBackoff] of [
   ["retryable error", { status: "error", reason: "provider_unavailable" }, 30_000],
 ] as const) {
   test(`${label} assessments back off and terminal errors stop polling`, async ({ page }) => {
-    await page.clock.install();
-    await page.clock.pauseAt(new Date(Date.now() + 1_000));
+    await page.clock.install({ time: now - 60_000 });
+    await page.clock.pauseAt(now);
     let completed = false;
     let livePolls = 0;
     const terminal = { ...response, risk: { status: "error", reason: "invalid_response" } };
@@ -1994,9 +1996,7 @@ for (const [label, incompleteRisk, initialBackoff] of [
     });
     await page.goto("/guardrail/live");
     await expect.poll(() => requests.length).toBe(1);
-    // Stop the clock so only fastForward moves it: the steps below take real
-    // time that would otherwise count against a 1 s backoff on a loaded machine.
-    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
+    // The paused clock advances only through the explicit backoff steps below.
     await openRow(page, prompt.id);
     await expect(page.getByRole("region", { name: "Live agent activity" })).toContainText(incompleteRisk ? "Risk unavailable" : "Risk not assessed");
     await viewEvent(page, prompt.id);
@@ -2050,13 +2050,9 @@ test("rows repeated on every poll are never shown as new, however many arrive", 
     }),
   );
   let round = 0;
-  await page.route("**/api/v1/**", async (route) => {
+  await mockApi(page, () => ({ items: [], cursor: "", more: false }), []);
+  await page.route("**/api/v1/events/live?*", async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname.endsWith("auth/me")) return route.fulfill({ json: { user } });
-    if (url.pathname.endsWith("telemetry/overview"))
-      return route.fulfill({ json: overview });
-    if (!url.pathname.endsWith("events/live"))
-      return route.fulfill({ json: { items: [], next_cursor: "" } });
     const after = url.searchParams.get("after");
     if (!after)
       return route.fulfill({ json: { items: [...repeated].reverse(), cursor: "k0", more: false } });
@@ -2257,9 +2253,15 @@ test("administrators connect MCP servers, select resources, recover from failure
   await expect(support).toBeFocused();
   await page.getByLabel("Connection name").fill(connection.name);
   await page.getByLabel("MCP server URL").fill(connection.endpoint);
-  await page.getByRole("combobox", { name: "Authentication", exact: true }).click();
+  const authentication = page.getByRole("combobox", { name: "Authentication", exact: true });
+  await authentication.click();
   await page.getByRole("option", { name: "Bearer token", exact: true }).click();
-  await page.getByRole("region", { name: "MCP servers", exact: true }).getByLabel("Bearer token", { exact: true }).fill("private-token");
+  await expect(authentication).toContainText("Bearer token");
+  // Select restores focus after closing; wait before editing the new credential input.
+  await expect(authentication).toBeFocused();
+  const token = page.getByRole("region", { name: "MCP servers", exact: true }).getByLabel("Bearer token", { exact: true });
+  await token.fill("private-token");
+  await expect(token).toHaveValue("private-token");
   await page.getByRole("button", { name: "Connect MCP server", exact: true }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByRole("heading", { name: "Select MCP content" })).toBeVisible();

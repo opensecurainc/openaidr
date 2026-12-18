@@ -123,6 +123,10 @@ export function SessionDetail({ sessionId, selection }: { sessionId: string; sel
   const resource = useResource<SessionSummary>(user && valid ? `sessions/${sessionId}/detection?limit=20` : null, 30000);
   const data = resource.data;
   if (!valid) return <ErrorState message="The session link contains an invalid session, report, snapshot, or citation identifier." />;
+  if (data && (!isUuid(data.session?.id) || data.session.id.toLowerCase() !== sessionId.toLowerCase() ||
+      typeof data.projection?.available !== "boolean" || !Array.isArray(data.investigations?.items))) {
+    return <ErrorState message="Session details do not match the request or are incomplete." onRetry={resource.reload} />;
+  }
   const snapshotId = selection.snapshot ?? (!selection.investigation ? data?.projection.snapshot_id : null);
   return <div className="min-w-0 space-y-4" data-page-chat-exclude>
     <div className="flex flex-wrap items-center justify-between gap-3">

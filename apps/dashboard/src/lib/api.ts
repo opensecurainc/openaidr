@@ -444,6 +444,7 @@ export async function apiResponse(
   if (typeof window !== "undefined") {
     const page = window.location.pathname.replace(/^\/sessions\/[^/]+$/, "/sessions/:id")
       .replace(/^\/detections\/reports\/[^/]+$/, "/detections/reports/:id")
+      .replace(/^\/security-cases\/(?!findings$)[^/]+$/, "/security-cases/:id")
       .replace(/^\/gateways\/(instances|requests)\/[^/]+$/, "/gateways/$1/:id");
     headers.set("X-OpenAIDR-Page", page.slice(0, 200));
     if (sourceCard) headers.set("X-OpenAIDR-Card", sourceCard);
@@ -482,7 +483,7 @@ export async function apiResponse(
 }
 export const number = (value: number) =>
   new Intl.NumberFormat("en-US").format(value);
-export function dateTime(value: string | null | undefined, timeZone?: string) {
+export function dateTime(value: string | null | undefined, timeZone?: string, includeYear = false) {
   if (!value) return "Not reported";
   const date = new Date(value);
   return Number.isNaN(date.getTime())
@@ -490,6 +491,7 @@ export function dateTime(value: string | null | undefined, timeZone?: string) {
     : date.toLocaleString(undefined, {
         timeZone,
         timeZoneName: "short",
+        ...(includeYear ? { year: "numeric" } : {}),
         month: "short",
         day: "numeric",
         hour: "2-digit",
@@ -503,6 +505,17 @@ export function clockTime(value: string | null | undefined, timeZone?: string) {
   return Number.isNaN(date.getTime())
     ? "Not reported"
     : date.toLocaleTimeString(undefined, { ...CLOCK, timeZone });
+}
+export function compactDateTime(value: string | null | undefined, timeZone: string) {
+  if (!value || Number.isNaN(new Date(value).getTime())) return "Not reported";
+  const date = new Date(value), now = new Date();
+  const calendar = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" });
+  const year = new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric" });
+  const day = calendar.format(date) === calendar.format(now) ? "Today" : new Intl.DateTimeFormat("en-US", {
+    timeZone, month: "short", day: "numeric", ...(year.format(date) !== year.format(now) ? { year: "numeric" } : {}),
+  }).format(date);
+  const time = new Intl.DateTimeFormat("en-GB", { timeZone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(date);
+  return `${day}${day === "Today" ? " " : ", "}${time}`;
 }
 const CLOCK: Intl.DateTimeFormatOptions = {
   hour: "2-digit",

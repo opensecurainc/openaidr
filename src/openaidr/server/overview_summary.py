@@ -93,13 +93,18 @@ def credit_summary(data):
                 "credits_charged", "operations", "pending_operations", "unrated_operations")}}
 
 
+def security_cases(data):
+    return {"needs_review": data["total"], "open_case_records": data["case_total"],
+            "unfinished_cases": data["pending"]}
+
+
 # Fixed endpoints only. The caller reuses ordinary console GET handlers, which
 # enforce API authorization and tenant scope. Projections exclude raw evidence,
 # host/user names, policy text, enrollment credentials and masked API keys.
+# Sources cover the visible navigation pages; direct-URL-only pages such as
+# Detection Rules are excluded. Overview composes these sources and the shared
+# Live Guardrail flow, so it has no separate summary input.
 SOURCES = (
-    ("/", "Findings and coverage", "overview?range=30d&view=risk",
-     "Open/triaged findings now; sensors now; agents and sessions in the last 30 days.",
-     lambda d: fields(d, "findings_open", "sensors", "agents", "sessions")),
     ("/ai-inventory", "AI Apps", "inventory/application-review",
      "Current discovered application groups, across all loaded devices.", applications),
     ("/ai-supply-chain", "Supply chain coverage", "inventory/roots?limit=100",
@@ -110,17 +115,14 @@ SOURCES = (
     ("/ai-skills", "AI Skills", "inventory/skills",
      "Aggregate counts for all installed skills and their assessment coverage now.",
      lambda d: fields(d, "summary", "enabled", "total")),
-    ("/user-risk", "User Risk", "overview?range=30d&view=risk",
-     "All currently open or triaged findings, not confirmed incidents.",
-     lambda d: fields(d, "findings_open")),
-    ("/detections", "Detection Queue", "detections/pipeline?range=7d",
-     "Detection pipeline counts over the last 7 days; current worker availability and settings.",
-     lambda d: {**numeric(d), **fields(d, "availability")}),
+    ("/gateways/overview", "Gateway Overview", "gateways/overview",
+     "Gateway health now and recorded requests over the last 24 hours. Coverage is observed only. Request stages overlap; evaluated denials do not prove blocked requests.",
+     lambda d: fields(d, "window_hours", "gateways", "requests", "policy_latency_ms")),
+    ("/security-alerts", "Security Cases", "risk-cases/review",
+     "Investigator review items across all open session cases, including older cases. Analyst-confirmed exercises are grouped by review topic or retained by run. Open case records and unfinished cases are separate counts. Review items are not confirmed incidents.",
+     security_cases),
     ("/evidence", "Evidence Search", "events?limit=1",
      "Availability of the latest evidence page only. Raw evidence and search results are not summarized.", rows),
-    ("/detection-rules", "Detection Rules", "detections/rules",
-     "Current built-in detection rules; rule counts are not investigation coverage.",
-     lambda d: categories(d, "enabled", (True, False))),
     ("/guardrail/live", "Live Guardrail", "guardrail/active",
      "All organization Guardrail service operations started in the last 5 minutes; pending operations may be incomplete.",
      lambda d: {"guardrail": numeric(d["jev"])}),
@@ -164,13 +166,18 @@ SOURCES = (
      "Current model credential availability only; keys and masked key values are excluded.",
      lambda d: fields(d, "guardrail.configured", "detection.configured")),
 )
+SOURCE_PATHS = frozenset(path for path, *_ in SOURCES)
+
+
+def source_allowed(user, path):
+    return path in SOURCE_PATHS and page_allowed(user, path)
 
 
 def collect(user, read):
     sources = []
     reads = {}
     for index, (path, title, endpoint, scope, project) in enumerate(SOURCES, 1):
-        if not page_allowed(user, path):
+        if not source_allowed(user, path):
             continue
         source = dict(id=str(index), path=path, title=title, scope=scope,
                       captured_at=datetime.now(timezone.utc).isoformat())
@@ -196,11 +203,10 @@ class OverviewSummary:
 
     @staticmethod
     def _key(tenant, user, chat, *, fingerprint=None):
-        # Older generated summaries included private provider cost facts.
-        # Keep those stored records out of the customer cache after cutover.
+        # Exclude summaries generated from retired pages and raw case counts.
         if fingerprint is None:
             fingerprint = chat.cache_identity(tenant)
-        identity = hashlib.sha256(("service-credits-v1:" + fingerprint).encode()).hexdigest()
+        identity = hashlib.sha256(("visible-pages-v2:" + fingerprint).encode()).hexdigest()
         return tenant, tuple(assigned_roles(user)), identity
 
     def cached(self, tenant, user, chat):
@@ -219,7 +225,7 @@ class OverviewSummary:
             tenant, list(roles), fingerprint, CACHE_FRESH_SECONDS, CACHE_RETAIN_SECONDS)
         # A permission change in a later deployment must not expose sources
         # retained under the previous page-access rules.
-        if rows and all(page_allowed(user, source["path"]) for source in rows[0]["summary"]["sources"]):
+        if rows and all(source_allowed(user, source["path"]) for source in rows[0]["summary"]["sources"]):
             return rows[0]
         return {"summary": None, "stale": True}
 

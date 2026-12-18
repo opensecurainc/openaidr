@@ -37,6 +37,7 @@ export function useResource<T>(
   current.current = state;
   const [loading, setLoading] = useState(Boolean(path));
   const [error, setError] = useState("");
+  const [errorStatus, setErrorStatus] = useState<number | null>(null);
   const active = useRef<AbortController | null>(null);
   const generation = cache?.generation ?? 0;
 
@@ -74,6 +75,7 @@ export function useResource<T>(
       (cache !== null && cache.generation !== startedGeneration);
     setLoading(true);
     setError("");
+    setErrorStatus(null);
     try {
       // An effect replaced during mount can cancel before the request leaves the browser.
       await Promise.resolve();
@@ -86,6 +88,7 @@ export function useResource<T>(
       setState(snapshot(result, updated));
     } catch (cause) {
       if (obsolete()) return;
+      setErrorStatus(cause instanceof APIError ? cause.status : null);
       if (cause instanceof APIError && [401, 403].includes(cause.status)) {
         sessionCache?.clear();
         setState(snapshot(null, null));
@@ -128,7 +131,7 @@ export function useResource<T>(
   // Never render another query or identity while its effect is still pending.
   const visible = cache && (state.path !== path || state.cache !== cache || state.generation !== generation)
     ? restore() : state;
-  return { data: visible.data, setData, loading, error, reload, updated: visible.updated };
+  return { data: visible.data, setData, loading, error, errorStatus, reload, updated: visible.updated };
 }
 
 type Page<T> = { items: T[]; next_cursor: string };

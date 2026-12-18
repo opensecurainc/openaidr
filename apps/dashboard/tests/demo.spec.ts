@@ -1,28 +1,22 @@
-import { test, expect, type Page } from "@playwright/test";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { test, expect, type Page, type Credentials } from "./demo-fixture";
 
-const credentialsPath =
-  process.env.OPENAIDR_DEMO_CREDENTIALS || resolve("../../.demo/login.json");
-const credentials: { email: string; password: string } = JSON.parse(
-  readFileSync(credentialsPath, "utf8"),
-);
 const formatted = (value: number) =>
   new Intl.NumberFormat("en-US").format(value);
 
-async function signIn(page: Page) {
+async function signIn(page: Page, credentials: Credentials) {
   await page.goto("/login");
   await page.getByLabel("Email address").fill(credentials.email);
   await page.getByLabel("Password", { exact: true }).fill(credentials.password);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(
-    page.getByRole("heading", { name: "Open findings", exact: true }),
+    page.getByRole("heading", { name: "AI summary", exact: true }),
   ).toBeVisible();
 }
 
 test("real login, stored telemetry, filters, devices, export details, and logout", async ({
   page,
   context,
+  credentials,
 }, info) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -41,9 +35,10 @@ test("real login, stored telemetry, filters, devices, export details, and logout
     page.getByRole("alert").filter({ hasText: "invalid email or password" }),
   ).toContainText("invalid email or password");
   await expect(page.getByLabel("Password", { exact: true })).toHaveValue("");
-  await signIn(page);
+  await signIn(page, credentials);
   // Telemetry volume and services live on App Health.
-  await page.goto("/administration/app");
+  await page.getByRole("navigation", { name: "Workspace navigation" })
+    .getByRole("link", { name: "App Health", exact: true }).click();
   await expect(page.getByTestId("stat-records")).toBeVisible();
   const overview = await page.evaluate(async () =>
     (await fetch("/api/v1/telemetry/overview")).json(),
@@ -102,7 +97,7 @@ test("real login, stored telemetry, filters, devices, export details, and logout
 
   await page.getByRole("link", { name: "App Health", exact: true }).click();
   await expect(
-    page.getByText("Linux demo sensor", { exact: true }),
+    page.getByTitle("Linux demo sensor", { exact: true }),
   ).toBeVisible();
   const device = overview.devices.find(
     (item: { label: string }) => item.label === "Linux demo sensor",
@@ -115,7 +110,7 @@ test("real login, stored telemetry, filters, devices, export details, and logout
   ).toBeVisible();
   await page.getByLabel("Search devices").clear();
   await expect(
-    page.getByText("Linux demo sensor", { exact: true }),
+    page.getByTitle("Linux demo sensor", { exact: true }),
   ).toBeVisible();
   await page.screenshot({
     path: info.outputPath("devices.png"),
@@ -170,9 +165,10 @@ test("real login, stored telemetry, filters, devices, export details, and logout
 
 test("dashboard fits a mobile viewport with functional navigation", async ({
   page,
+  credentials,
 }, info) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await signIn(page);
+  await signIn(page, credentials);
   const dimensions = await page.evaluate(() => ({
     viewport: innerWidth,
     content: document.documentElement.scrollWidth,

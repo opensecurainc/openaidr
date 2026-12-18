@@ -11,6 +11,7 @@ const redirects: Record<string, string> = {
   '/ai-inventory/preview': '/ai-inventory',
   '/ai-supply-chain/preview': '/ai-supply-chain',
   '/costs/detections': '/costs/openaidr',
+  '/detections': '/security-cases',
   '/devices': '/administration/app',
   '/gateways/instances': '/gateways/overview',
   '/gateways/requests': '/guardrail/history?source=gateways',
@@ -55,9 +56,11 @@ export function dashboardRoutes(details: Record<string, string>) {
     const route = template.includes('[') ? details[template] : template;
     expect(route, `Provide a real fixture for dashboard detail route ${template}`).toBeTruthy();
     const destination = redirects[route] || route;
-    const heading = findNavigationPage(new URL(destination, 'http://dashboard.test').pathname)?.page.title;
+    const metadata = findNavigationPage(new URL(destination, 'http://dashboard.test').pathname)?.page;
+    const heading = metadata?.title;
     expect(heading, `Dashboard route ${route} has page metadata`).toBeTruthy();
-    return {template, route, destination, heading: heading!, sidebar: menu.some(page => page.path === route)};
+    return {template, route, destination, heading: heading!, ownHeading: metadata?.ownHeading === true,
+      sidebar: menu.some(page => page.path === route)};
   });
 }
 
@@ -109,10 +112,12 @@ export function dashboardLoad(page: Page, origin: string) {
   page.on('pageerror', pageError);
   return {
     responses,
-    async ready(heading: string, timeout = 30_000) {
+    async ready(heading: string, timeout = 30_000, ownHeading = false) {
       const main = page.getByRole('main');
       await expect(main).toBeVisible({timeout});
-      await expect(page.getByRole('heading', {level: 1, name: heading, exact: true})).toBeVisible({timeout});
+      // A page with its own heading names its region after the page and titles it with its data.
+      await expect(ownHeading ? page.getByRole('region', {name: heading, exact: true})
+        : page.getByRole('heading', {level: 1, name: heading, exact: true})).toBeVisible({timeout});
       await expect(page.getByRole('heading', {name: 'Sign in', exact: true})).toHaveCount(0);
       let settled = 0;
       await expect.poll(async () => {
@@ -120,7 +125,8 @@ export function dashboardLoad(page: Page, origin: string) {
         const loading = await main.locator('[data-slot="skeleton"]:visible, [aria-busy="true"]:visible').count();
         const messages = await main.getByRole('status').allTextContents();
         const busy = messages.some(text => /^\s*(Loading|Checking|Generating|Refreshing)\b/i.test(text));
-        const content = await main.locator('h2, iframe, [data-slot="review-summary"]').count();
+        // Sections, previews, review summaries, tables, or a loaded empty state show the page has its data.
+        const content = await main.locator('h2, iframe, table, [data-slot="review-summary"], [data-slot="empty-state"]').count();
         const assets = await page.evaluate(() => document.fonts.status === 'loaded' &&
           [...document.images].filter(image => image.loading !== 'lazy').every(image => image.complete && image.naturalWidth > 0));
         settled = !pending.size && !loading && !busy && content > 0 && assets ? settled + 1 : 0;
@@ -137,6 +143,12 @@ export function dashboardLoad(page: Page, origin: string) {
         {timeout, message: `${heading}: embedded preview assets are ready`}).toBe(true);
       }
       expect(await main.getByRole('alert').allTextContents(), 'A loaded page must not show a data error').toEqual([]);
+      if (ownHeading) {
+        const title = main.getByRole('heading', {level: 1});
+        await expect(title, `${heading}: one level-1 heading`).toHaveCount(1);
+        await expect(title, `${heading}: the loaded data replaces the placeholder heading`).not.toHaveText(heading);
+        await expect(title).not.toHaveText(/^\s*$/);
+      }
       expect(errors).toEqual([]);
     },
     stop() {
@@ -168,7 +180,7 @@ export async function walkDashboard(page: Page, info: TestInfo, origin: string, 
           expect(response?.ok(), `Dashboard document ${entry.route}`).toBe(true);
         }
         await expect(page).toHaveURL(url => url.pathname === entry.destination.split('?')[0]);
-        await load.ready(entry.heading);
+        await load.ready(entry.heading, 30_000, entry.ownHeading);
       });
     } catch (cause) {
       error = String(cause);

@@ -1,6 +1,8 @@
 "use client";
 
+import { SECURITY_CASES_PATH } from "@/lib/navigation";
 import { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { ArrowLeft, RefreshCw, Search } from "lucide-react";
 import { ActivityCategoryFilters, ActivitySessionButton, ActivityTimelineButton, RecoveredBadge } from "@/components/activity-presentation";
 import { useTimeZone } from "@/components/time-zone-context";
@@ -19,6 +21,7 @@ import { categoryOf, CATEGORIES, type ActivityCategory } from "@/lib/activity";
 import { binaryFields, collectionNotes, downloadRaw, summarize, withoutBinary } from "@/lib/event-content";
 import { EMPTY_EVIDENCE_FILTERS, EVIDENCE_KINDS, evidenceGroups, evidencePath, type EvidenceFilters } from "@/lib/evidence";
 import { isGuardrailDecision } from "@/lib/guardrail";
+import { isUuid } from "@/lib/session";
 import { usePagedResource } from "@/lib/use-resource";
 import { cn } from "@/lib/utils";
 import { GatewaySourceView } from "@/components/gateway-source-view";
@@ -177,6 +180,7 @@ function EndpointEvidencePage() {
                 <Button variant="ghost" size="xs" className="mb-2 lg:hidden" onClick={() => setDetailOnPhone(false)}><ArrowLeft aria-hidden="true" />Sessions</Button>
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                   <h3 className="text-sm font-semibold">{productLabel(latest.agent?.product)}</h3><SessionArchiveLink sessionId={latest.session_id} />
+                  {isUuid(latest.session_id) && <Button asChild variant="outline" size="xs"><Link href={`${SECURITY_CASES_PATH}?report_session=${encodeURIComponent(latest.session_id)}`}>Report a missed incident</Link></Button>}
                   <span className="min-w-0 break-all text-xs text-muted-foreground">{latest.host?.user || "User not reported"} @ {latest.host?.hostname || "Device not reported"}</span>
                   {(latest.session?.cwd || latest.command?.cwd) && <InlineCode className="min-w-0 max-w-80 truncate [direction:rtl]" title={latest.session?.cwd || latest.command?.cwd}>{latest.session?.cwd || latest.command?.cwd}</InlineCode>}
                 </div>

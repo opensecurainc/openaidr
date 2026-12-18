@@ -724,7 +724,7 @@ test("Undo rejects concurrent decisions; read-only roles and old backends retain
   await expect(page.getByRole("dialog").getByText("Approved", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Undo", exact: true })).toHaveCount(0);
   expect(state.writes.at(-1)!.body).toEqual({ approved: true });
-  await expect(page.getByRole("link", { name: "View security cases" })).toHaveAttribute("href", "/user-risk");
+  await expect(page.getByRole("link", { name: "View security cases" })).toHaveAttribute("href", "/security-cases");
   await expect(page.getByRole("link", { name: "Open Guardrail settings" })).toHaveAttribute("href", "/guardrail/configuration");
 });
 
