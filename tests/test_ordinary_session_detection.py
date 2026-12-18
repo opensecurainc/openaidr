@@ -6,6 +6,7 @@ from importlib.resources import files
 from types import SimpleNamespace
 
 from psycopg.types.json import Jsonb
+from psycopg.errors import SerializationFailure
 import pytest
 
 from openaidr.core.event import new_id
@@ -379,6 +380,10 @@ def test_evidence_summary_invalidates_after_partition_retirement(system, monkeyp
     from openaidr.server.store import now
 
     configure(system)
+    # Provision an actually expired storage day. The runtime maintenance boundary
+    # now refuses retirement of the current ingestion day even for direct calls.
+    system.db.execute("SELECT ensure_telemetry_partitions($1,(clock_timestamp() AT TIME ZONE 'UTC')::date-8)", system.tenant['id'])
+    system.db.execute("ALTER TABLE events ALTER COLUMN storage_day SET DEFAULT ((clock_timestamp() AT TIME ZONE 'UTC')::date-8)")
     value = captured(system)
     system.db.execute("UPDATE events SET risk=$2 WHERE session_id=$1 AND risk IS NULL", value.id,
                       Jsonb({"status": "scored", "score": 0}))
@@ -403,13 +408,19 @@ def test_evidence_summary_invalidates_after_partition_retirement(system, monkeyp
             return result
 
         monkeypatch.setattr(system.db, "scalar", retire_after_snapshot)
+        # Every new tenant now has a retention row. Its concurrent update
+        # invalidates this repeatable-read transaction; the worker retries on
+        # its next pass instead of committing evidence from the old snapshot.
+        with pytest.raises(SerializationFailure):
+            finalize(system, value)
+        monkeypatch.setattr(system.db, "scalar", scalar)
     else:
         retire()
     after = finalize(system, value)
     assert before["risk_total"] == "120"
     assert after["risk_total"] is None and after["counts"]["logical_targets"] == 0
     assert after["snapshot_id"] is None
-    assert (after["evidence_summary"]["retired_at"] is None) == during_snapshot
+    assert after["evidence_summary"]["retired_at"] is not None
     assert system.db.scalar("SELECT state FROM session_investigation_jobs WHERE id=$1", before["routing"]["job_id"]) == "superseded"
 
 

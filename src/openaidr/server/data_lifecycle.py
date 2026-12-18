@@ -30,6 +30,7 @@ LIFECYCLE_MIGRATIONS = {
     178: '0178_history_import_progress.sql',
     179: '0179_history_scoring.sql',
     180: '0180_history_scorer.sql',
+    181: '0181_restricted_telemetry_maintenance.sql',
     184: '0184_downtime_recovery_storage.sql',
     186: '0186_sensor_downtime_evidence_order.sql',
     187: '0187_downtime_recovery_setting.sql',
@@ -40,6 +41,7 @@ LIFECYCLE_MIGRATIONS = {
     194: '0194_skill_rescans.sql',
     195: '0195_investigation_submission_status.sql',
     196: '0196_investigation_create_started.sql',
+    197: '0197_retention_session_context.sql',
 }
 
 
