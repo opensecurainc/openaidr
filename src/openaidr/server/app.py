@@ -1131,7 +1131,7 @@ class Service:
             from .skill_scanning import devices, save_approval
 
             if parts[3] == "devices" and method == "GET":
-                result = devices(st, tenant, parts[2])
+                result = devices(st, tenant, parts[2], agent=q.get("agent", ""))
             elif parts[3] == "approval" and method == "PUT":
                 result = save_approval(st, tenant, parts[2], data, actor)
             else:
@@ -1628,7 +1628,11 @@ class Service:
             if path == "inventory/skills" or (len(parts) == 3 and parts[:2] == ["inventory", "skills"]):
                 from .skill_scanning import overview, details
 
-                result = overview(st, tenant, q, bool(self.cfg.skill_scanner_token)) if len(parts) == 2 else details(st, tenant, parts[2])
+                enabled = bool(self.cfg.skill_scanner_token)
+                buffer = self.skill_content
+                result = (overview(st, tenant, q, enabled, buffer=buffer) if len(parts) == 2
+                          else details(st, tenant, parts[2], enabled=enabled, buffer=buffer,
+                                       labels=self.customer and enabled, agent=q.get("agent", "")))
                 return JSONResponse(jsonable_encoder(result), headers={"Cache-Control": "no-store"})
             if path == "inventory/attention-history":
                 from .inventory_history import history

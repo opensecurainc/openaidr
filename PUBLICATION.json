@@ -670,6 +670,26 @@
         "src/openaidr/server/skill_worker.py",
         "tests/test_skill_reports.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "2c7e823ddee39ba01b07ff2a403646f64b202e9c",
+      "source_base_commit": "612b0439e2ea736d435ad3f49257ef8923906aed",
+      "target_base_commit": "17d1d2be0f4d2314479da51d0770cc49f7a34b51",
+      "paths": [
+        "src/openaidr/server/app.py",
+        "src/openaidr/server/desktop_posture.py",
+        "src/openaidr/server/migrations/0191_skill_labels.sql",
+        "src/openaidr/server/migrations/0193_skill_label_roles.sql",
+        "src/openaidr/server/skill_content.py",
+        "src/openaidr/server/skill_labels.py",
+        "src/openaidr/server/skill_recovery.py",
+        "src/openaidr/server/skill_scanning.py",
+        "tests/skill_inventory_fixtures.py",
+        "tests/test_desktop_posture.py",
+        "tests/test_skill_review.py",
+        "tests/test_skill_scanning.py"
+      ]
     }
   ]
 }
