@@ -98,11 +98,14 @@ def agent_request(config, action, params):
             if not path.is_file():
                 raise ValueError("The agent configuration file does not exist yet.")
             return {"path": str(path.resolve())}
+        # The agent-wide switch covers every installation, such as both WorkBuddy editions.
         if params["enabled"]:
-            hooks.install(path, service.hook_executable(), agent, config_path=config.path,
-                          config_toml=config_toml, explicit=True)
+            for path in [path] if profile is not None else hooks.managed_paths(agent, config):
+                hooks.install(path, service.hook_executable(), agent, config_path=config.path,
+                              config_toml=config_toml, explicit=True)
         else:
-            hooks.uninstall(path, agent, config_toml, config_path=config.path)
+            for path in [path] if profile is not None else hooks.agent_paths(agent, config):
+                hooks.uninstall(path, agent, config_toml, config_path=config.path)
         hooks.set_opt_out(config, agent, not params["enabled"], profile=profile)
         from .bridge import status
 

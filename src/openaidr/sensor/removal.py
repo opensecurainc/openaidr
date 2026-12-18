@@ -121,6 +121,17 @@ def remove_hooks(config, agent, *, path=None, config_toml=None):
         if errors:
             raise ValueError("; ".join(errors))
         return
+    if path is None and len(paths := hooks.agent_paths(agent, config)) > 1:
+        # Remove hooks from every installation, such as both WorkBuddy editions.
+        errors = []
+        for path in paths:
+            try:
+                remove_hooks(config, agent, path=path, config_toml=config_toml)
+            except Exception as exc:
+                errors.append(f"{path}: {exc}")
+        if errors:
+            raise ValueError("; ".join(errors))
+        return
     path = path or hooks.settings_path(agent, config)
     if not path.exists():
         hook_runtime.cleanup(hook_runtime.directory(path), agent, config.path)

@@ -158,14 +158,14 @@ def migrate(*, environ=None):
     if previous["installed"]:
         windows_task.relocate(legacy / "sensor.yaml", config.path, executable, previous)
     for agent in hooks.AGENTS:
-        path = hooks.settings_path(agent, config)
-        settings = {} if agent == "opencode" else hooks.load_settings(path)
-        # The old executable disappeared with the rename, so availability
-        # cannot identify the hooks we must retarget.
-        owned = hooks.present(path, agent)
-        if owned and not hooks.settings_disabled(settings, agent, path) and not hooks.opted_out(config, agent):
-            hooks.install(path, str(executable), agent,
-                          config_path=config.path, config_toml=hooks.codex_config_path(config))
+        for path in hooks.agent_paths(agent, config):
+            settings = {} if agent == "opencode" else hooks.load_settings(path)
+            # The old executable disappeared with the rename, so availability
+            # cannot identify the hooks we must retarget.
+            owned = hooks.present(path, agent)
+            if owned and not hooks.settings_disabled(settings, agent, path) and not hooks.opted_out(config, agent):
+                hooks.install(path, str(executable), agent,
+                              config_path=config.path, config_toml=hooks.codex_config_path(config))
     state["complete"] = True
     atomic_write(journal, json.dumps(state))
 

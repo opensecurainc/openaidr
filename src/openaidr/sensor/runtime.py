@@ -838,15 +838,16 @@ class Sensor:
                             # The staged console sensor, as setup uses: this
                             # process may be the windowless Windows build,
                             # whose output goes to its log, not to the agent.
-                            hooks.install(
-                                hooks.settings_path(name, homes), service.hook_executable(), name,
-                                config_path=self.config.path, explicit=True,
-                                config_toml=hooks.codex_config_path(homes),
-                            )
+                            for path in hooks.managed_paths(name, homes):
+                                hooks.install(
+                                    path, service.hook_executable(), name,
+                                    config_path=self.config.path, explicit=True,
+                                    config_toml=hooks.codex_config_path(homes),
+                                )
                         else:
-                            hooks.uninstall(hooks.settings_path(name, homes), name,
-                                            hooks.codex_config_path(homes),
-                                            config_path=self.config.path)
+                            for path in hooks.agent_paths(name, homes):
+                                hooks.uninstall(path, name, hooks.codex_config_path(homes),
+                                                config_path=self.config.path)
                         hooks.set_opt_out(self.config, name, typ == "uninstall_hook")
                 else:
                     raise ValueError("unknown command type " + typ)
@@ -859,8 +860,8 @@ class Sensor:
         with self.hook_receipts_lock:
             directories = hook_runtime.registered_directories(self.config)
             homes = self.agent_homes()
-            directories.update(hook_runtime.directory(hooks.settings_path(agent, homes))
-                               for agent in hooks.AGENTS)
+            directories.update(hook_runtime.directory(path)
+                               for agent in hooks.AGENTS for path in hooks.agent_paths(agent, homes))
             for directory in directories:
                 hook_runtime.collect(directory, self.emit, sensor_id=self.config["sensor_id"],
                                      complete=self.pending_hook_decisions.complete)
@@ -901,8 +902,8 @@ class Sensor:
                     )
             try:
                 # A hook shell can disappear or be blocked after setup.
-                hooks.remove_unstartable_workbuddy(hooks.settings_path("workbuddy", self.agent_homes()),
-                                                   self.config.path)
+                for path in hooks.agent_paths("workbuddy", self.agent_homes()):
+                    hooks.remove_unstartable_workbuddy(path, self.config.path)
             except Exception as exc:
                 logging.warning("WorkBuddy hook shell check failed: %s", exc)
             body = dict(

@@ -27,6 +27,7 @@ LEGACY_AGENTS = ("claude", "codex")
 
 # The real path helpers, captured before the autouse fixture replaces them.
 REAL_SETTINGS_PATH, REAL_CODEX_CONFIG_PATH = hooks.settings_path, hooks.codex_config_path
+REAL_PROFILE_HOMES = hooks.profile_homes
 
 
 def codex_files(tmp_path):
@@ -2121,6 +2122,70 @@ def test_setup_detects_agents_by_recorded_directory_without_a_discoverable_binar
     assert hooks.codex_trusted(codex_dir / "hooks.json", codex_dir / "config.toml")
     assert result["hooks"]["claude"]["current"] and result["hooks"]["codex"]["current"]
     assert not (home / ".claude").exists() and not (home / ".codex").exists()
+
+
+def test_setup_covers_every_claude_code_profile(tmp_path, monkeypatch, sensor_executable):
+    # Claude Code profiles are ~/.claude* directories selected per shell with
+    # CLAUDE_CONFIG_DIR. Guardrails in only the selected (or default) profile
+    # left sessions started in the others unchecked.
+    from openaidr.sensor import integrations, removal
+
+    monkeypatch.setattr(hooks, "settings_path", REAL_SETTINGS_PATH)
+    monkeypatch.setattr(hooks, "profile_homes", REAL_PROFILE_HOMES)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    default, work = home / ".claude", home / ".claude-work"
+    default.mkdir(parents=True)
+    work.mkdir()
+    # Claude Code keeps .claude.json inside a CLAUDE_CONFIG_DIR profile and
+    # beside the default directory. Other tools share the prefix only.
+    (home / ".claude.json").write_text("{}")
+    (work / ".claude.json").write_text("{}")
+    router = home / ".claude-code-router"
+    router.mkdir()
+    (router / "settings.json").write_text("{}")
+    (home / ".claude.json.backup").write_text("{}")
+    cfg = sensor_config(tmp_path)
+    profiles = [default / "settings.json", work / "settings.json"]
+    assert hooks.agent_paths("claude", cfg) == profiles
+    assert integrations.configured_paths(cfg, "claude") == profiles
+    # The profile a shell selected comes first; the others are still covered.
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(work))
+    assert hooks.agent_paths("claude", cfg) == profiles[::-1]
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+
+    monkeypatch.setattr(service, "staged_executable", lambda: sensor_executable)
+    monkeypatch.setattr(bridge.service, "manage", lambda *_, **__: "running")
+    monkeypatch.setattr(bridge.hooks, "local_request", lambda *_: {"version": bridge.app_version()})
+    monkeypatch.setattr(bridge.integrations, "detect",
+                        lambda **_: {"claude_available": True, "codex_available": False})
+    setup = lambda: bridge.handle({"action": "setup", "config_path": str(cfg.path)})
+    result = setup()
+    assert [step["agents"] for step in result["steps"] if step["step"] == "hooks.install"] == [["claude"]] * 2
+    assert all(hooks.installed(path, "claude") and integrations.current(cfg, "claude", path) for path in profiles)
+    assert result["hooks"]["claude"]["installed"] and result["hooks"]["claude"]["current"]
+    assert setup()["steps"] == []
+    assert json.loads((router / "settings.json").read_text()) == {}
+
+    # A profile that lost its hooks is reported and repaired on its own.
+    hooks.uninstall(profiles[1], "claude", config_path=cfg.path)
+    state = hooks.status(config=cfg)["claude"]
+    assert not state["installed"] and state["partial"]
+    assert [step["step"] for step in setup()["steps"]] == ["hooks.install"]
+    assert hooks.installed(profiles[1], "claude")
+
+    # A profile whose own settings turn hooks off is left alone.
+    hooks.uninstall(profiles[1], "claude", config_path=cfg.path)
+    settings = json.loads(profiles[1].read_text())
+    profiles[1].write_text(json.dumps({**settings, "disableAllHooks": True}))
+    assert hooks.status(config=cfg)["claude"]["installed"]
+    assert setup()["steps"] == [] and not hooks.present(profiles[1], "claude")
+
+    profiles[1].write_text(json.dumps(settings))
+    hooks.install(profiles[1], sensor_executable, "claude", config_path=cfg.path)
+    removal.remove_hooks(cfg, "claude")
+    assert not any(hooks.present(path, "claude") for path in profiles)
 
 
 def test_a_running_sensor_uses_directories_recorded_after_it_started(tmp_path, monkeypatch, sensor_executable):

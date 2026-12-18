@@ -216,7 +216,6 @@ $result = 127
 $output = ''
 $process = $null
 $execution = [Guid]::NewGuid().ToString('N')
-$started = [DateTimeOffset]([Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime())
 function detach($file, $arguments) {
     # Shell execution creates the process without inheriting this launcher's
     # handles: a redirected start inherits every inheritable handle, including
@@ -251,8 +250,9 @@ try {
     $info.EnvironmentVariables['PYTHONIOENCODING'] = 'utf-8'
     $info.EnvironmentVariables['OPENAIDR_HOOK_EXECUTION_ID'] = $execution
     $info.EnvironmentVariables['OPENAIDR_HOOK_TIMEOUT_OWNER'] = 'agent'
-    $info.EnvironmentVariables['OPENAIDR_HOOK_STARTED_NS'] = [string]($started.ToUnixTimeMilliseconds() * 1000000L)
-    $info.EnvironmentVariables['OPENAIDR_HOOK_DEADLINE_NS'] = [string](($started.ToUnixTimeMilliseconds() + $hook.seconds * 1000) * 1000000L)
+    # The client starts its own response window after shell startup.
+    $null = $info.EnvironmentVariables.Remove('OPENAIDR_HOOK_STARTED_NS')
+    $null = $info.EnvironmentVariables.Remove('OPENAIDR_HOOK_DEADLINE_NS')
     $process = New-Object System.Diagnostics.Process
     $process.StartInfo = $info
     $null = $process.Start()
@@ -283,7 +283,6 @@ finally {
     }
 }
 try {
-    if ([DateTimeOffset]::UtcNow -ge $started.AddSeconds($hook.seconds)) { $result = 124 }
     if ($result -eq 0 -and $output) {
         $outputBytes = [Text.Encoding]::UTF8.GetBytes($output)
         [Console]::OpenStandardOutput().Write($outputBytes, 0, $outputBytes.Length)

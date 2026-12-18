@@ -815,6 +815,29 @@
       "paths": [
         "tests/test_hook_backend.py"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "90e2ab3dfadf9356e4e977998bb22a6be6522ca6",
+      "source_base_commit": "ca73184af39de522c31e78614766c3536c169755",
+      "target_base_commit": "4151a06e83c06a9194bd2a8c15ebe4cd5f724f74",
+      "paths": [
+        "src/openaidr/sensor/bridge.py",
+        "src/openaidr/sensor/cli.py",
+        "src/openaidr/sensor/desktop_guardrails.py",
+        "src/openaidr/sensor/hook_runtime.py",
+        "src/openaidr/sensor/hooks.py",
+        "src/openaidr/sensor/integrations.py",
+        "src/openaidr/sensor/removal.py",
+        "src/openaidr/sensor/runtime.py",
+        "src/openaidr/sensor/windows_layout.py",
+        "tests/conftest.py",
+        "tests/test_hook_apps.py",
+        "tests/test_hook_backend.py",
+        "tests/test_hook_client.py",
+        "tests/test_hook_runtime_windows.py",
+        "tests/test_hooks_setup.py"
+      ]
     }
   ]
 }

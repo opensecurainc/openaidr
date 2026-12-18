@@ -148,6 +148,12 @@ def isolated_hook_paths(tmp_path, monkeypatch):
     monkeypatch.setattr(hooks, "detect_apps", lambda config=None: {agent: False for agent in hooks.APP_EVENTS})
     hook_dir = tmp_path / "hook-homes"
     hook_dir.mkdir(exist_ok=True)
+    # Setup tests restore real path resolution under a temporary home.
+    # An inherited override must never redirect a write outside it.
+    for variable, _, _ in hooks.HOMES.values():
+        if variable:
+            monkeypatch.delenv(variable, raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.setenv("GEMINI_CLI_HOME", str(hook_dir))
     monkeypatch.setenv("WORKBUDDY_CONFIG_DIR", str(hook_dir / "workbuddy"))
     monkeypatch.setattr(
@@ -157,6 +163,7 @@ def isolated_hook_paths(tmp_path, monkeypatch):
         / ("claude-settings.json" if agent == "claude" else agent + "-hooks.json"),
     )
     monkeypatch.setattr(hooks, "codex_config_path", lambda config=None: hook_dir / "codex-config.toml")
+    monkeypatch.setattr(hooks, "profile_homes", lambda agent, config=None: [])
     monkeypatch.setattr(hooks, "codex_paths", lambda config=None: {
         hooks.settings_path("codex", config): hooks.codex_config_path(config)})
     return hook_dir

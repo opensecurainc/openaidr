@@ -61,7 +61,7 @@ def connected_agents(config):
             isinstance(entry, dict) and entry.get("agent") == agent and "pending" in entry
             for entry in manifest.values()
         )
-        if hooks.present(hooks.settings_path(agent, config), agent=agent) or exporting:
+        if any(hooks.present(path, agent=agent) for path in hooks.agent_paths(agent, config)) or exporting:
             names.append(hooks.PRODUCTS[agent])
     return names
 
@@ -512,19 +512,23 @@ def main(argv=None):
                 # recorded for the service and desktop app, which never see it.
                 hooks.remember_homes(config)
                 for agent in agents:
-                    path = args.settings or hooks.settings_path(agent, config)
+                    # Without --settings, cover every installation of the agent.
+                    paths = ([Path(args.settings)] if args.settings else
+                             hooks.managed_paths(agent, config) if args.event == "install"
+                             else hooks.agent_paths(agent, config))
                     if args.event == "install":
                         # The staged service executable, as setup and the
                         # server command use: a transient app-bundle or
                         # download path can disappear after an update.
-                        hooks.install(
-                            path, service.hook_executable(), agent, config_path=config_path,
-                            explicit=True, config_toml=hooks.codex_config_path(config),
-                        )
+                        for path in paths:
+                            hooks.install(
+                                path, service.hook_executable(), agent, config_path=config_path,
+                                explicit=True, config_toml=hooks.codex_config_path(config),
+                            )
+                            print(
+                                f"Installed OpenAIDR {hooks.PRODUCTS[agent]} hooks in {path}"
+                            )
                         hooks.set_opt_out(config, agent, False)
-                        print(
-                            f"Installed OpenAIDR {hooks.PRODUCTS[agent]} hooks in {path}"
-                        )
                         if agent == "codex":
                             print(
                                 "Recorded trust for them in "
@@ -532,14 +536,16 @@ def main(argv=None):
                                 + "; Codex loads hooks at its next session start"
                             )
                         elif agent == "hermes":
-                            print("Start hermes chat in this profile and approve the OpenAIDR hook commands")
+                            print("Start hermes chat in " + ("each profile above" if len(paths) > 1 else "this profile")
+                                  + " and approve the OpenAIDR hook commands")
                     else:
-                        hooks.uninstall(path, agent, hooks.codex_config_path(config),
-                                        config_path=config_path)
+                        for path in paths:
+                            hooks.uninstall(path, agent, hooks.codex_config_path(config),
+                                            config_path=config_path)
+                            print(
+                                f"Removed OpenAIDR {hooks.PRODUCTS[agent]} hooks from {path}"
+                            )
                         hooks.set_opt_out(config, agent, True)
-                        print(
-                            f"Removed OpenAIDR {hooks.PRODUCTS[agent]} hooks from {path}"
-                        )
                 return 0
             if args.agent == "all":
                 raise ValueError("hook events are forwarded for one agent at a time")
