@@ -2173,6 +2173,54 @@ def test_sensor_emit_disabled_and_redacted(tmp_path, monkeypatch):
         sensor.client.close()
 
 
+@pytest.mark.parametrize("stamp", [1e30, float("inf"), float("nan"), -(10**400)])
+def test_workbuddy_bad_timestamp_emits_a_gap_and_continues(tmp_path, stamp):
+    reader = Parser("workbuddy", str(tmp_path / "session.jsonl"))
+    record = {"sessionId": "s", "type": "message", "role": "user", "providerData": {"startsNewUserRequest": True},
+              "content": [{"type": "input_text", "text": "next"}]}
+    gap = reader.parse({**record, "timestamp": stamp})
+    assert gap and "malformed_record" in gap[0]["evidence"]["gaps"]
+    events = reader.parse({**record, "timestamp": 1797623116000})
+    assert [event["text"] for event in events if event["kind"] == "prompt"] == ["next"]
+
+
+def test_restart_waits_for_the_first_successful_policy_response(tmp_path, monkeypatch):
+    from openaidr.sensor.watermark import Coverage
+
+    config = Config(tmp_path / "config", server_url="http://localhost", sensor_id="s", sensor_token="t",
+                    data_dir=str(tmp_path), telemetry={"enabled": False}, inventory={"enabled": False})
+    Coverage(tmp_path).stopped(False)
+    sensor = Sensor(config)
+    try:
+        def offline(*args):
+            raise OSError("not online yet")
+
+        sensor.client.post = offline
+        sensor.heartbeat_once()
+        assert not sensor.first_heartbeat.is_set()
+        stop = threading.Event()
+        collector = Collector("kiro", [], [], sensor.offsets)
+        polls = []
+        collector.run = lambda stop: polls.append(collector.since)
+        waits = []
+
+        def delayed(timeout):
+            waits.append(timeout)
+            if len(waits) == 1:
+                return False
+            sensor.client.post = lambda path, body: {"downtime_recovery": {"enabled": True}}
+            sensor.heartbeat_once()
+            return sensor.first_heartbeat.is_set()
+
+        monkeypatch.setattr(sensor.first_heartbeat, "wait", delayed)
+        sensor.run_collector(collector, stop)
+        assert len(waits) == 2 and polls == [sensor.coverage.since()] and polls[0] is not None
+        assert not collector.skip_downtime
+    finally:
+        sensor.client.close()
+        sensor.spool.close()
+
+
 @pytest.mark.parametrize("setting", [None, {"enabled": False}, {"enabled": True}])
 def test_collector_replay_requires_current_recovery_consent(tmp_path, setting):
     from datetime import datetime, timezone

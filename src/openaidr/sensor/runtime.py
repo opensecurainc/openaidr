@@ -973,6 +973,7 @@ class Sensor:
                 self.history.recovery.apply({"enabled": False} if self.disabled else response.get("downtime_recovery"))
             self.project_metadata.accept(metadata, response.get("project_metadata"))
             self.last_heartbeat, self.heartbeat_error = now(), ""
+            self.first_heartbeat.set()
             for command_id, ack in acknowledgements:
                 self.client.post("commands/" + command_id + "/ack", ack)
             if self.config.get("auth_mode") == "mtls" and not self.disabled:
@@ -986,8 +987,6 @@ class Sensor:
             if self.config.get("connection_mode") in ("free", "api_key"):
                 self.cloud_protection = {"state": "unavailable", "checked_at": time.time()}
             logging.warning("heartbeat failed: %s", exc)
-        finally:
-            self.first_heartbeat.set()
 
     def heartbeat_loop(self, stop):
         while not stop.is_set():
@@ -1084,8 +1083,11 @@ class Sensor:
     def run_collector(self, collector, stop):
         if self.coverage and not collector.backfill:
             # A local watermark alone never grants permission to replay a transcript.
-            if self.coverage.start() and self.first_heartbeat.wait(5) and self.recovery_enabled():
-                collector.since = self.coverage.since()
+            if self.coverage.start() is not None:
+                while not stop.is_set() and not self.first_heartbeat.wait(0.5):
+                    pass
+                if self.recovery_enabled():
+                    collector.since = self.coverage.since()
             collector.skip_downtime = collector.since is None
         if not stop.is_set():
             collector.run(stop)
@@ -1095,7 +1097,8 @@ class Sensor:
         backend has it disabled; a disabled run's downtime is never read."""
         while True:
             try:
-                self.coverage.beat(not self.recovery_enabled())
+                if self.first_heartbeat.is_set():
+                    self.coverage.beat(not self.recovery_enabled())
             except OSError as exc:
                 logging.warning("Could not record sensor coverage: %s", exc)
             if stop.wait(COVERAGE_INTERVAL_S):
@@ -1161,7 +1164,7 @@ class Sensor:
             thread.join(timeout=35)
         try:
             # After the hook listener closed: the next run starts its window here.
-            if self.coverage:
+            if self.coverage and self.first_heartbeat.is_set():
                 self.coverage.stopped(not self.recovery_enabled())
         except OSError as exc:
             logging.warning("Could not record sensor coverage: %s", exc)

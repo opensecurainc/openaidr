@@ -445,10 +445,14 @@ class Parser:
                 or not isinstance(stamp, (int, float)) or isinstance(stamp, bool)):
             self.record_gaps.append("malformed_record")
             return []
+        try:
+            moment = datetime.fromtimestamp(stamp / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
+        except (ValueError, OverflowError, OSError):
+            self.record_gaps.append("malformed_record")
+            return []
         if not self.session_known or self.session.get("id") != session:
             self.session = {"id": session, "cwd": r.get("cwd") if isinstance(r.get("cwd"), str) else ""}
             self.session_known = True
-        moment = datetime.fromtimestamp(stamp / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
         base = self.base({"id": r.get("id") or "", "timestamp": moment}, line)
         out = [dict(copy.deepcopy(base), kind="session.start")] if self.fresh and not self.started else []
         self.started = True
