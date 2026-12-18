@@ -1283,6 +1283,18 @@
         "apps/dashboard/tests/summary-report-sharing.spec.ts",
         "apps/dashboard/tests/telemetry-retention.spec.ts"
       ]
+    },
+    {
+      "source_repository": "opensecurainc/openaidr-internal",
+      "source_commit": "33c0439ce74b3090a1d07c9d1e13b27ba30436bb",
+      "source_base_commit": "f358db8c2694380157a300b2a15e71c486fa97af",
+      "target_base_commit": "351601961e6145cb72bf53773f2192c36075836a",
+      "paths": [
+        "apps/dashboard/src/components/data-deletion.tsx",
+        "apps/dashboard/src/components/security-pages.tsx",
+        "apps/dashboard/src/components/session-investigation.tsx",
+        "apps/dashboard/tests/session-archive.spec.ts"
+      ]
     }
   ]
 }
