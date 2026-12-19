@@ -27,7 +27,9 @@ to ask questions and share feedback.
 
 ## News
 
-- **2026-11-05:** Initial release.
+- **2026-12-18** New per-device cost reports, desktop token charts, and
+  improved [coding agent support](docs/guide.md#supported-agents).
+- **2026-11-05** Initial release.
 
 ## What you can do
 
@@ -68,8 +70,11 @@ Checksums, release notes, and the build manifest are on the
 [downloads page](https://releases.opensecura.ai/openaidr-oss/). The macOS app
 is Developer ID signed and notarized by Apple. Windows and Linux packages are
 unsigned, so Windows may show a SmartScreen warning on first launch.
-The public build does not update itself; download new builds from the same
-links.
+
+The Apple Silicon app supports signed automatic updates during active rollouts.
+To update immediately or upgrade a build without an updater, install the DMG
+above. Download Windows and AppImage updates manually. For DEB installations,
+use your package manager.
 
 <details>
 <summary>How to open it on Windows</summary>
